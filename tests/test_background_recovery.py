@@ -122,6 +122,14 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
     assert RECOVERY_HINTS["background_focus"] in feedback and "Drive mode" in feedback
 
 
+def test_linux_insert_refusal_offers_manual_entry_only_for_a_definite_failure():
+    error = "atspi_insert_unavailable: field refused text"
+    hint = recoverable(error, "background", "linux")
+    assert hint and "manually" in hint and "Drive" in hint
+    assert recoverable(error, "drive", "linux") is None
+    assert recoverable("at-spi: timeout", "background", "linux") is None
+
+
 @pytest.mark.usefixtures("unnamed_points_run")
 def test_linux_background_hint_and_elements_only_refusal_recovers(monkeypatch):
     # #2113: on Linux the background client acts on elements only and refuses

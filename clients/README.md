@@ -80,7 +80,9 @@ press a listed control or type into a listed field without moving keyboard
 focus. For example, `type #8 "hello"` uses the offline safety check and
 writes to field 8 only while the same list still applies. If the list
 changes, check the number again. Freefall refuses ambiguous controls and
-checks that a Qt field supports AT-SPI `EditableText` before typing.
+checks for AT-SPI `EditableText` before typing. If the app lacks that
+interface or refuses insertion, enter the text manually or use Drive.
+Check the field before retrying if the app did not confirm the write.
 For Chromium controls, it tries `doDefault` only when no more specific
 press action is available. Use Drive for instant scrolling, pointer clicks
 and tab shortcuts. Background rejects those commands before dispatch.

@@ -8,6 +8,8 @@ use freefall_client_core::protocol::AxElement;
 
 use crate::atspi::{self, Listed, Source};
 
+pub const INSERT_UNAVAILABLE: &str = "atspi_insert_unavailable: this control cannot accept text through AT-SPI. Enter it manually or switch to Drive mode.";
+
 pub struct AtspiAx<S: Source> {
     pub src: S,
     probe: Box<dyn ProcessProbe>,
@@ -69,7 +71,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
             AxAction::Insert(text) => match self.src.info(&found) {
                 Ok(info) if info.secure() => Err("stale_target".into()),
                 Ok(info) if info.has("EditableText") => self.src.insert_text(&found, text).map(|_| "ax-insert"),
-                Ok(_) => Err("bad_command: that element does not take text; type into a text field".into()),
+                Ok(_) => Err(INSERT_UNAVAILABLE.into()),
                 Err(_) => Err("stale_target".into()),
             },
         }
@@ -111,9 +113,17 @@ mod tests {
         // reported as typed (Qt answers InsertText with true there).
         assert_eq!(
             ax.act(target, &go, &AxAction::Insert("hi".into())),
-            Err("bad_command: that element does not take text; type into a text field".into())
+            Err(INSERT_UNAVAILABLE.into())
         );
         assert_eq!(ax.src.acted.len(), 3, "no InsertText call for the button");
+        // Chrome can list a field with Text but no EditableText.
+        let field = &mut ax.src.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0;
+        field.interfaces.retain(|i| !i.ends_with(".EditableText"));
+        assert_eq!(
+            ax.act(target, &name, &AxAction::Insert("hi".into())),
+            Err(INSERT_UNAVAILABLE.into())
+        );
+        assert_eq!(ax.src.acted.len(), 3);
         // A Qt field can change role while retaining the same object path.
         ax.src.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0.role = atspi::ROLE_PASSWORD_TEXT;
         assert_eq!(

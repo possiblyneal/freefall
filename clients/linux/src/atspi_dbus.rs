@@ -234,11 +234,31 @@ impl Source for DbusSource {
             self.prop(&o.bus, &o.path, TEXT, "CharacterCount").unwrap_or(0)
         };
         let length = insert_length(text, || self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName"))?;
-        let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, length))?;
-        if ok {
-            Ok(())
-        } else {
-            Err("bad_command: the field refused the text".into())
+        // A lost reply can follow a successful edit. Never suggest retrying it.
+        let result = self
+            .conn
+            .call_method(
+                Some(o.bus.as_str()),
+                o.path.as_str(),
+                Some(EDITABLE),
+                "InsertText",
+                &(position, text, length),
+            )
+            .and_then(|reply| reply.body().deserialize::<bool>());
+        match result {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(crate::ax::INSERT_UNAVAILABLE.into()),
+            Err(zbus::Error::MethodError(name, _, _))
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.UnknownMethod"
+                        | "org.freedesktop.DBus.Error.UnknownInterface"
+                        | "org.freedesktop.DBus.Error.NotSupported"
+                ) =>
+            {
+                Err(crate::ax::INSERT_UNAVAILABLE.into())
+            }
+            Err(_) => Err("at-spi: could not confirm insertion. Check the field before trying again.".into()),
         }
     }
 }
@@ -246,6 +266,43 @@ impl Source for DbusSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Field;
+
+    #[zbus::interface(name = "org.a11y.atspi.EditableText")]
+    impl Field {
+        fn insert_text(&self, _position: i32, text: &str, _length: i32) -> zbus::fdo::Result<bool> {
+            match text {
+                "supported" => Ok(true),
+                "refused" => Ok(false),
+                "unsupported" => Err(zbus::fdo::Error::UnknownMethod("InsertText".into())),
+                _ => Err(zbus::fdo::Error::Failed("unknown outcome".into())),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn only_definite_insert_refusals_allow_recovery() {
+        let bus = crate::test_bus::TestBus::start();
+        let app = bus.connect();
+        app.object_server().at("/field", Field).unwrap();
+        let field = ObjRef {
+            bus: app.unique_name().unwrap().to_string(),
+            path: "/field".into(),
+        };
+        let mut src = DbusSource { conn: bus.connect() };
+        assert_eq!(src.insert_text(&field, "supported"), Ok(()));
+        for text in ["refused", "unsupported"] {
+            let error = src.insert_text(&field, text).unwrap_err();
+            assert!(error.starts_with("atspi_insert_unavailable:"), "{error}");
+        }
+        assert!(
+            !src.insert_text(&field, "uncertain")
+                .unwrap_err()
+                .starts_with("atspi_insert_unavailable:")
+        );
+    }
 
     #[test]
     fn insert_length_uses_bytes_except_for_qt_utf16_units() {
