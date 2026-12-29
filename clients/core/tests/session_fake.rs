@@ -1895,3 +1895,145 @@ fn a_target_hidden_from_the_first_capture_is_reported_too() {
         "the window is minimized or on another desktop"
     );
 }
+
+#[test]
+fn interactive_decisions_are_single_use_and_pending_input_cannot_act() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.enable_interactive_confirmations();
+    let ask = |brain: &mut Brain, id: &str| {
+        brain.say(
+            "confirm.request",
+            json!({"confirm_id":id,"summary":"Send","countdown_s":60}),
+        )
+    };
+    ask(&mut brain, "first");
+    c.pump(T).unwrap();
+    c.answer_confirmation("first", true).unwrap();
+    c.answer_confirmation("other", false).unwrap();
+    assert!(brain.idle());
+    ask(&mut brain, "second");
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id":"first","approved":false})
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    c.answer_confirmation("second", true).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id":"second","approved":true})
+    );
+    c.answer_confirmation("second", true).unwrap();
+    assert!(brain.idle());
+    ask(&mut brain, "second");
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], false);
+    ask(&mut brain, "last");
+    c.pump(T).unwrap();
+    c.cancel_confirmation().unwrap();
+    c.answer_confirmation("last", true).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], false);
+    assert!(brain.idle());
+}
+
+#[test]
+fn drive_approval_needs_the_same_focus_and_a_fresh_physical_decision() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    for (id, focus, press, approved) in [
+        ("lost", "B", 1, false),
+        ("injected", "A", 1, false),
+        ("ok", "A", 2, true),
+    ] {
+        *h.focus.borrow_mut() = Some("A".into());
+        brain.say(
+            "confirm.request",
+            json!({"confirm_id":id,"cmd_id":id,"summary":"Send","countdown_s":60}),
+        );
+        c.pump(T).unwrap();
+        assert!(brain.idle());
+        *h.focus.borrow_mut() = Some(focus.into());
+        h.press.set(press);
+        std::thread::sleep(Duration::from_secs(1));
+        c.answer_confirmation(id, true).unwrap();
+        assert_eq!(brain.expect("confirm.reply")["approved"], approved);
+    }
+    let item = json!([{"cmd_id":"ok","line":"click 15 15","mode":"drive","frame_seq":1,"confirmed":true}]);
+    assert_eq!(command(&mut brain, &mut c, item.clone())[0]["ok"], true);
+    let n = h.posted.borrow().len();
+    assert!(n > 0);
+    assert_eq!(command(&mut brain, &mut c, item)[0]["ok"], false);
+    *h.focus.borrow_mut() = Some("B".into());
+    let stale = json!([{"cmd_id":"other","line":"click 15 15","mode":"drive","frame_seq":1}]);
+    assert_eq!(command(&mut brain, &mut c, stale)[0]["ok"], false);
+    assert_eq!(h.posted.borrow().len(), n);
+}
+
+#[test]
+fn drive_takeover_while_planning_blocks_delayed_work_and_disconnect_releases() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    brain.say("computer.label.updated", json!({"label":"Thinking"}));
+    c.pump(T).unwrap();
+    let e = UserEvent {
+        kind: UserEventKind::MouseDown,
+        t: 1.,
+        tag: 0,
+    };
+    assert_eq!(c.on_user_event(e).unwrap(), Decision::Interrupt);
+    brain.expect("computer.input.nack");
+    assert_eq!(c.on_user_event(e).unwrap(), Decision::Ignore);
+    assert_eq!(
+        command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"late","mode":"drive","line":"click 15 15","frame_seq":1}])
+        )[0]["ok"],
+        false
+    );
+    assert!(h.posted.borrow().is_empty());
+    h.held
+        .borrow_mut()
+        .apply(&PlannedEvent::KeyDown { key: "shift".into() });
+    drop(brain);
+    assert!(c.pump(T).is_err());
+    assert!(h.held.borrow().is_empty());
+}
+
+#[test]
+fn takeover_between_approval_and_working_consumes_the_decision() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id":"k","cmd_id":"c","summary":"type secret","countdown_s":60}),
+    );
+    let Some(BrainEvent::ConfirmRequest(r)) = c.pump(T).unwrap() else {
+        panic!("missing request")
+    };
+    assert!(!r.summary.contains("secret"));
+    assert_eq!(c.pending_confirmation_id(), Some("k"));
+    h.press.set(1);
+    std::thread::sleep(Duration::from_secs(1));
+    c.answer_confirmation("k", true).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], true);
+    let e = UserEvent {
+        kind: UserEventKind::MouseDown,
+        t: 1.,
+        tag: 0,
+    };
+    assert_eq!(c.on_user_event(e).unwrap(), Decision::Interrupt);
+    brain.expect("computer.input.nack");
+    let cmds = json!([{"cmd_id":"c","line":"type hidden","mode":"drive","frame_seq":1,"confirmed":true}]);
+    assert_eq!(command(&mut brain, &mut c, cmds)[0]["ok"], false);
+    assert!(h.posted.borrow().is_empty());
+}
