@@ -2280,7 +2280,7 @@ def cmd_serve(args):
         )
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
-        if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
+        if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048)):
             check = f"netstat -ano | findstr :{args.port}" if sys.platform == "win32" else f"lsof -i :{args.port}"
             print(
                 f"error: port {args.port} is in use by another program (another brain, or an app such as "
@@ -2292,7 +2292,8 @@ def cmd_serve(args):
         if isinstance(exc, socket.gaierror):
             print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
             return 2
-        raise
+        print(f"error: cannot start the brain: {exc}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         return 0
 
