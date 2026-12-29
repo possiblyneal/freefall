@@ -215,6 +215,7 @@ _CWD_CONFIG_REFUSED = frozenset(
         "data_dir",
         "runs_dir",
         "log_sessions",
+        "timings_only",
         # Which display is captured, and the frame guard's allowed box.
         "display",
         "pointer_guard_box",
@@ -441,6 +442,7 @@ class Config:
     # storage
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
+    timings_only: bool = False  # omit task content from server session logs
     data_dir: str = str(Path.home() / ".freefall")
     # Per-app notes (data_dir/app-notes.json, `freefall notes`): sent to the
     # model only for the app they are written for. False: never sent. A

@@ -844,10 +844,18 @@ def test_local_backend_fails_a_case_as_harness_when_notes_crashed_during_it(tmp_
     assert vm.crashes_during_case() is None  # no reset yet: nothing to compare with
     vm.reset()
     assert vm.crashes_during_case() is None
-    (reports / "Calculator-2026-12-26-150000.ips").write_text("{}")  # not an app that voids the case
+    # A filesystem timestamp may round down to before reset.
+    after_reset = time.time() + 2
+
+    def report(name):
+        path = reports / name
+        path.write_text("{}")
+        os.utime(path, (after_reset, after_reset))
+
+    report("Calculator-2026-12-26-150000.ips")  # not an app that voids the case
     assert vm.crashes_during_case() is None
-    (reports / "Notes-2026-12-26-150256.ips").write_text("{}")
-    (reports / "com.apple.WebKit.GPU-2026-12-26-150256.ips").write_text("{}")
+    report("Notes-2026-12-26-150256.ips")
+    report("com.apple.WebKit.GPU-2026-12-26-150256.ips")
     why = vm.crashes_during_case()
     assert why.startswith("harness: an app crashed during the case (Notes-2026-12-26-150256.ips")
     assert "com.apple.WebKit.GPU-2026-12-26-150256.ips" in why and "130838" not in why

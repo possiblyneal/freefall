@@ -931,30 +931,31 @@ def test_a_checklist_under_a_content_heading_stays_one_task():
     assert queue.split("Make a note with:\n- [x] milk\n- [ ] eggs") is None
 
 
-def test_the_session_never_starts_a_checked_item():
+@pytest.mark.parametrize("entry", ["typed", "mcp"])
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (CHECKLIST, ["Read new", "Compare new"]),
+        ("- [X] sent the report\n- [ ] archive it", ["archive it"]),
+        ("- [x] a\n- [X] b", []),
+    ],
+)
+def test_only_open_checklist_items_reach_the_brain(monkeypatch, entry, text, expected):
+    _fake_capture(monkeypatch)
     log = []
 
     async def body(s):
-        scripted(s, ["done", "done"], log)
-        first = await s.start(user=True, text=CHECKLIST)
-        assert first["title"] == "Read new" and len(first["list"]) == 2
-        await s.list_job
-        assert log == ["Read new", "Compare new"]
-        assert [t["title"] for t in await s.call("tasks")] == ["Read new", "Compare new"]
-
-    with_session(body)
-
-
-def test_the_session_refuses_a_checklist_with_every_item_checked():
-    log = []
-
-    async def body(s):
-        scripted(s, ["done"], log)
-        with pytest.raises(ValueError, match="already checked off"):
-            await s.start(user=True, text="- [x] a\n- [x] b")
-        with pytest.raises(ValueError, match="already checked off"):
-            await s.start(text="- [x] a\n- [x] b", user=False)  # as MCP's run_task calls it
-        assert log == [] and await s.call("tasks") == []
+        scripted(s, ["done"] * len(expected), log)
+        request = s.start(text, user=True, typed=True) if entry == "typed" else s.call("run_task", text=text)
+        if expected:
+            first = await request
+            assert first["title"] == expected[0] and len(first["list"]) == len(expected)
+            await s.list_job
+        else:
+            with pytest.raises(ValueError, match="already checked off"):
+                await request
+        assert log == expected
+        assert [t["title"] for t in await s.call("tasks")] == expected
 
     with_session(body)
 

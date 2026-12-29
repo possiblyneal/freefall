@@ -19,7 +19,7 @@ from test_routine_steps import BUTTON, FIELD, SEND, search, table
 
 
 class App:
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, *, timings_only=False):
         self.events = []
         self.sent = []
         self.commands = []
@@ -34,6 +34,7 @@ class App:
                 data_dir=str(tmp_path),
                 app_response_timeout_s=0.1,
                 log_sessions=True,
+                timings_only=timings_only,
                 runs_dir=str(tmp_path / "logs"),
                 stt="fake:Run weekly report.",
             ),
@@ -91,13 +92,22 @@ class App:
 
 
 @asynccontextmanager
-async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True, platform=None, elements=(FIELD, BUTTON, SEND)):
+async def app(
+    tmp_path,
+    monkeypatch,
+    *,
+    timings_only=False,
+    mode="dry-run",
+    enabled=True,
+    platform=None,
+    elements=(FIELD, BUTTON, SEND),
+):
     def unexpected(*args):
         pytest.fail("a clean replay must not construct a planner")
 
     monkeypatch.setattr("freefall.server.session.get_provider", unexpected)
     monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"step_done": 1.0}))
-    client = App(tmp_path)
+    client = App(tmp_path, timings_only=timings_only)
     try:
         await client.session.create(
             dict(mode=mode, modes=[mode], target_app="FixtureApp", capabilities=["routines"] if enabled else [])

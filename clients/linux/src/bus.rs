@@ -28,7 +28,7 @@ mod tests {
         let (socket, _silent) = UnixStream::pair().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = connect(Builder::unix_stream(socket), Duration::from_millis(100));
+            let result = connect(Builder::async_io_unix_stream(socket), Duration::from_millis(100));
             let _ = tx.send(result);
         });
         let err = rx

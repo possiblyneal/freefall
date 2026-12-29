@@ -343,6 +343,8 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// One sanitized description per Linux dry-run result, in dispatch order.
+    pub(crate) previews: Vec<(bool, String)>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
     /// The id of the last command this client ran (`ax_focus.after_cmd`).
@@ -408,6 +410,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            previews: Vec::new(),
             refusals: Vec::new(),
             last_ran: None,
             last_ran_at: None,
@@ -954,7 +957,8 @@ impl<T: Transport> Client<T> {
             if self.poll_user()? != Decision::Ignore {
                 break;
             }
-            if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
+            let parsed = lines::parse(&c.line);
+            if let Ok(Line::Wait { ms }) = parsed
                 && !self.stopped
             {
                 let now = Instant::now();
@@ -968,10 +972,17 @@ impl<T: Transport> Client<T> {
                 self.release_input();
                 self.approved = None;
             }
+            if self.previews_enabled() {
+                self.previews.push((result.ok, lines::preview(parsed)));
+            }
             self.finished.push(result);
             self.queue.pop_front();
         }
         self.send_results()
+    }
+
+    fn previews_enabled(&self) -> bool {
+        self.cfg.mode == Mode::DryRun && self.cfg.platform.as_deref() == Some("linux")
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -1392,6 +1403,13 @@ impl<T: Transport> Client<T> {
         let released = self.release_input();
         self.cancel_confirmation()?;
         self.wake = None;
+        if self.previews_enabled() {
+            self.previews.extend(
+                self.queue
+                    .iter()
+                    .map(|c| (false, lines::preview(lines::parse(&c.line)))),
+            );
+        }
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
         self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
