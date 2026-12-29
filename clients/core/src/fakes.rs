@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
 use crate::plan::{Held, PlannedEvent};
@@ -17,6 +18,8 @@ pub const FIXTURE_SIZE: [u32; 2] = [1280, 800];
 
 /// What the input fake posted, in order, with the mode it was posted in.
 pub type PostedLog = Rc<RefCell<Vec<(Mode, PlannedEvent)>>>;
+
+type BufferedFrame = Rc<RefCell<Option<(Instant, Vec<u8>)>>>;
 
 pub struct FakeCapture {
     pub display: DisplayInfo,
@@ -34,6 +37,7 @@ pub struct FakeCapture {
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     /// What each grab blacked out (`CapturePlan::hidden_after_grab`).
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
+    pub buffered: BufferedFrame,
     /// When true, a frame grabbed after input was posted differs from the
     /// fixture (bytes after the JPEG's end), as a real screen shows typed
     /// text: the brain does not take an action that changed nothing as done.
@@ -60,6 +64,7 @@ impl FakeCapture {
             plans: Rc::default(),
             opens_during_grab: Rc::default(),
             hidden: Rc::default(),
+            buffered: Rc::default(),
             shows_input: Rc::default(),
             posted: None,
         }
@@ -113,7 +118,12 @@ impl Capture for FakeCapture {
                 jpeg.extend_from_slice(&(n as u64).to_le_bytes());
             }
         }
+        let captured = self.buffered.borrow().as_ref().map(|(time, pixels)| {
+            jpeg.clone_from(pixels);
+            *time
+        });
         Ok(Frame {
+            captured,
             jpeg,
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
@@ -245,6 +255,7 @@ pub struct FakeHandles {
     pub plans: Rc<RefCell<Vec<CapturePlan>>>,
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
+    pub buffered: BufferedFrame,
     pub shows_input: Rc<RefCell<bool>>,
 }
 
@@ -282,6 +293,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         plans: capture.plans.clone(),
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
+        buffered: capture.buffered.clone(),
         shows_input: capture.shows_input.clone(),
     };
     (

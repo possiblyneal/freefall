@@ -30,7 +30,7 @@ use std::os::fd::{BorrowedFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pw::properties::properties;
@@ -80,8 +80,8 @@ impl FrameSource for PipeWireFrames {
         self.slot.latest_size()
     }
 
-    fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String> {
-        self.slot.wait_frame(timeout)
+    fn wait_frame(&self, timeout: Duration) -> Result<(RawFrame, Instant), String> {
+        self.slot.wait_capture(timeout)
     }
 }
 
@@ -683,6 +683,7 @@ impl PipeWireFrames {
                     })
                     .process(move |stream, n| {
                         // Always dequeue first: leaving a buffer queued can stall the stream.
+                        let captured = Instant::now();
                         let Some(mut buffer) = stream.dequeue_buffer() else {
                             return;
                         };
@@ -729,7 +730,7 @@ impl PipeWireFrames {
                             let mut state = proc_gpu.borrow_mut();
                             let reader = state.get().map(|g| g as &mut dyn GpuReadback);
                             match gpu_frame(&plane, reader) {
-                                Ok(frame) => proc_slot.put(frame),
+                                Ok(frame) => proc_slot.put_at(frame, captured),
                                 Err(why) => proc_slot.skip(why),
                             }
                             return;
@@ -743,13 +744,16 @@ impl PipeWireFrames {
                             return;
                         }
                         match read_buffer(d, offset, need, n.linear) {
-                            Ok(data) => proc_slot.put(RawFrame {
-                                width: w,
-                                height: h,
-                                stride,
-                                format,
-                                data,
-                            }),
+                            Ok(data) => proc_slot.put_at(
+                                RawFrame {
+                                    width: w,
+                                    height: h,
+                                    stride,
+                                    format,
+                                    data,
+                                },
+                                captured,
+                            ),
                             Err(why) => proc_slot.skip(why),
                         }
                     })

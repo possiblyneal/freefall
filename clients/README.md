@@ -163,7 +163,9 @@ that shows most of the app's top window, as on Windows.
 After the Wayland portal opens the stream, Freefall waits up to 5 seconds
 for the first usable PipeWire frame. If the portal omits the stream size
 or reports an empty size, Freefall uses the frame dimensions. A pause or
-an unreadable frame clears the previous image. Each refresh waits up to
+an unreadable frame clears the previous image. A cached frame keeps the
+time Freefall dequeued its PipeWire buffer, so rereading it cannot verify
+a later action. Each refresh waits up to
 2 seconds for a usable frame. If that wait expires, the run ends and
 you need to restart it.
 The capture links only to the portal's own stream: by its `pipewire-serial`

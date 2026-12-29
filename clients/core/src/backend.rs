@@ -8,6 +8,8 @@ use crate::protocol::{AxElement, DisplayInfo, Mode};
 /// One encoded frame.
 #[derive(Debug, Clone)]
 pub struct Frame {
+    /// When a buffered source acquired these pixels. Synchronous grabs use the session clock.
+    pub captured: Option<std::time::Instant>,
     pub jpeg: Vec<u8>,
     pub width: u32,
     pub height: u32,

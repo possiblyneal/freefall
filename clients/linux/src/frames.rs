@@ -147,7 +147,7 @@ pub fn gpu_frame(plane: &DmaBufPlane, gpu: Option<&mut dyn GpuReadback>) -> Resu
 
 #[derive(Default)]
 struct State {
-    frame: Option<RawFrame>,
+    frame: Option<(RawFrame, Instant)>,
     skipped: Option<Skip>,
     error: Option<String>,
 }
@@ -188,6 +188,10 @@ impl FrameSlot {
     /// failed. A private slot drops a frame that is not drawn instead, and
     /// forgets the frame it kept, so a waiter waits for a drawn one.
     pub fn put(&self, frame: RawFrame) {
+        self.put_at(frame, Instant::now());
+    }
+
+    pub fn put_at(&self, frame: RawFrame, captured: Instant) {
         let drawn = !self.require_drawn || pixels::is_drawn(&frame.data, frame.width, frame.height, frame.stride);
         if let Ok(mut s) = self.state.lock() {
             if s.error.is_some() {
@@ -198,7 +202,7 @@ impl FrameSlot {
                 s.skipped = Some(Skip::Undrawn);
                 return;
             }
-            s.frame = Some(frame);
+            s.frame = Some((frame, captured));
             s.skipped = None;
         }
         self.changed.notify_all();
@@ -241,7 +245,7 @@ impl FrameSlot {
         if let Some(err) = &s.error {
             return Err(err.clone());
         }
-        Ok(s.frame.as_ref().map(|f| [f.width, f.height]))
+        Ok(s.frame.as_ref().map(|(f, _)| [f.width, f.height]))
     }
 
     /// A copy of the newest frame, or the terminal stream error if the stream failed.
@@ -250,11 +254,16 @@ impl FrameSlot {
         if let Some(err) = &s.error {
             return Err(err.clone());
         }
-        Ok(s.frame.clone())
+        Ok(s.frame.as_ref().map(|(frame, _)| frame.clone()))
     }
 
     /// Wait until a valid frame is available or the stream fails, for at most `timeout`.
     pub fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String> {
+        self.wait_capture(timeout).map(|(frame, _)| frame)
+    }
+
+    /// Keep the pixels and acquisition time together under the slot lock.
+    pub fn wait_capture(&self, timeout: Duration) -> Result<(RawFrame, Instant), String> {
         let deadline = Instant::now() + timeout;
         let mut s = self.state.lock().map_err(|_| "frame slot poisoned".to_string())?;
         loop {
@@ -475,6 +484,19 @@ mod tests {
         let slot = FrameSlot::new();
         slot.put(black_frame(2, 2));
         assert_eq!(slot.wait_frame(Duration::ZERO).unwrap(), black_frame(2, 2));
+    }
+
+    #[test]
+    fn repeated_reads_preserve_the_original_capture_time() {
+        let slot = FrameSlot::new();
+        let captured = Instant::now();
+        slot.put_at(sample_frame(2, 1), captured);
+        for _ in 0..2 {
+            assert_eq!(
+                slot.wait_capture(Duration::ZERO).unwrap(),
+                (sample_frame(2, 1), captured)
+            );
+        }
     }
 
     #[test]

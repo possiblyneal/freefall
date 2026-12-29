@@ -446,7 +446,7 @@ pub use crate::frames::RawFrame;
 /// [`FrameSource::wait_frame`] is the one way pixels come out.
 pub trait FrameSource {
     fn latest_size(&self) -> Result<Option<[u32; 2]>, String>;
-    fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String>;
+    fn wait_frame(&self, timeout: Duration) -> Result<(RawFrame, Instant), String>;
 }
 
 /// Capture over a portal stream.
@@ -461,7 +461,7 @@ pub struct PortalCapture {
     last_size: [u32; 2],
     /// Frame snapshot captured by [`Capture::refresh`] so `display_bounds`,
     /// `windows`, and `grab` all observe the same frame dimensions in one cycle.
-    pending: Option<Result<RawFrame, String>>,
+    pending: Option<Result<(RawFrame, Instant), String>>,
 }
 
 impl PortalCapture {
@@ -472,7 +472,7 @@ impl PortalCapture {
         frames: Box<dyn FrameSource>,
         target: Option<TargetBinding>,
     ) -> Result<Self, String> {
-        let first = frames.wait_frame(portal::FIRST_FRAME_TIMEOUT)?;
+        let (first, _) = frames.wait_frame(portal::FIRST_FRAME_TIMEOUT)?;
         Ok(PortalCapture {
             session,
             frames,
@@ -483,7 +483,7 @@ impl PortalCapture {
     }
 
     fn frame_size(&self) -> [u32; 2] {
-        if let Some(Ok(ref f)) = self.pending {
+        if let Some(Ok((ref f, _))) = self.pending {
             return [f.width, f.height];
         }
         self.frames.latest_size().ok().flatten().unwrap_or(self.last_size)
@@ -507,7 +507,7 @@ impl PortalCapture {
 impl Capture for PortalCapture {
     fn refresh(&mut self) {
         let next = self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT);
-        if let Ok(ref frame) = next {
+        if let Ok((ref frame, _)) = next {
             self.last_size = [frame.width, frame.height];
         }
         self.pending = Some(next);
@@ -540,7 +540,7 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = match self.pending.take() {
+        let (f, captured) = match self.pending.take() {
             Some(res) => res?,
             None => self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT)?,
         };
@@ -575,6 +575,7 @@ impl Capture for PortalCapture {
         };
         let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {
+            captured: Some(captured),
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
             height: canvas.height,

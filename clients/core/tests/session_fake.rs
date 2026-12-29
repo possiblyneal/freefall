@@ -162,6 +162,30 @@ fn a_password_manager_that_opens_during_the_grab_is_hidden_too() {
 }
 
 #[test]
+fn reading_a_buffer_after_a_click_preserves_when_the_pixels_arrived() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let mut changed = fakes::FIXTURE_JPEG.to_vec();
+    changed.push(1);
+    *h.buffered.borrow_mut() = Some((Instant::now(), changed));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    let at = r[0]["at"].as_f64().unwrap();
+    c.capture_once().unwrap();
+    brain.expect("media");
+    assert!(brain.expect("media.frame.meta")["captured"].as_f64().unwrap() < at);
+    *h.buffered.borrow_mut() = Some((Instant::now(), fakes::FIXTURE_JPEG.to_vec()));
+    c.capture_once().unwrap();
+    brain.expect("media");
+    assert!(brain.expect("media.frame.meta")["captured"].as_f64().unwrap() > at);
+}
+
+#[test]
 fn frames_say_they_were_captured_after_the_inputs_before_them() {
     // The brain's settle counts a frame captured after a command's `at` as
     // showing that command, even when the frame beats the acknowledgement.

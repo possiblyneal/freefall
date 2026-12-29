@@ -557,10 +557,14 @@ impl<T: Transport> Client<T> {
             );
             plan.hide_password_managers = true;
         }
-        // Commands run in this same loop, so every input acknowledged so far
-        // was posted before this instant and none during the grab.
-        let captured = self.now();
+        // Buffered pixels may predate the last action, even across multiple grabs.
+        let grab_started = Instant::now();
         let frame = self.b.capture.grab(display, &plan)?;
+        let captured = frame
+            .captured
+            .unwrap_or(grab_started)
+            .saturating_duration_since(self.started)
+            .as_secs_f64();
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
