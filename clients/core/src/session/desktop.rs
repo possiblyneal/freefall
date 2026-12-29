@@ -79,6 +79,7 @@ impl<T: Transport> Client<T> {
     pub fn clear_history(&mut self) {
         self.log.clear();
         self.results.clear();
+        self.previews.clear();
         self.refusals.clear();
         // The takeover arbiter still needs the last planning status.
         self.labels.drain(..self.labels.len().saturating_sub(1));
