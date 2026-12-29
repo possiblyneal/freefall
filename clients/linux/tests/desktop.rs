@@ -556,3 +556,21 @@ fn stale_live_consent_cannot_approve_new_screen_recipients() {
     d.event("stopped");
     assert!(b.0.read().is_err());
 }
+
+#[test]
+fn another_cancel_invalidates_live_consent_even_when_already_stopped() {
+    let mut d = Desktop::new();
+    let mut b = d.ready(false);
+    d.send(json!({"type":"cancel"}));
+    b.expect("computer.input.nack");
+    d.event("cancelled");
+    d.send(json!({"type":"live","on":true}));
+    let prompt = d.event("consent");
+    d.send(json!({"type":"cancel"}));
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":true}));
+    d.send(json!({"type":"text","text":"fresh"}));
+    b.expect("input.text.append");
+    d.event("cancelled");
+    d.send(json!({"type":"stop"}));
+    d.event("stopped");
+}

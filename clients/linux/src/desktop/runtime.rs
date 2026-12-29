@@ -366,9 +366,9 @@ impl Runtime {
                     self.cancel(c)?;
                     return Ok(false);
                 }
-                if !c.stopped() || !self.halted {
-                    self.cancel(c)?;
-                }
+                // A Live prompt or deferred restart can exist even when
+                // there is no active task to interrupt.
+                self.cancel(c)?;
                 self.stopping.fetch_sub(1, Ordering::AcqRel);
             }
             Command::Key(Shortcut::Changed) => self.voice.binding_changed(c)?,
