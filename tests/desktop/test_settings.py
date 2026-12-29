@@ -7,9 +7,9 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QSettings
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QApplication
-from freefall.desktop import config
-from freefall.desktop.runtime import endpoint, environment
-from freefall.desktop.settings import Settings, portal
+from freefall_desktop import config
+from freefall_desktop.runtime import endpoint, environment
+from freefall_desktop.settings import Settings, portal
 
 
 @pytest.fixture
@@ -113,7 +113,7 @@ def test_settings_pages(prefs):
 def test_wallet_controls(prefs, monkeypatch):
     from PySide6.QtWidgets import QPushButton, QLineEdit, QMessageBox
     from PySide6.QtTest import QTest
-    from freefall.desktop import settings
+    from freefall_desktop import settings
 
     app = QApplication.instance() or QApplication([])
     wallet = {}
@@ -169,7 +169,7 @@ def test_local_speech_is_private(prefs, monkeypatch):
 
 
 def test_connection_failures_and_provider_change(prefs):
-    from freefall.desktop.runtime import Runtime
+    from freefall_desktop.runtime import Runtime
 
     app = QApplication.instance() or QApplication([])
     runtime = Runtime(app, prefs)
@@ -188,7 +188,7 @@ def test_connection_failures_and_provider_change(prefs):
 
 
 def test_locked_wallet_shutdown_interrupts_lookup(prefs, monkeypatch):
-    from freefall.desktop.runtime import Job
+    from freefall_desktop.runtime import Job
     import threading
     import sys
 
@@ -214,7 +214,7 @@ def test_locked_wallet_shutdown_interrupts_lookup(prefs, monkeypatch):
 
 
 def test_client_error_survives_exit(prefs, tmp_path):
-    from freefall.desktop.runtime import Runtime
+    from freefall_desktop.runtime import Runtime
     from PySide6.QtTest import QTest
 
     app = QApplication.instance() or QApplication([])

@@ -4,7 +4,27 @@ set -eu
 cd "$(dirname "$0")/../../.." || exit 1
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 prefix=$data/freefall/desktop
-cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
+# KWin authorizes the resolved executable path. Keep the executable
+# alongside the trusted plugin in the administrator's system package.
+client=/usr/bin/freefall-linux
+case ${1:---system-client} in
+    --stage-system)
+        : "${DESTDIR:?Choose an empty absolute package staging directory}"
+        case "$DESTDIR" in
+            /|/usr|/usr/*|/etc|/etc/*) exit 2 ;;
+            /*) ;;
+            *) exit 2 ;;
+        esac
+        cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
+        install -Dm755 "${CARGO_TARGET_DIR:-clients/target}/release/freefall-linux" "$DESTDIR$client"
+        exit 0 ;;
+    --system-client)
+        if [ ! -x "$client" ]; then
+            echo "Install the matching /usr/bin/freefall-linux and KWin guard package first. See clients/linux/DESKTOP.md." >&2
+            exit 1
+        fi ;;
+    *) echo "Usage: $0 [--stage-system|--system-client]" >&2; exit 2 ;;
+esac
 # Prefer the distribution Qt build so that Plasma's platform theme, style
 # and Wayland plugins have the same ABI as the application.
 if /usr/bin/python3 -I -c 'from PySide6 import QtWidgets, QtNetwork' 2>/dev/null; then
@@ -15,7 +35,7 @@ else
     extra=desktop,local-stt
 fi
 "$prefix/bin/python" -m pip install ".[$extra]"
-install -m755 "${CARGO_TARGET_DIR:-clients/target}/release/freefall-linux" "$prefix/bin/"
+ln -sfn "$client" "$prefix/bin/freefall-linux"
 "$prefix/bin/python" -I -c 'from PIL import Image
 import sys
 img = Image.open("app/Resources/AppIcon.icns")
@@ -32,6 +52,6 @@ path = Path(sys.argv[1])
 exe = str(Path(sys.prefix)/"bin/python")
 if any(c in exe for c in '"`$\\%\n'):
     raise SystemExit("Unsupported character in desktop installation directory")
-path.write_text(path.read_text().replace("Exec=freefall-desktop", f'Exec="{exe}" -I -m freefall.desktop'))
+path.write_text(path.read_text().replace("Exec=freefall-desktop", f'Exec="{exe}" -I -m freefall_desktop'))
 PY
 done

@@ -1,10 +1,22 @@
 # Freefall for Debian Plasma on Wayland
 
-Run `clients/linux/packaging/install-desktop.sh` from a source checkout.
-It builds the PipeWire client, installs a private Python environment in
-`$XDG_DATA_HOME/freefall/desktop` (normally under `~/.local/share`), and
-adds Freefall to the application launcher. Rerun to update. The Linux
-command-line client and its AppImage remain separate.
+The Plasma session requires the matching [KWin safety plugin](kwin/README.md)
+and [PipeWire client](VOICE.md). The guard accepts only the system
+executable at `/usr/bin/freefall-linux` when built with prefix `/usr`.
+
+1. Package maintainers can stage both files together. Follow the KWin
+   build instructions with the system prefix. From the repository root
+   run `DESTDIR="$PWD/tmp/stage" clients/linux/packaging/install-desktop.sh --stage-system`
+   with the same staging directory as the plugin. Build both from
+   the same revision. This step builds the client and writes to staging.
+2. The administrator installs the trusted pair. The user enables the
+   plugin, AT-SPI and the KDE portal as described in the KWin guide.
+   Freefall leaves these permissions under desktop control.
+3. Run `clients/linux/packaging/install-desktop.sh` as the desktop user.
+   It installs a private Python environment under
+   `$XDG_DATA_HOME/freefall/desktop` (normally under `~/.local/share`),
+   links the system client and adds Freefall to the application launcher.
+   Rerun after updating the system pair. The AppImage remains separate.
 
 Use the Rust and PipeWire build dependencies in the
 [client guide](../README.md), Python with venv, `python3-gi`,
@@ -54,6 +66,12 @@ client events, palette changes and keyboard input. On a Plasma machine,
 check tray activation, launcher re-entry, shortcut assignments, portal
 permissions and the visibility of Stop before testing Drive. Use only
 a disposable target and synthetic content.
+
+Set `FREEFALL_TEST_CLIENT` to the absolute path of the built Linux client
+to include the end-to-end panel test. It uses the real desktop worker
+with `--fake`, synthetic devices and a loopback fixture brain. It checks
+that text and microphone requests share the session. Each disclosure
+reply carries the original request ID.
 
 The tray and launcher adapt the KDE conventions of
 [PR 1916](https://github.com/walidboulanouar/freefall/pull/1916).

@@ -22,9 +22,9 @@ from .config import MODES, KEYS, PROVIDERS
 from .settings import label, row, button, modes, display
 
 try:
-    from .controls import ConfirmPill, StopButton
+    from freefall.desktop.controls import ConfirmPill, StopButton
 except ModuleNotFoundError as exc:
-    if exc.name != "freefall.desktop.controls":
+    if exc.name not in ("freefall.desktop", "freefall.desktop.controls"):
         raise
     ConfirmPill = StopButton = None
 

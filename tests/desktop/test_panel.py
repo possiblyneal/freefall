@@ -9,9 +9,9 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QPalette, QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
-from freefall.desktop.panel import Panel
-from freefall.desktop.config import Preferences
-from freefall.desktop.runtime import Runtime
+from freefall_desktop.panel import Panel
+from freefall_desktop.config import Preferences
+from freefall_desktop.runtime import Runtime
 
 
 @pytest.fixture
@@ -119,7 +119,7 @@ def test_report_excludes_task_and_screen_text(panel, monkeypatch):
 
 
 def test_confirmation_identity_pause_and_disconnect(panel, monkeypatch):
-    from freefall.desktop import panel as ui
+    from freefall_desktop import panel as ui
     from PySide6.QtWidgets import QWidget
 
     class Pill(QWidget):
@@ -154,7 +154,7 @@ def test_confirmation_identity_pause_and_disconnect(panel, monkeypatch):
 
 def test_single_session_tray_and_provider_consent(monkeypatch, tmp_path):
     from PySide6.QtWidgets import QMessageBox, QSystemTrayIcon
-    from freefall.desktop import __main__ as shell
+    from freefall_desktop import __main__ as shell
 
     app = QApplication.instance() or QApplication([])
     prefs = Preferences(QSettings(str(tmp_path / "desktop.ini"), QSettings.IniFormat))
@@ -213,7 +213,7 @@ def test_launcher_second_process_reuses_panel(tmp_path):
     # The /proc alias keeps AF_UNIX paths below the kernel limit
     # even in a long CI checkout. The process changes to the private fixture.
     script = """
-from freefall.desktop import __main__ as shell
+from freefall_desktop import __main__ as shell
 shell.Job.start=lambda _:None
 shell.QStandardPaths.writableLocation=lambda _:'/proc/self/cwd'
 raise SystemExit(shell.main())
