@@ -31,7 +31,13 @@ fn line(s: &str) -> String {
                 .then(|| (start..body_end).rev().find(|&j| chars[j] == close))
                 .flatten();
             let (value_end, tail) = match end {
-                Some(e) => (e, e + 1),
+                Some(e)
+                    if e + 1 == body_end
+                        || chars[e + 1..body_end].iter().collect::<String>() == " (password field)" =>
+                {
+                    (e, e + 1)
+                }
+                Some(_) => (body_end, body_end),
                 None => (body_end, body_end),
             };
             let n = value_end - start;
@@ -104,7 +110,15 @@ fn type_start(c: &[char], i: usize) -> Option<(usize, usize)> {
     // lowercase like a command, where a command line stands, never a value
     // already shown as its length.
     let lowercase = c[i..i + word.len()].iter().collect::<String>() == word;
-    (lowercase && c[k] != '[' && at_command(c, i)).then_some((verb_end, k))
+    if !lowercase || !at_command(c, i) {
+        return None;
+    }
+    let text = c[k..].iter().collect::<String>();
+    let placeholder = text
+        .trim_end()
+        .strip_prefix("[typed ")
+        .and_then(|s| s.strip_suffix(" chars]").or_else(|| s.strip_suffix(" char]")));
+    (!placeholder.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))).then_some((verb_end, k))
 }
 
 /// The start of a line (after spaces and bullets) or right after ": ".
@@ -138,6 +152,13 @@ mod tests {
             "brain error x: type [typed 12 chars]"
         );
         assert_eq!(w("type \"a\"\npress return\n"), "type [typed 1 char]\npress return\n");
+    }
+
+    #[test]
+    fn bracket_or_quote_in_payload_does_not_end_redaction() {
+        for s in ["type [example-token]", "type [typed 1 char] token", "type \"x\" token"] {
+            assert!(!w(s).contains("token"), "{s}");
+        }
     }
 
     #[test]
