@@ -623,7 +623,7 @@ class Session:
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
 
-            self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
+            self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id, timings_only=cfg.timings_only)
 
     async def decider_unavailable(self, cls: str) -> None:
         """The risk decider failed and the local check scores the line. Say

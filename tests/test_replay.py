@@ -122,3 +122,26 @@ def test_replay_recognizes_complete_records_even_if_none_are_printed(tmp_path, c
     captured = capsys.readouterr()
     assert captured.out == f"replay {path}\n"
     assert "warning:" in captured.err and "line 2" in captured.err
+
+
+@pytest.mark.parametrize("timings_only", [True, False])
+def test_session_timing_log_content(tmp_path, monkeypatch, capsys, timings_only):
+    from freefall.providers.fake import FakeProvider
+
+    async def run():
+        async with app(tmp_path, monkeypatch, timings_only=timings_only) as client:
+            planner = FakeProvider(script='say "ActionMarker"\ndone "ResponseMarker"\n')
+            monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+            await client.ask("Describe the PromptMarker")
+            return client.session.telemetry.path
+
+    path = asyncio.run(run())
+    text = path.read_text(encoding="utf-8")
+    for marker in ("PromptMarker", "ActionMarker", "ResponseMarker"):
+        assert (marker in text) == (not timings_only)
+    events = read_run(path)
+    kinds = [e["type"] for e in events]
+    assert kinds.index("task_start") < kinds.index("timing") < kinds.index("run_done")
+    assert any(e["clocks"]["dispatch"] is not None for e in events if e["type"] == "timing")
+    assert main(["replay", str(path)]) == 0
+    assert "disp" in capsys.readouterr().out
