@@ -1193,6 +1193,16 @@ fn activation(msg: &zbus::Message, owner: &str, session: &OwnedObjectPath) -> Op
     }
 }
 
+// A non-Drive panel can still use Talk or Open if Stop is unbound.
+// The caller independently enforces a bound Stop for Drive.
+fn keep_shortcuts(keys: &[(String, String)], desktop: bool) -> bool {
+    monitor::bound_trigger(keys).is_ok()
+        || (desktop
+            && keys
+                .iter()
+                .any(|(id, key)| matches!(id.as_str(), "freefall-talk" | "freefall-open") && !key.trim().is_empty()))
+}
+
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
 /// activations from a thread: the keys the compositor bound. Fails when the
 /// portal backend lacks it or binds no keys.
@@ -1320,16 +1330,21 @@ pub(crate) fn bind_shortcuts(tx: Sender<monitor::Signal>, desktop: Option<Shortc
         )
         .map(|results| results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default())
     };
+    let keep = result
+        .as_ref()
+        .is_ok_and(|keys| keep_shortcuts(keys, desktop.is_some()));
     let bound = result.and_then(|keys| {
         if desktop.is_some() {
             Shortcuts::report(&keys);
         }
         monitor::bound_trigger(&keys)
     });
-    let _ = bound_tx.send(bound.is_ok());
+    let _ = bound_tx.send(keep);
     bound.map_err(|err| {
         // Do not leave a blocked signal reader behind after cancellation.
-        let _ = p.conn.close();
+        if !keep {
+            let _ = p.conn.close();
+        }
         monitor::bind_error(err, &app_id, &registered)
     })
 }
@@ -1342,6 +1357,18 @@ mod tests {
     const OWNER: &str = ":1.42";
     const HERE: &str = "/org/freedesktop/portal/desktop/session/test/here";
     const OTHER: &str = "/org/freedesktop/portal/desktop/session/test/other";
+
+    #[test]
+    fn partial_desktop_bindings_keep_talk_without_claiming_stop() {
+        let keys = [
+            ("freefall-talk".into(), "Ctrl+Space".into()),
+            (monitor::STOP_SHORTCUT_ID.into(), "".into()),
+        ];
+        assert!(monitor::bound_trigger(&keys).is_err());
+        assert!(!keep_shortcuts(&keys, false));
+        assert!(keep_shortcuts(&keys, true));
+        assert!(!keep_shortcuts(&[("freefall-talk".into(), " ".into())], true));
+    }
 
     fn stops(msg: Message) -> bool {
         shortcut_stop(&msg, OWNER, &OwnedObjectPath::try_from(HERE).unwrap())

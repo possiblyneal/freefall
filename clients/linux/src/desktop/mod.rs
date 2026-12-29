@@ -98,8 +98,15 @@ impl Shortcuts {
             key(monitor::STOP_SHORTCUT_ID),
         );
         emit(json!({"type":"shortcuts","talk":talk,"open":open,"stop":stop}));
-        if talk.is_empty() || open.is_empty() || stop.is_empty() {
-            shortcut_error("Check Freefall in System Settings > Shortcuts.");
+        let missing = [("Talk", talk), ("Open", open), ("Stop", stop)]
+            .into_iter()
+            .filter_map(|(name, key)| key.trim().is_empty().then_some(name))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            shortcut_error(&format!(
+                "Unbound shortcuts: {}. Check Freefall in System Settings > Shortcuts.",
+                missing.join(", ")
+            ));
         }
     }
 }
