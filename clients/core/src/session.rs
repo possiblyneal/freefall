@@ -174,7 +174,11 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
-const KEEP_FRAMES: usize = 16;
+// Keep coordinate mappings (not pixels) for slow local planners. The brain
+// still checks whether the screen changed before dispatching a command.
+const KEEP_FRAMES: usize = 128;
+// Retaining coordinate mappings longer must not extend password input approval.
+const SECURE_INPUT_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 /// How long after a command a focus read is sent again: the brain counts a
 /// `client.state` focus only once it arrives 1.2 s after a line that may
@@ -229,6 +233,47 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+/// Both positions must identify the same single row in both snapshots.
+/// A field halfway between two previous fields could be either one.
+fn unique_target<'a>(
+    before: &privacy::ActionTable,
+    now: &'a privacy::ActionTable,
+    requested: &AxElement,
+) -> Option<&'a AxElement> {
+    let near = |e: &AxElement, [x, y, w, h]: [i64; 4]| {
+        e.x.abs_diff(x) <= 1 && e.y.abs_diff(y) <= 1 && e.w.abs_diff(w) <= 1 && e.h.abs_diff(h) <= 1
+    };
+    let same = |e: &AxElement| {
+        e.role == requested.role
+            && e.title == requested.title
+            && e.label == requested.label
+            && e.placeholder == requested.placeholder
+            && e.id == requested.id
+    };
+    let rect = |e: &AxElement| [e.x, e.y, e.w, e.h];
+    let current = now.elements.iter().find(|e| same(e) && near(requested, rect(e)))?;
+    let overlaps = |bounds| near(requested, bounds) || near(current, bounds);
+    for (snapshot, selected) in [(before, requested), (now, current)] {
+        if snapshot
+            .elements
+            .iter()
+            .any(|e| e.n != selected.n && same(e) && overlaps(rect(e)))
+        {
+            return None;
+        }
+        // Unlisted rows have no saved names. Treat a matching role and
+        // location as ambiguous without retaining any more private text.
+        if snapshot
+            .omitted
+            .iter()
+            .any(|(role, bounds)| *role == requested.role && overlaps(*bounds))
+        {
+            return None;
+        }
+    }
+    Some(current)
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -241,10 +286,9 @@ pub struct Client<T: Transport> {
     /// Only ax.query needs the mask, and it always uses the newest frame.
     last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
-    /// The last table sent, its gate-only rows (`privacy::gate_table`), and
-    /// the frame size: the same again goes out as `unchanged`.
-    last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
+    tables: VecDeque<(String, privacy::ActionTable)>,
+    /// The gate-only rows and frame size also have to match for `unchanged`.
+    last_table_context: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Successful Background actions not yet answered with a fresh frame (public #549).
@@ -315,7 +359,7 @@ impl<T: Transport> Client<T> {
             last_keep: None,
             guard,
             tables: VecDeque::new(),
-            last_table: None,
+            last_table_context: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             background_actions: 0,
@@ -569,10 +613,14 @@ impl<T: Transport> Client<T> {
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         self.report_focus(&tree, target)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
-        let offscreen = privacy::gate_table(&tree, target, size, &elements);
-        if self.last_table.as_ref() == Some(&(elements.clone(), offscreen.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        let snapshot = privacy::action_table(&tree, target, size);
+        let offscreen = privacy::gate_table(&tree, target, size, &snapshot.elements);
+        if let Some((table, previous)) = self.tables.back()
+            && *previous == snapshot
+            && self
+                .last_table_context
+                .as_ref()
+                .is_some_and(|(gate, frame)| *gate == offscreen && *frame == size)
         {
             let table = table.clone();
             return self.send(
@@ -593,11 +641,13 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        let elements = snapshot.elements.clone();
+        let truncated = !snapshot.omitted.is_empty();
+        self.tables.push_back((table.clone(), snapshot));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), offscreen.clone(), size));
+        self.last_table_context = Some((offscreen.clone(), size));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -726,7 +776,7 @@ impl<T: Transport> Client<T> {
                 && let Ok(Line::PressElement { n }) = lines::parse(&c.line)
                 && n == reference.n
                 && let Some((_, table)) = self.tables.iter().find(|(id, _)| *id == reference.table)
-                && let Some(button) = table.iter().find(|e| e.n == Some(n))
+                && let Some(button) = table.elements.iter().find(|e| e.n == Some(n))
             {
                 let now = Instant::now();
                 self.button_presses.retain(|(_, until)| *until > now);
@@ -833,14 +883,17 @@ impl<T: Transport> Client<T> {
         // need the yes too; text that leaves the field with Tab and goes on
         // lands in a field this read never saw, so it needs one whatever the
         // focus (found in review).
-        // On a frame this client no longer holds (or none named), those
+        // On a frame outside the secure input window (or none named), those
         // lines stay refused even with the yes, as before keys and text ran
         // without their frame: credentials are only typed against the frame
         // the user saw. Keys and text into any other field still run.
-        let frame_retained = c
-            .frame_seq
-            .or(c.seq)
-            .is_some_and(|seq| self.frames.iter().any(|(s, _)| *s == seq));
+        let frame_retained = c.frame_seq.or(c.seq).is_some_and(|seq| {
+            self.frames
+                .iter()
+                .rev()
+                .take(SECURE_INPUT_FRAMES)
+                .any(|(s, _)| *s == seq)
+        });
         if mapping.is_none()
             && !frame_retained
             && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
@@ -1026,30 +1079,12 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: element id differs from the table reference".into());
         }
         let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
-        let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+        let el = table.elements.iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
-        let same = |e: &AxElement| {
-            e.role == el.role
-                && (
-                    e.title.as_ref(),
-                    e.label.as_ref(),
-                    e.placeholder.as_ref(),
-                    e.id.as_ref(),
-                ) == (
-                    el.title.as_ref(),
-                    el.label.as_ref(),
-                    el.placeholder.as_ref(),
-                    el.id.as_ref(),
-                )
-                && (e.x - el.x).abs() <= 1
-                && (e.y - el.y).abs() <= 1
-                && (e.w - el.w).abs() <= 1
-                && (e.h - el.h).abs() <= 1
-        };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        let now = privacy::action_table(&tree, target, m.frame);
+        let current = unique_target(table, &now, el).ok_or("stale_target")?;
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
@@ -1100,17 +1135,17 @@ impl<T: Transport> Client<T> {
             if c.confirmed != Some(true) {
                 return Err(privacy::SECURE_FIELD.into());
             }
-            self.b.ax.act(target, &current, &AxAction::Focus)?;
+            self.b.ax.act(target, current, &AxAction::Focus)?;
             self.secure_focus = true;
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
             let via = self.post(&c.cmd_id, &events, Some(target))?;
             self.record_action();
             return Ok(json!({ "via": via, "element": read_back }));
         }
-        let via = self.b.ax.act(target, &current, &action)?;
+        let via = self.b.ax.act(target, current, &action)?;
         if self.cfg.platform.as_deref() == Some("linux") && action == AxAction::Press && current.role == "button" {
             self.button_presses
-                .push((current, Instant::now() + Duration::from_millis(300)));
+                .push((current.clone(), Instant::now() + Duration::from_millis(300)));
         }
         self.secure_focus = secure;
         self.record_action();

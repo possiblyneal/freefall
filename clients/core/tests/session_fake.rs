@@ -252,6 +252,36 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
 }
 
 #[test]
+fn a_slow_planner_can_still_act_on_the_frame_it_planned_from() {
+    // A local model on a CPU takes ~30 s per turn while the client sends a
+    // frame every second: the first line of a turn names a frame 30+
+    // captures back. It must still map (it used to fail `no_frame_mapping`
+    // once 16 newer frames had been sent).
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    for _ in 0..60 {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+    }
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "press tab", "frame_seq": 1},
+            {"cmd_id": "c2", "line": "click 640 360", "frame_seq": 1},
+            {"cmd_id": "c3", "line": "click 640 360", "frame_seq": 61},
+        ]),
+    );
+    assert_eq!(r[0]["ok"], true, "{r:?}");
+    assert_eq!(r[1]["observed"]["planned"][0], "mouse_move 640.5 360.5");
+    assert_eq!(
+        r[2]["error"], "no_frame_mapping",
+        "a frame never sent still has no mapping"
+    );
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
 fn full_screen_dry_run_plans_and_posts_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());
@@ -357,6 +387,79 @@ fn private_query_maps_target_windows_from_the_last_frame() {
     brain.say("ax.query", json!({"query_id": "q2"}));
     c.pump(T).unwrap();
     assert_eq!(brain.expect("ax.result")["windows"], json!([[12, 12, 1255, 776]]));
+}
+
+#[test]
+fn truncated_tables_cannot_redirect_a_background_write() {
+    let at_limit = |xs: &[i64]| {
+        let mut fields = vec![10; privacy::MAX_ELEMENTS - 1];
+        fields.extend_from_slice(xs);
+        fields
+    };
+    for (old, new, allowed) in [
+        (&[202][..], &[201, 202][..], false),
+        (&[201, 202], &[202], false),
+        (&[202, 202], &[202], false),
+        (&[202], &[202, 202], false),
+        (&[202, 300], &[202, 300], true),
+    ] {
+        check_field_write(at_limit(old), at_limit(new), privacy::MAX_ELEMENTS, allowed);
+    }
+}
+
+#[test]
+fn background_writes_require_a_unique_field_within_the_position_tolerance() {
+    for (original, refreshed, allowed) in [
+        (vec![201, 202], vec![201, 202], false),
+        (vec![201, 202], vec![201], false),
+        (vec![202], vec![201, 203], false),
+        (vec![201, 203], vec![202], false),
+        (vec![203], vec![201, 202], false),
+        (vec![200, 203], vec![202], true),
+        (vec![203], vec![200, 202], true),
+        (vec![202], vec![201], true),
+    ] {
+        let n = original.len();
+        check_field_write(original, refreshed, n, allowed);
+    }
+}
+
+fn check_field_write(original: Vec<i64>, refreshed: Vec<i64>, n: usize, allowed: bool) {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let fields = |xs: Vec<i64>| {
+        xs.into_iter()
+            .map(|x| AxNode {
+                role: "field".into(),
+                ..button("Search", [x, 200, 100, 20], true)
+            })
+            .collect()
+    };
+    let count = original.len();
+    *h.tree.borrow_mut() = fields(original);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let table = brain.expect("ax.elements");
+    assert_eq!(
+        table["elements"].as_array().unwrap().len(),
+        count.min(privacy::MAX_ELEMENTS)
+    );
+    assert_eq!(table["truncated"] == true, count > privacy::MAX_ELEMENTS);
+    *h.tree.borrow_mut() = fields(refreshed);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "write", "line": format!("type #{n} \"hello\""), "frame_seq": 1,
+            "mode": "background", "element": {"table": table["table"], "n": n}
+        }]),
+    );
+    if allowed {
+        assert_eq!(r[0]["observed"]["via"], "ax-insert");
+    } else {
+        assert_eq!(r[0]["error"], "stale_target", "{r:?}");
+    }
+    assert_eq!(h.acted.borrow().len(), usize::from(allowed));
 }
 
 #[test]
@@ -1487,15 +1590,11 @@ fn dry_run_types_nothing_so_it_is_never_refused() {
     assert!(h.posted.borrow().is_empty());
 }
 
-/// Capture until frame 1 has left the client's frame history, draining what
-/// each capture sends, so a line that names frame 1 names an expired frame.
-fn expire_frame_one(c: &mut Client<MemTransport>, brain: &mut Brain) {
-    for _ in 0..16 {
+fn advance_frames(c: &mut Client<MemTransport>, brain: &mut Brain, count: usize) {
+    for _ in 0..count {
         assert!(c.capture_once().unwrap());
         while !brain.idle() {}
     }
-    let r = command(brain, c, json!([bg("probe", "move 1 1")]));
-    assert_eq!(r[0]["error"], json!("no_frame_mapping"), "frame 1 expired: {r:?}");
 }
 
 fn bg_expired(id: &str, line: &str) -> Value {
@@ -1517,7 +1616,7 @@ fn confirmed(mut cmd: Value) -> Value {
 #[test]
 fn keys_on_an_expired_frame_never_reach_a_password_field_even_with_a_yes() {
     let (mut c, mut brain, h) = login_session(Mode::Background);
-    expire_frame_one(&mut c, &mut brain);
+    advance_frames(&mut c, &mut brain, 16);
     h.tree.borrow_mut()[1].focused = true;
     let before = h.posted.borrow().len();
     for (i, line) in [
@@ -1618,7 +1717,7 @@ fn a_click_into_a_password_field_still_counts_after_its_frame_expires() {
     let (mut c, mut brain, h) = login_session(Mode::Background);
     let r = command(&mut brain, &mut c, json!([bg("c1", "click 150 215")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-    expire_frame_one(&mut c, &mut brain);
+    advance_frames(&mut c, &mut brain, 16);
     let before = h.posted.borrow().len();
     for (i, line) in ["type \"hunter2\"", "press return"].iter().enumerate() {
         let r = command(&mut brain, &mut c, json!([bg_expired(&format!("c{i}"), line)]));
@@ -1639,7 +1738,7 @@ fn a_click_into_a_password_field_still_counts_after_its_frame_expires() {
 #[test]
 fn pointer_lines_on_an_expired_frame_fail_closed() {
     let (mut c, mut brain, h) = login_session(Mode::Background);
-    expire_frame_one(&mut c, &mut brain);
+    advance_frames(&mut c, &mut brain, 128);
     let before = h.posted.borrow().len();
     let pointer = [
         "move 10 20",
@@ -1667,7 +1766,7 @@ fn pointer_lines_on_an_expired_frame_fail_closed() {
     let r = command(
         &mut brain,
         &mut c,
-        json!([{"cmd_id": "ok", "line": "move 10 20", "frame_seq": 17, "mode": "background"}]),
+        json!([{"cmd_id": "ok", "line": "move 10 20", "frame_seq": 129, "mode": "background"}]),
     );
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }

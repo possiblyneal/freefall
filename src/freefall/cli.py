@@ -18,7 +18,7 @@ from typing import TextIO
 
 from . import __version__, app_status
 from .config import Config, ConfigError, gate_profile_notice, load_config, read_back_flags, split_spec
-from .platforms import THIS_COMPUTER
+from .platforms import THIS_COMPUTER, display_unit
 from .redact import describe_error, redact
 
 DEFAULT_PING_MODELS = {
@@ -932,7 +932,7 @@ def cmd_doctor(args) -> int:
         from .capture.displays import cursor_position, list_displays
 
         print("\nDisplays:")
-        unit = "px" if sys.platform == "win32" else "pt"
+        unit = display_unit()
         for d in list_displays():
             main = " main" if d.is_main else ""
             print(
@@ -1128,7 +1128,7 @@ async def _run_async(args, cfg: Config) -> int:
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
         on_capture_lost=capture_lost,
     )
-    unit = "px" if sys.platform == "win32" else "pt"
+    unit = display_unit()
     out(
         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"

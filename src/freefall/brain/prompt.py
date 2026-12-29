@@ -10,11 +10,6 @@ from .. import platforms
 from ..types import Frame
 
 
-def local_platform() -> str:
-    """Resolve the current host at call time, including simulated client hosts."""
-    return platforms.local_platform()
-
-
 # Sequences in a user's note that could pass for prompt structure: code fences,
 # chat-template tokens and role tags, heading or quote markers, separator runs.
 _NOTE_MARKERS = re.compile(
@@ -187,6 +182,17 @@ BACKGROUND_HINT = (
     "the front), and keys go to it all the same: never open it again to bring it forward."
 )
 
+# On Linux the background client posts nothing itself: it acts on the app's
+# accessibility elements only and refuses pointer and key lines (#2113), so
+# the hint above (click inside a window, press keys) steers the planner into
+# a refusal. Say what actually works there instead.
+LINUX_BACKGROUND_HINT = (
+    "Mode: background on Linux. You act inside app windows while the user keeps their own pointer and "
+    "keyboard focus, and only element commands reach the app: press #N and type #N from this "
+    "turn's element list. Clicks, coordinates, focus and key presses (including press return) are refused in "
+    "this mode; they need Drive mode. If a page needs a key no element can send, such as an address bar "
+    "or a search box that only submits on Enter, say so with say instead of trying keys."
+)
 
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
@@ -402,6 +408,7 @@ def build_context(
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
     confirmed_names: bool = False,
+    platform: str | None = None,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
@@ -424,7 +431,7 @@ def build_context(
             lines.extend(f"- {line}" for line in app_lines)
     screen = f"Screenshot: {frame.width}x{frame.height} px"
     if d is not None:
-        unit = "px" if local_platform() == "windows" else "pt"  # the brain's own capture on Windows
+        unit = platforms.display_unit(platform)
         screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
     screen += f", captured at t={frame.t:.2f}s"
     if grid:
