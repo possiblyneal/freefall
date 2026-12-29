@@ -738,7 +738,7 @@ def test_linux_background_refuses_instant_pointer_and_key_commands_locally(monke
         async with client("background", platform="linux") as (ws, s):
             await send(ws, "input.text.append", text=request_text)
             message = (await until_without_commands(ws, "error", code="instant"))["message"]
-            assert "Linux Background" in message and "Drive" in message
+            assert "Linux Background" in message and "manually" in message
             await asyncio.wait_for(s.job, 2)
             assert not network.calls
 

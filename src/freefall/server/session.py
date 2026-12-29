@@ -2484,7 +2484,7 @@ class Session:
                 if linux and self.mode == "background" and intent.kind in ("scroll", "repeat", "press", "click"):
                     raise instant.InstantError(
                         "Linux Background can only use listed controls. Name a button to press, "
-                        "or switch to Drive for scrolling, pointer clicks and keyboard shortcuts."
+                        "or perform this step manually. Drive requires a client with a consent flow."
                     )
                 await self.fresh(allow_held=True)
                 linux_type = intent.kind == "type" and linux

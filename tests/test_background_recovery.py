@@ -125,7 +125,7 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
 def test_linux_insert_refusal_offers_manual_entry_only_for_a_definite_failure():
     error = "atspi_insert_unavailable: field refused text"
     hint = recoverable(error, "background", "linux")
-    assert hint and "manually" in hint and "Drive" in hint
+    assert hint and "manually" in hint and "consent" in hint
     assert recoverable(error, "drive", "linux") is None
     assert recoverable("at-spi: timeout", "background", "linux") is None
 

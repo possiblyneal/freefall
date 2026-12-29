@@ -75,22 +75,33 @@ names this flag.
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
-In Linux Background mode, share one app with `--private`. If the app
-has not registered with AT-SPI, enable accessibility and restart the app.
-If it registered but the control list is empty, open the view you want
-and retry. In both cases Freefall stops before submitting the task.
+### Background controls
 
-Freefall can press a listed control or type into a listed field without moving keyboard
-focus. For example, `type #8 "hello"` uses the offline safety check and
-writes to field 8 only while the same list still applies. If the list
-changes, check the number again. Freefall refuses ambiguous controls and
-checks for AT-SPI `EditableText` before typing. If the app lacks that
-interface or refuses insertion, enter the text manually or use Drive.
-Freefall checks that the field grew and reads back the inserted text.
-If it cannot confirm the write, check the field before retrying.
-For Chromium controls, it tries `doDefault` only when no more specific
-press action is available. Use Drive for instant scrolling, pointer clicks
-and tab shortcuts. Background rejects those commands before dispatch.
+Share one app with `--private`. If the app has not registered with AT-SPI,
+enable accessibility and restart the app. If it registered but the control
+list is empty, open the view you want and retry. In both cases Freefall
+stops before submitting the task.
+
+**Pressing a button** uses its listed action. For Chromium controls,
+Freefall tries `doDefault` only when no more specific press action is
+available.
+
+**Typing** with `type #8 "hello"` runs the offline safety check and
+writes to field 8 only while the same list still applies. Check the number
+again if the list changes. Freefall refuses ambiguous controls.
+
+### When Background cannot finish a step
+
+**Text entry** requires AT-SPI `EditableText`. If the app lacks that
+interface or refuses insertion, enter the text manually. Freefall checks
+that the field grew and reads back the inserted text. If it cannot
+confirm the write, check the field before retrying.
+
+**Instant input** that requires the pointer or keyboard is refused
+before dispatch. Scroll or change tabs manually. Drive requires a consent
+flow that the headless client does not provide.
+
+### Stopping a run
 
 If the Wayland stop shortcut is removed or loses its keys, the shortcut
 session closes, or the portal restarts, the monitor stops the run. Rebinding

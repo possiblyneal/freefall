@@ -992,7 +992,7 @@ def recoverable(error, mode, platform=None):
         if code == "atspi_insert_unavailable":
             return (
                 "The field cannot accept text through AT-SPI. Do not retry or send keys. "
-                "Use say to ask the user to enter it manually or switch to Drive."
+                "Use say to ask the user to enter it manually. Drive requires a client with a consent flow."
             )
         if error.startswith(LINUX_BACKGROUND_REFUSAL):
             return LINUX_BACKGROUND_RECOVERY

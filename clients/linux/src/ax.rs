@@ -8,7 +8,7 @@ use freefall_client_core::protocol::AxElement;
 
 use crate::atspi::{self, Listed, Source};
 
-pub const INSERT_UNAVAILABLE: &str = "atspi_insert_unavailable: this control cannot accept text through AT-SPI. Enter it manually or switch to Drive mode.";
+pub const INSERT_UNAVAILABLE: &str = "atspi_insert_unavailable: this control cannot accept text through AT-SPI. Enter it manually.";
 
 pub struct AtspiAx<S: Source> {
     pub src: S,
@@ -43,7 +43,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
 
     fn empty_table_hint(&self) -> Option<&'static str> {
         Some(if self.registered {
-            "The app registered with AT-SPI but exposed no usable controls. Open the target view and retry, or use Drive mode."
+            "The app registered with AT-SPI but exposed no usable controls. Open the target view and retry."
         } else {
             "The app is not registered with AT-SPI. Enable accessibility in the app, restart it and retry."
         })
