@@ -1,0 +1,87 @@
+//! Operations for a resident desktop client. Only the connection owns command
+//! queues, input state, frame mappings and recordings. Never reuse them on retry.
+use super::*;
+
+impl<T: Transport> Client<T> {
+    pub fn start_desktop(
+        &mut self,
+        confirmations: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<SessionCreated, String> {
+        self.handshake(Duration::from_secs(10), Some(confirmations), cancelled)
+    }
+
+    /// Answer WebSocket pings while waiting for disclosure. Never queue an
+    /// unsolicited command for execution after the user accepts.
+    pub fn wait_for_consent(&mut self, timeout: Duration) -> Result<(), String> {
+        match self.t.recv(timeout)? {
+            Some(Incoming::Closed) => Err(closed(self.t.close_reason())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Keep the portal grants and the exact Private process binding across a
+    /// socket drop. Leave inert backends for Drop's unconditional release.
+    pub fn into_backends(mut self) -> Backends {
+        self.release_input();
+        std::mem::replace(&mut self.b, crate::fakes::backends(None).0)
+    }
+
+    pub fn capture_revoked(&self) -> bool {
+        self.capture_failed || self.guard.tripped().is_some()
+    }
+
+    /// Abort a task and flush the brain's recording buffer while continuing
+    /// to check for recovery of a temporarily held capture.
+    pub fn pause_work(&mut self) -> Result<(), String> {
+        self.interrupt(NackScope::Escape)
+    }
+
+    pub fn user_stop(&mut self) -> Result<(), String> {
+        self.stopped = true;
+        self.interrupt(NackScope::Escape)
+    }
+
+    pub fn resume_input(&mut self) {
+        self.stopped = false;
+        self.arbiter.kill.reset();
+    }
+
+    pub fn send_audio(&mut self, seq: u32, pcm: &[u8]) -> Result<(), String> {
+        if self.session.is_none() || self.stopped || pcm.is_empty() || pcm.len() % 2 != 0 {
+            return Err("invalid recording or inactive session".into());
+        }
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, pcm))
+    }
+
+    pub fn end_audio(&mut self, pointer: Option<Point>) -> Result<(), String> {
+        self.send(
+            ev::INPUT_AUDIO_END,
+            &pointer.map_or_else(|| json!({}), |p| json!({"pointer":p})),
+        )
+    }
+
+    pub fn start_live(&mut self, provider: &str) -> Result<(), String> {
+        self.send(ev::LIVE_START, &json!({"provider":provider,"speak":false}))
+    }
+
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    pub fn insert_answer(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::ANSWER_INSERT, &json!({"text":text}))
+    }
+
+    /// CLI history is consumed at exit. A resident client delivers events
+    /// immediately and must not accumulate a transcript or typed values.
+    pub fn clear_history(&mut self) {
+        self.log.clear();
+        self.results.clear();
+        self.refusals.clear();
+        // The takeover arbiter still needs the last planning status.
+        self.labels.drain(..self.labels.len().saturating_sub(1));
+        self.said.clear();
+    }
+}

@@ -582,6 +582,7 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
     assert!(!c.capture_once().unwrap());
     h.alive.borrow_mut().insert(APP.pid, APP.start_time);
     assert!(!c.capture_once().unwrap(), "latched");
+    assert!(c.capture_revoked(), "a reconnect must not clear the guard");
     assert!(brain.idle(), "nothing sent after the guard tripped");
     assert_eq!(*h.grabs.borrow(), 2);
     assert!(c.log.iter().any(|l| l.contains("pid was reused")));
@@ -1981,6 +1982,7 @@ fn drive_takeover_while_planning_blocks_delayed_work_and_disconnect_releases() {
     while !brain.idle() {}
     brain.say("computer.label.updated", json!({"label":"Thinking"}));
     c.pump(T).unwrap();
+    c.clear_history(); // Desktop drains local history after every event.
     let e = UserEvent {
         kind: UserEventKind::MouseDown,
         t: 1.,
