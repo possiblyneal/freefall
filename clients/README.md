@@ -191,8 +191,25 @@ What has run where:
 - Real Wayland, reported by the contributors of the first-frame fix (#967)
   on their branches: Hyprland 0.56.2 with PipeWire 1.6.8 (Arch/Omarchy),
   full-screen and window capture against a loopback stub; GNOME (Ubuntu), a
-  full-screen dry run against the brain with the fake model. KDE, wlroots
-  and the RemoteDesktop portal still need live runs.
+  full-screen dry run against the brain with the fake model. The Debian test below covers
+  KWin. The wlroots and RemoteDesktop paths still need live runs.
+- Debian KDE Wayland (Plasma and KDE portal 6.7.4,
+  xdg-desktop-portal 1.22.1, PipeWire 1.6.12):
+  Freefall's ScreenCast session and PipeWire reader returned a frame for
+  every choice on an isolated OpenGL KWin compositor. Cancelling the picker
+  returned a permission error without reopening it. Times below measure
+  one run per choice from the return of `Portal::start` to the first usable
+  frame. Virtual outputs exercise the portal and compositor without testing
+  physical monitor layouts or every GPU driver.
+
+  | Share choice | Frame size | First frame |
+  | --- | --- | --- |
+  | First display | 720 × 720 | 32.4 ms |
+  | Second display | 720 × 720 | 27.0 ms |
+  | Full workspace | 1440 × 720 | 27.0 ms |
+  | Region | 420 × 370 | 24.9 ms |
+  | Virtual screen | 1920 × 1080 | 55.2 ms |
+
 - Wayland Private mode: requires the portal to report a window `source_type`
   (ScreenCast v3+); streams with a monitor or omitted `source_type` are refused.
   No frame of the picked window is sent until it is drawn: frames that are all
