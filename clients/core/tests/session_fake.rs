@@ -390,44 +390,76 @@ fn private_query_maps_target_windows_from_the_last_frame() {
 }
 
 #[test]
+fn truncated_tables_cannot_redirect_a_background_write() {
+    let at_limit = |xs: &[i64]| {
+        let mut fields = vec![10; privacy::MAX_ELEMENTS - 1];
+        fields.extend_from_slice(xs);
+        fields
+    };
+    for (old, new, allowed) in [
+        (&[202][..], &[201, 202][..], false),
+        (&[201, 202], &[202], false),
+        (&[202, 202], &[202], false),
+        (&[202], &[202, 202], false),
+        (&[202, 300], &[202, 300], true),
+    ] {
+        check_field_write(at_limit(old), at_limit(new), privacy::MAX_ELEMENTS, allowed);
+    }
+}
+
+#[test]
 fn background_writes_require_a_unique_field_within_the_position_tolerance() {
     for (original, refreshed, allowed) in [
         (vec![201, 202], vec![201, 202], false),
         (vec![201, 202], vec![201], false),
         (vec![202], vec![201, 203], false),
+        (vec![201, 203], vec![202], false),
+        (vec![203], vec![201, 202], false),
+        (vec![200, 203], vec![202], true),
+        (vec![203], vec![200, 202], true),
         (vec![202], vec![201], true),
     ] {
-        let (mut c, mut brain, h) = session(Mode::Background, true);
-        let fields = |xs: Vec<i64>| {
-            xs.into_iter()
-                .map(|x| AxNode {
-                    role: "field".into(),
-                    ..button("Search", [x, 200, 100, 20], true)
-                })
-                .collect()
-        };
         let n = original.len();
-        *h.tree.borrow_mut() = fields(original);
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        let table = brain.expect("ax.elements");
-        *h.tree.borrow_mut() = fields(refreshed);
-        let r = command(
-            &mut brain,
-            &mut c,
-            json!([{
-                "cmd_id": "write", "line": format!("type #{n} \"hello\""), "frame_seq": 1,
-                "mode": "background", "element": {"table": table["table"], "n": n}
-            }]),
-        );
-        if allowed {
-            assert_eq!(r[0]["observed"]["via"], "ax-insert");
-        } else {
-            assert_eq!(r[0]["error"], "stale_target", "{r:?}");
-        }
-        assert_eq!(h.acted.borrow().len(), usize::from(allowed));
+        check_field_write(original, refreshed, n, allowed);
     }
+}
+
+fn check_field_write(original: Vec<i64>, refreshed: Vec<i64>, n: usize, allowed: bool) {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let fields = |xs: Vec<i64>| {
+        xs.into_iter()
+            .map(|x| AxNode {
+                role: "field".into(),
+                ..button("Search", [x, 200, 100, 20], true)
+            })
+            .collect()
+    };
+    let count = original.len();
+    *h.tree.borrow_mut() = fields(original);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let table = brain.expect("ax.elements");
+    assert_eq!(
+        table["elements"].as_array().unwrap().len(),
+        count.min(privacy::MAX_ELEMENTS)
+    );
+    assert_eq!(table["truncated"] == true, count > privacy::MAX_ELEMENTS);
+    *h.tree.borrow_mut() = fields(refreshed);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "write", "line": format!("type #{n} \"hello\""), "frame_seq": 1,
+            "mode": "background", "element": {"table": table["table"], "n": n}
+        }]),
+    );
+    if allowed {
+        assert_eq!(r[0]["observed"]["via"], "ax-insert");
+    } else {
+        assert_eq!(r[0]["error"], "stale_target", "{r:?}");
+    }
+    assert_eq!(h.acted.borrow().len(), usize::from(allowed));
 }
 
 #[test]
