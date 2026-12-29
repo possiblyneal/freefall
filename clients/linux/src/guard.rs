@@ -1,4 +1,4 @@
-//! Read-only evidence from the compositor and AT-SPI. No window titles,
+//! Safety evidence from the compositor and AT-SPI. No window titles,
 //! field values or keystrokes leave these probes.
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
@@ -414,6 +414,13 @@ impl Guard {
         }
         evidence.presented = after.presented;
         Ok((evidence, after))
+    }
+
+    pub fn repaint(&self) -> Result<(), &'static str> {
+        if self.read("repaint", &())? != ["1"] {
+            return Err(UNAVAILABLE);
+        }
+        Ok(())
     }
 
     pub fn probe(&self) -> Result<Evidence, &'static str> {

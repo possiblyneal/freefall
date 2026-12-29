@@ -1,9 +1,10 @@
-// Read-only KWin 6.3 bridge. Never accepts input requests, reads typed
+// KWin 6.3 safety bridge. Never accepts input requests, reads typed
 // characters, exports keystrokes, or changes the compositor's event flow.
 #include "echo.h"
 #include <plugin.h>
 #include <core/output.h>
 #include <core/renderloop.h>
+#include <effect/effecthandler.h>
 #include <pointer_input.h>
 #include <input_event.h>
 #include <input_event_spy.h>
@@ -190,6 +191,16 @@ public Q_SLOTS:
             }
         }
         return result;
+    }
+
+    // A stream can go idle just as a frame becomes ambiguous. Request
+    // fresh damage without moving the pointer or changing any windows.
+    Q_SCRIPTABLE QStringList repaint()
+    {
+        if (!authorized() || !effects)
+            return {};
+        effects->addRepaintFull();
+        return { QStringLiteral("1") };
     }
 
     Q_SCRIPTABLE QStringList outputs()

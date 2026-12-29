@@ -572,6 +572,26 @@ impl PortalCapture {
     }
 }
 
+fn same_scene(before: &Evidence, after: &Evidence) -> bool {
+    before.scene == after.scene
+        && before.managers == after.managers
+        && before.own == after.own
+        && before.fields == after.fields
+        && before.focus == after.focus
+        && before.secure == after.secure
+}
+
+// KWin stamps the buffer at submission with the last completed presentation.
+// Advancing a stable baseline on every ambiguous buffer would reject every
+// repaint on an otherwise idle screen. Changes always need a new baseline.
+fn retry_baseline(before: Evidence, after: Evidence) -> Evidence {
+    if before.presented > 0 && before.presented <= after.presented && same_scene(&before, &after) {
+        before
+    } else {
+        after
+    }
+}
+
 fn mask(
     canvas: &mut Canvas,
     plan: &CapturePlan,
@@ -581,15 +601,10 @@ fn mask(
     previous: Option<&Evidence>,
     presented: i64,
 ) -> Result<(), &'static str> {
-    if before.scene != after.scene
+    if !same_scene(before, after)
         || before.presented <= 0
         || presented <= before.presented
         || presented > after.presented
-        || before.managers != after.managers
-        || before.own != after.own
-        || before.fields != after.fields
-        || before.focus != after.focus
-        || before.secure != after.secure
         || (after.secure && (before.fields.is_empty() || after.fields.is_empty()))
     {
         return Err(UNKNOWN);
@@ -657,6 +672,10 @@ impl Capture for PortalCapture {
                 }
             }
             self.frames.discard_cached();
+        }
+        if !was_ready && let Err(reason) = self.guard.repaint() {
+            self.hold = Some(reason);
+            return;
         }
         match self.frames.take_frame(Duration::from_millis(180)) {
             Ok(Some(frame)) => {
@@ -748,7 +767,7 @@ impl Capture for PortalCapture {
         self.hold = Some(UNKNOWN);
         self.session.active()?;
         let after = self.guard.probe().inspect_err(|reason| self.hold = Some(*reason))?;
-        mask(
+        if let Err(reason) = mask(
             &mut canvas,
             plan,
             self.see,
@@ -756,8 +775,16 @@ impl Capture for PortalCapture {
             &after,
             self.guard.frame.borrow().as_ref(),
             presented,
-        )
-        .inspect_err(|_| self.before = Some(after.clone()))?;
+        ) {
+            let before_stamp = before.presented;
+            self.before = Some(retry_baseline(before, after));
+            self.hold = Some(if presented <= before_stamp {
+                "Screen paused. Waiting for a fresh frame from the compositor."
+            } else {
+                reason
+            });
+            return Err(reason.into());
+        }
         self.before = Some(after.clone());
         self.guard.frame.replace(Some(after));
         self.hold = None;
@@ -1518,7 +1545,13 @@ mod guarded_tests {
         for stale in [0, 11, 12, 16] {
             assert!(mask(&mut pixels, &plan, false, &before, &after, None, stale).is_err());
         }
+        // The first damage after idle is stamped *before* page flip.
+        // Its replacement must still be newer than the original probe.
+        let retry = retry_baseline(before.clone(), after.clone());
+        assert!(mask(&mut pixels, &plan, false, &retry, &after, None, 12).is_err());
+        mask(&mut pixels, &plan, false, &retry, &after, None, 15).unwrap();
         after.scene += 1;
+        assert_eq!(retry_baseline(before.clone(), after.clone()), after);
         assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
         after.scene = before.scene;
         mask(&mut pixels, &plan, false, &before, &after, Some(&previous), 14).unwrap();
