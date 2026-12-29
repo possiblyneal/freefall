@@ -179,9 +179,11 @@ It uses the validated presentation timestamp to date the image. A frame
 queued before a click cannot verify that click. Missing or invalid
 timestamps prevent the image from being sent.
 
-In Background mode a new control list has its own read time. A fresh
-change to the targeted control can reach verification when pixels
-stay the same.
+Background mode on X11 uses the synchronous frame time for the control
+list. A fresh change to the targeted control can reach verification
+when pixels stay the same. A test fixture covers buffered images whose
+control lists have a separate read time. Wayland still refuses Private
+mode because the portal cannot verify the window owner.
 
 #### Stream selection
 
