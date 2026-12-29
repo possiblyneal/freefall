@@ -878,16 +878,15 @@ impl RemoteInput {
             for op in input::ops(std::slice::from_ref(event))? {
                 // Drag rollback is itself input. Never move a physical user's
                 // pointer, or aim at an unverified surface during cleanup.
-                if matches!(op, Op::Motion { .. }) {
-                    if !may_return_pointer(self.held_since, self.guard.activity())
-                        || self.guard.before(&op, &Held::default()).is_err()
-                    {
-                        continue;
-                    }
-                    post_checked(&self.session, &self.keyboard, &self.guard, op)?;
-                } else {
-                    notify_op(&self.session, &self.keyboard, op)?;
+                if matches!(op, Op::Motion { .. })
+                    && (!may_return_pointer(self.held_since, self.guard.activity())
+                        || self.guard.before(&op, &Held::default()).is_err())
+                {
+                    continue;
                 }
+                // Ordinary releases must also be recognized as ours. During
+                // an emergency post_checked still tries every key/button up.
+                post_checked(&self.session, &self.keyboard, &self.guard, op)?;
             }
             Ok(())
         })
@@ -1572,6 +1571,20 @@ mod drive_tests {
             self.0.lock().unwrap().push(format!("scroll {axis} {steps}"));
         }
     }
+    struct FakeGuard(Arc<Mutex<Vec<String>>>);
+    #[zbus::interface(name = "ai.freefall.Guard")]
+    impl FakeGuard {
+        #[zbus(name = "expect")]
+        fn expect(&self, kind: u32, code: f64, down: f64, _activity: u64) -> Vec<String> {
+            self.0.lock().unwrap().push(format!("expect {kind} {code} {down}"));
+            vec!["1".into()]
+        }
+        #[zbus(name = "delivered")]
+        fn delivered(&self) -> Vec<String> {
+            self.0.lock().unwrap().push("delivered".into());
+            vec!["1".into()]
+        }
+    }
     struct Grant;
     #[zbus::interface(name = "org.freedesktop.portal.Session")]
     impl Grant {
@@ -1626,8 +1639,61 @@ mod drive_tests {
         assert_eq!(&actual[..4], ["8@10,15", "button 272 1", "8@20,30", "button 272 0"]);
         assert!(actual[4].starts_with("scroll 0 "));
         assert_eq!(&actual[5..], ["key 30 1", "key 30 0"]);
+        service
+            .object_server()
+            .at("/FreefallGuard", FakeGuard(posted.clone()))
+            .unwrap();
+        let mut remote = RemoteInput {
+            session: Rc::new(s),
+            guard: Rc::new(Guard::fixture(
+                bus.connect(),
+                service.unique_name().unwrap().to_string(),
+            )),
+            keyboard,
+            held: Held::default(),
+            held_since: 0,
+        };
+        remote.held.apply(&PlannedEvent::KeyDown { key: "shift".into() });
+        remote.release_all().unwrap();
+        let s = &remote.session;
+        let keyboard = &remote.keyboard;
+        post_checked(
+            s,
+            keyboard,
+            &remote.guard,
+            Op::Key {
+                keysym: 97,
+                press: true,
+            },
+        )
+        .unwrap();
+        post_checked(
+            s,
+            keyboard,
+            &remote.guard,
+            Op::Key {
+                keysym: 97,
+                press: false,
+            },
+        )
+        .unwrap();
+        let actual = posted.lock().unwrap().clone();
+        assert_eq!(
+            &actual[7..],
+            [
+                "expect 4 42 0",
+                "key 42 0",
+                "delivered",
+                "expect 4 30 1",
+                "key 30 1",
+                "delivered",
+                "expect 4 30 0",
+                "key 30 0",
+                "delivered"
+            ]
+        );
         service.object_server().remove::<Grant, _>("/grant").unwrap();
-        assert!(guarded_post(&mut held, &events, |_, _| s.active(), |op| notify_op(&s, &keyboard, op)).is_err());
+        assert!(guarded_post(&mut held, &events, |_, _| s.active(), |op| notify_op(s, keyboard, op)).is_err());
         assert_eq!(*posted.lock().unwrap(), actual);
     }
 

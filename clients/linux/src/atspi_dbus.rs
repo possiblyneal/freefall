@@ -61,6 +61,11 @@ pub struct DbusSource {
 }
 
 impl DbusSource {
+    #[cfg(test)]
+    pub(crate) fn fixture(conn: Connection) -> Self {
+        Self { conn }
+    }
+
     /// Connect to the accessibility bus (its address comes from the session
     /// bus), turning toolkit accessibility on for apps that wait for it.
     /// Called only for Private mode (an element table of the bound target);
