@@ -1030,3 +1030,17 @@ def test_instant_deadline_includes_the_first_task_update(monkeypatch):
             assert session.sent_cmd_id is None
 
     asyncio.run(run())
+
+
+def test_linux_preview_does_not_publish_open_receipts_as_notes(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, _):
+            await send(ws, "input.text.append", text="open https://example.org/private")
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, cmd)
+            done = await until(ws, "task.updated", state="done")
+            assert not done["notes"]
+
+    asyncio.run(run())

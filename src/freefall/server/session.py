@@ -2625,7 +2625,10 @@ class Session:
                     # real-011 / real-030: the site's open was acknowledged and
                     # the task ended at once, before the browser showed it.
                     not_front = await self.site_in_front(b, site)
-            self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
+            # The CLI already reports commands with safe previews. Raw
+            # receipts include private arguments and are not planner answers.
+            if self.platform not in ("linux", "windows"):
+                self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if handoff is not None:
                 status = "planner"
                 self.tasks.note(f"instant open found no app named {quote(intent.text)}: planning it", t.id)

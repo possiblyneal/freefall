@@ -531,8 +531,8 @@ impl OwnTasks {
                     .and_then(|notes| notes.last_note())
                     .map(str::trim)
                 && !note.is_empty()
-                // Instant receipts include raw command arguments hidden by the preview.
-                && !note.starts_with("instant: ")
+                // Older brains include raw open targets in command receipts.
+                && !note.starts_with(r#"instant: open ""#)
                 && !spoken.iter().any(|line| line.trim() == note)
             {
                 output(format!("answer: {}", without_typed_text(note)));
@@ -895,7 +895,7 @@ mod tests {
                 ),
                 (
                     TASK_UPDATED,
-                    json!({"task_id":1,"state":"done","title":"first","notes":["draft","Two invoices. type \"hidden\""]}),
+                    json!({"task_id":1,"state":"done","title":"first","notes":["draft","instant: Two invoices. type \"hidden\""]}),
                 ),
                 (SAY, json!({"text":"All filed"})),
                 (
@@ -909,7 +909,7 @@ mod tests {
             .unwrap()
             .join("\n");
         brain.join().unwrap();
-        assert_eq!(out.matches("Two invoices").count(), 1);
+        assert_eq!(out.matches("instant: Two invoices").count(), 1);
         assert_eq!(out.matches("All filed").count(), 1);
         assert!(out.find("Two invoices") < out.find("All filed"));
         assert!(!out.contains("hidden") && !out.contains("draft"));
