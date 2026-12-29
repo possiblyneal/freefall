@@ -1,0 +1,577 @@
+use super::voice::{self, Voice};
+use super::*;
+use freefall_client_core::backend::Backends;
+use freefall_client_core::disclosure;
+use freefall_client_core::protocol::{BrainEvent, SessionCreated, ev};
+use freefall_client_core::safety::Decision;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+const POLL: Duration = Duration::from_millis(10);
+const DELAYS: [u64; 5] = [500, 1000, 2000, 4000, 8000];
+
+pub(super) struct Runtime {
+    settings: Settings,
+    rx: Receiver<(Instant, Command)>,
+    stopping: Arc<AtomicUsize>,
+    fake: bool,
+    accepted: Option<Vec<String>>,
+    voice: Voice,
+    ready: Option<Instant>,
+    pending: Vec<String>,
+    halted: bool,
+    since: Option<Instant>,
+    insert: Option<String>,
+    confirmation: Option<String>,
+    hold: Option<String>,
+}
+
+impl Runtime {
+    pub fn new(
+        settings: Settings,
+        rx: Receiver<(Instant, Command)>,
+        stopping: Arc<AtomicUsize>,
+        fake: bool,
+        gate: audio::Gate,
+    ) -> Self {
+        Self {
+            settings,
+            rx,
+            stopping,
+            fake,
+            accepted: None,
+            voice: Voice::new(gate),
+            ready: None,
+            pending: Vec::new(),
+            halted: false,
+            since: None,
+            insert: None,
+            confirmation: None,
+            hold: None,
+        }
+    }
+
+    pub fn run(
+        mut self,
+        url: &str,
+        cfg: ClientConfig,
+        mut backends: Backends,
+        monitor: monitor::ChannelMonitor,
+    ) -> Result<(), String> {
+        let monitor = Rc::new(RefCell::new(monitor));
+        let mut attempt = 0;
+        loop {
+            let result = match WsTransport::connect_with(url, Duration::from_secs(5), Duration::from_secs(2)) {
+                Ok(socket) => {
+                    let mut client = Client::new(cfg.clone(), socket, backends);
+                    let input = monitor.clone();
+                    client.set_user_monitor(Box::new(move || input.borrow_mut().drain()));
+                    client.enable_interactive_confirmations();
+                    let result = self.connected(&mut client, url, attempt > 0);
+                    self.voice.discard(result.is_err());
+                    self.close_confirmation();
+                    self.voice.gate.check()?;
+                    if client.capture_revoked()
+                        || client.capture_hold().is_some()
+                        || client.stopped()
+                        || self.stopping.load(Ordering::Acquire) > 0
+                    {
+                        return result;
+                    }
+                    backends = client.into_backends();
+                    result
+                }
+                Err(e) => Err(e),
+            };
+            let Err(reason) = result else { return Ok(()) };
+            self.insert = None;
+            if self.ready.is_some() {
+                self.pending.clear();
+                self.since = Some(Instant::now());
+            }
+            if self.ready.take().is_some() {
+                attempt = 0;
+            } else if attempt == 0 {
+                return Err(reason);
+            }
+            let Some(&ms) = DELAYS.get(attempt) else {
+                return Err(format!(
+                    "Freefall could not reach the brain after 5 tries ({reason}). Check Settings > Brain, or ask again to try once more."
+                ));
+            };
+            attempt += 1;
+            emit(
+                json!({"type":"reconnecting","short":"Lost the brain. Reconnecting","attempt":attempt,
+                "message":format!("Freefall lost its connection to the brain ({reason}). It is reconnecting by itself (try {attempt} of 5). Nothing runs until it is back.")}),
+            );
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until {
+                if !monitor.borrow_mut().drain().is_empty() {
+                    return Ok(());
+                }
+                if let Ok((when, cmd)) = self
+                    .rx
+                    .recv_timeout(POLL.min(until.saturating_duration_since(Instant::now())))
+                    && (self.since.is_none_or(|since| when >= since) || self.stopping.load(Ordering::Acquire) > 0)
+                    && !self.offline(cmd)
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn offline(&mut self, cmd: Command) -> bool {
+        match cmd {
+            Command::Cancel | Command::Stop | Command::Key(Shortcut::Lost | Shortcut::Stop) => {
+                return false;
+            }
+            Command::Text { text } => self.pending.push(text),
+            Command::Key(Shortcut::Open) => emit(json!({"type":"open"})),
+            Command::Key(Shortcut::Talk(true)) | Command::Ptt { down: true, .. } | Command::Live { on: true } => {
+                error("Connecting. Talk again when ready.")
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn connected(&mut self, c: &mut Session, url: &str, retry: bool) -> Result<(), String> {
+        let stopping = || self.stopping.load(Ordering::Acquire) > 0;
+        let created = match c.start_desktop(self.settings.confirm_risky.unwrap_or(true), stopping) {
+            Err(_) if stopping() => return Ok(()),
+            value => value?,
+        };
+        let recipients = disclosure::recipients_for(&created, &disclosure::env_base_url, url);
+        let summary = disclosure::line_for(&created, &disclosure::env_base_url, url);
+        let verified = c.cfg.owner_token.is_some();
+        let message = if verified {
+            summary
+        } else {
+            format!("Brain not verified. {summary}")
+        };
+        if !self
+            .accepted
+            .as_ref()
+            .is_some_and(|old| recipients.iter().all(|r| old.contains(r)))
+        {
+            let prompt = owner::random_hex()?;
+            let asked = Instant::now();
+            emit(json!({"type":"consent","id":prompt,"message":message,"recipients":recipients}));
+            loop {
+                if c.poll_user()? == Decision::KillAll {
+                    return Ok(());
+                }
+                if let Ok((when, cmd)) = self.rx.try_recv() {
+                    match cmd {
+                        Command::Consent { id, allow } if id == prompt && when >= asked => {
+                            if !allow {
+                                return Ok(());
+                            }
+                            self.accepted = Some(recipients);
+                            break;
+                        }
+                        other => {
+                            if !self.offline(other) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                c.wait_for_consent(POLL)?;
+            }
+        }
+        if c.poll_user()? == Decision::KillAll || self.stopping.load(Ordering::Acquire) > 0 {
+            return Ok(());
+        }
+        let mut waiting = Instant::now();
+        while !c.capture_once()? {
+            if c.capture_revoked() {
+                return Err("No screen frame was shared".into());
+            }
+            // An idle Wayland stream can have no damage since the previous
+            // socket. Wait for a fresh verified frame before accepting work.
+            let held = match first_frame(c.capture_hold(), waiting.elapsed()) {
+                Ok(held) => held,
+                Err(reason) => {
+                    self.cancel(c)?;
+                    return Err(reason.into());
+                }
+            };
+            if c.capture_hold().is_some() {
+                self.report_hold(c)?;
+            }
+            if held {
+                waiting = Instant::now();
+                self.pending.clear();
+            }
+            for _ in 0..25 {
+                if c.poll_user()? == Decision::KillAll || self.stopping.load(Ordering::Acquire) > 0 {
+                    return Ok(());
+                }
+                while let Ok((when, cmd)) = self.rx.try_recv() {
+                    if self.since.is_some_and(|since| when < since) || (held && matches!(cmd, Command::Text { .. })) {
+                        continue;
+                    }
+                    if !self.offline(cmd) {
+                        return Ok(());
+                    }
+                }
+                c.wait_for_consent(POLL)?;
+            }
+            if held {
+                self.since = Some(Instant::now());
+            }
+        }
+        let ready = Instant::now();
+        self.ready = Some(ready);
+        emit(
+            json!({"type":"ready","message":message,"session":created.session,"verified":verified,
+            "voice_local":created.voice_local,"missing_key_env":created.missing_key_env}),
+        );
+        if retry {
+            emit(
+                json!({"type":"reconnected","short":"Back online","message":"Freefall is connected to the brain again. A task that was running when the connection dropped was stopped; ask again to run it."}),
+            );
+        }
+        for text in self.pending.drain(..) {
+            if self.stopping.load(Ordering::Acquire) > 0 {
+                return Ok(());
+            }
+            c.send_text(&text)?;
+        }
+        self.report_hold(c)?;
+        let mut frame = Instant::now();
+        loop {
+            self.voice.gate.check()?;
+            if c.poll_user()? == Decision::KillAll || (c.stopped() && !self.halted) {
+                self.cancel(c)?;
+                self.since = Some(Instant::now());
+                // Escape is a single stop. A revoked grant or lost safety
+                // monitor continues reporting KillAll. Never resume it.
+                if c.poll_user()? == Decision::KillAll {
+                    return Err("Screen sharing stopped".into());
+                }
+            }
+            for _ in 0..32 {
+                let Ok((when, cmd)) = self.rx.try_recv() else { break };
+                if self.since.is_some_and(|since| when < since)
+                    && !matches!(
+                        cmd,
+                        Command::Cancel | Command::Stop | Command::Key(Shortcut::Lost | Shortcut::Stop)
+                    )
+                {
+                    continue;
+                }
+                if when < ready
+                    && !matches!(
+                        cmd,
+                        Command::Text { .. }
+                            | Command::Stop
+                            | Command::Cancel
+                            | Command::Key(Shortcut::Lost | Shortcut::Open | Shortcut::Stop)
+                    )
+                {
+                    if !self.offline(cmd) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if !self.command(c, &created, cmd, when)? {
+                    return Ok(());
+                }
+                self.voice.gate.check()?;
+            }
+            if self.stopping.load(Ordering::Acquire) > 0 {
+                continue;
+            }
+            self.voice.tick(c, &self.settings, self.fake)?;
+            self.voice.gate.check()?;
+            self.halted = c.stopped();
+            if frame.elapsed() >= Duration::from_millis(250) && !c.stopped() {
+                frame = Instant::now();
+                c.capture_once()?;
+                self.report_hold(c)?;
+                if c.capture_revoked() {
+                    return Err("Screen sharing stopped".into());
+                }
+            }
+            if self.stopping.load(Ordering::Acquire) > 0 {
+                continue;
+            }
+            let mut raw = Value::Null;
+            let event = c.pump_observing(POLL, |s| raw = serde_json::from_str(s).unwrap_or_default())?;
+            if let Some(event) = event {
+                self.brain(c, event, raw)?;
+            }
+            if let Some(id) = &self.insert
+                && let Some(result) = c.results.iter().find(|r| r.cmd_id == *id)
+            {
+                emit(json!({"type":"inserted","ok":result.ok,"dry_run":c.cfg.mode==Mode::DryRun}));
+                self.insert = None;
+            }
+            if self.confirmation.as_deref() != c.pending_confirmation_id() {
+                self.close_confirmation();
+            }
+            c.clear_history();
+        }
+    }
+
+    fn close_confirmation(&mut self) {
+        if let Some(id) = self.confirmation.take() {
+            emit(json!({"type":"confirm_closed","id":id}));
+        }
+    }
+
+    fn report_hold(&mut self, c: &mut Session) -> Result<(), String> {
+        if c.capture_hold() == Some(crate::portal_dbus::SHARING_REVOKED) {
+            self.cancel(c)?;
+            return Err(crate::portal_dbus::SHARING_REVOKED.into());
+        }
+        if self.hold.as_deref() != c.capture_hold() {
+            if self.hold.is_none() && self.ready.is_some() {
+                self.voice.interrupted();
+                voice::live_off();
+                self.insert = None;
+                c.pause_work()?;
+                self.close_confirmation();
+            }
+            self.hold = c.capture_hold().map(str::to_owned);
+            self.since = Some(Instant::now());
+            emit(json!({"type":"capture_hold","message":self.hold}));
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, c: &mut Session) -> Result<(), String> {
+        self.halted = true;
+        self.insert = None;
+        self.voice.interrupted();
+        if !c.stopped() {
+            c.user_stop()?;
+        }
+        c.cancel_confirmation()?;
+        self.close_confirmation();
+        c.release_input();
+        emit(json!({"type":"cancelled"}));
+        Ok(())
+    }
+
+    fn command(
+        &mut self,
+        c: &mut Session,
+        created: &SessionCreated,
+        cmd: Command,
+        when: Instant,
+    ) -> Result<bool, String> {
+        let cmd = match cmd {
+            Command::Key(Shortcut::Talk(down)) => Command::Ptt { down, pointer: None },
+            other => other,
+        };
+        match cmd {
+            Command::Stop | Command::Key(Shortcut::Lost) => {
+                self.cancel(c)?;
+                return Ok(false);
+            }
+            Command::Cancel | Command::Key(Shortcut::Stop) => {
+                if self.hold.is_some() {
+                    self.cancel(c)?;
+                    return Ok(false);
+                }
+                // A Live prompt or deferred restart can exist even when
+                // there is no active task to interrupt.
+                self.cancel(c)?;
+                self.stopping.fetch_sub(1, Ordering::AcqRel);
+            }
+            Command::Key(Shortcut::Changed) => self.voice.binding_changed(c)?,
+            Command::Key(Shortcut::Open) => emit(json!({"type":"open"})),
+            _ if self.stopping.load(Ordering::Acquire) > 0 || self.hold.is_some() => {}
+            Command::Confirm { id, allow } if c.pending_confirmation_id() == Some(id.as_str()) => {
+                c.answer_confirmation(&id, allow)?;
+                if c.pending_confirmation_id().is_none() {
+                    self.close_confirmation();
+                }
+            }
+            Command::Text { text } if !text.trim().is_empty() => {
+                Session::reset_input_interrupt();
+                c.resume_input();
+                c.send_text(&text)?;
+            }
+            Command::Insert { text } => {
+                let text = insert_text(&text);
+                if !text.is_empty() {
+                    Session::reset_input_interrupt();
+                    c.resume_input();
+                    c.insert_answer(&text)?;
+                    self.insert = Some(String::new());
+                }
+            }
+            Command::Ptt { down, pointer } => {
+                if down {
+                    if self.settings.voice_local && created.voice_local != Some(true) {
+                        error("The brain does not keep voice local. Check Settings > Voice.");
+                        return Ok(true);
+                    }
+                    Session::reset_input_interrupt();
+                }
+                self.voice.talk(c, &self.settings, self.fake, down, when, pointer)?;
+            }
+            Command::Live { on: false } => self.voice.end_live(c)?,
+            Command::Live { on: true } => {
+                if self.voice.request_live(
+                    &self.settings,
+                    created,
+                    self.accepted.as_ref().unwrap(),
+                    owner::random_hex()?,
+                ) {
+                    Session::reset_input_interrupt();
+                    self.voice.pressed = when;
+                    self.voice.start_live(c, &self.settings, self.fake)?;
+                }
+            }
+            Command::Consent { id, allow }
+                if self
+                    .voice
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(asked, prompt)| when >= *asked && id == *prompt) =>
+            {
+                self.voice.pending = None;
+                if allow {
+                    let (_, company) = voice::provider(self.settings.live_provider.as_deref());
+                    self.accepted.as_mut().unwrap().push(company.into());
+                    Session::reset_input_interrupt();
+                    self.voice.pressed = when;
+                    self.voice.start_live(c, &self.settings, self.fake)?;
+                } else {
+                    voice::live_off();
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn brain(&mut self, c: &mut Session, event: BrainEvent, mut raw: Value) -> Result<(), String> {
+        match event {
+            BrainEvent::Commands(batch) => {
+                if self.insert.as_deref() == Some("")
+                    && let Some(cmd) = batch.cmds.iter().find(|v| v.line.starts_with("type "))
+                {
+                    self.insert = Some(cmd.cmd_id.clone());
+                }
+                // The panel's progress list needs verbs only. Never hand it
+                // typed values, shortcuts, app names or arbitrary input.
+                let steps: Vec<_> = batch
+                    .cmds
+                    .iter()
+                    .filter_map(|cmd| {
+                        let verb = cmd.line.split_whitespace().next()?;
+                        matches!(
+                            verb,
+                            "click"
+                                | "double"
+                                | "move"
+                                | "drag"
+                                | "scroll"
+                                | "type"
+                                | "press"
+                                | "hold"
+                                | "release"
+                                | "open"
+                        )
+                        .then(|| json!({"line":verb}))
+                    })
+                    .collect();
+                if !steps.is_empty() {
+                    emit(json!({"type":ev::COMMANDS,"data":{"cmds":steps}}));
+                }
+            }
+            BrainEvent::ConfirmRequest(r) => {
+                if self.hold.is_some() {
+                    c.cancel_confirmation()?;
+                    return Ok(());
+                }
+                if c.stopped()
+                    || c.pending_confirmation_id() != Some(r.confirm_id.as_str())
+                    || self.stopping.load(Ordering::Acquire) > 0
+                {
+                    return Ok(());
+                }
+                self.close_confirmation();
+                self.confirmation = Some(r.confirm_id.clone());
+                emit(json!({"type":"confirm","id":r.confirm_id,"message":r.summary,"countdown_s":r.countdown_s}))
+            }
+            BrainEvent::SessionCreated(_) | BrainEvent::AxQuery(_) => {}
+            _ => {
+                let Some(kind) = raw["type"].as_str() else {
+                    return Ok(());
+                };
+                if !freefall_client_core::protocol::BRAIN_TO_CLIENT.contains(&kind) {
+                    return Ok(());
+                }
+                if kind == ev::LIVE_STATE {
+                    if !self.voice.state(c, &raw["data"])? {
+                        return Ok(());
+                    }
+                    self.halted = c.stopped();
+                }
+                if kind == ev::ERROR {
+                    self.insert = None;
+                    raw["message"] = raw["data"]["message"].clone();
+                }
+                emit(raw);
+            }
+        }
+        Ok(())
+    }
+}
+
+// A privacy hold waits for recovery. A compositor that cannot deliver
+// its first buffer must not strand a new session or its queued requests.
+fn first_frame(hold: Option<&str>, elapsed: Duration) -> Result<bool, &'static str> {
+    match hold {
+        None | Some(crate::portal_dbus::WAITING_FOR_FRAME) if elapsed >= crate::portal::FIRST_FRAME_TIMEOUT => {
+            Err("No screen frame was shared")
+        }
+        None | Some(crate::portal_dbus::WAITING_FOR_FRAME) => Ok(false),
+        Some(_) => Ok(true),
+    }
+}
+
+// AnswerText.forInsert strips Unicode Cc and Cf, normalizes whitespace,
+// then limits the number of Unicode scalars, just as the command parser does.
+fn insert_text(text: &str) -> String {
+    static HIDDEN: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[\p{Cc}\p{Cf}]").unwrap());
+    text.split_whitespace()
+        .map(|word| HIDDEN.replace_all(word, ""))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(freefall_client_core::lines::MAX_TYPE_CHARS)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn first_frame_timeout_keeps_privacy_holds_resumable() {
+        let limit = crate::portal::FIRST_FRAME_TIMEOUT;
+        assert!(first_frame(None, limit).is_err());
+        assert!(first_frame(Some(crate::portal_dbus::WAITING_FOR_FRAME), limit).is_err());
+        assert_eq!(first_frame(None, Duration::ZERO), Ok(false));
+        assert_eq!(first_frame(Some("Private field"), limit), Ok(true));
+    }
+
+    #[test]
+    fn answer_insert_strips_bidi_and_control_characters_and_limits_scalars() {
+        assert_eq!(insert_text(" a\n\u{200b} b\u{ad}\u{1}\u{202c} "), "a b");
+        let limit = freefall_client_core::lines::MAX_TYPE_CHARS;
+        assert_eq!(insert_text(&"é".repeat(limit + 1)).chars().count(), limit);
+    }
+}

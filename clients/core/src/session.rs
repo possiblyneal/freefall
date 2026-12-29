@@ -5,6 +5,8 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
+mod desktop;
+
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -330,6 +332,7 @@ pub struct Client<T: Transport> {
     opened_app: Option<String>,
     open_task: Option<String>,
     stopped: bool,
+    capture_failed: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -407,6 +410,7 @@ impl<T: Transport> Client<T> {
             opened_app: None,
             open_task: None,
             stopped: false,
+            capture_failed: false,
             monitor: None,
             clicked: None,
             secure_focus: false,
@@ -474,6 +478,15 @@ impl<T: Transport> Client<T> {
 
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
+        self.handshake(timeout, None, || false)
+    }
+
+    fn handshake(
+        &mut self,
+        timeout: Duration,
+        desktop_confirmations: Option<bool>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<SessionCreated, String> {
         let mut modes = vec![Mode::DryRun];
         if self.cfg.mode != Mode::DryRun {
             modes.push(self.cfg.mode);
@@ -493,6 +506,9 @@ impl<T: Transport> Client<T> {
             && let Some(index) = displays.iter().position(|d| d.id == display)
         {
             displays[..=index].rotate_right(1);
+        }
+        if desktop_confirmations.is_some() {
+            capabilities.extend(["live".into(), "say.stream".into()]);
         }
         let mut create = SessionCreate {
             client: self.cfg.client_name.clone(),
@@ -518,13 +534,22 @@ impl<T: Transport> Client<T> {
             expected = Some(owner::proof(token, owner::Role::Brain, &nonce));
             create.owner_nonce = Some(nonce);
         }
-        self.send(ev::SESSION_CREATE, &create)?;
+        if let Some(confirm) = desktop_confirmations {
+            let mut data = json!(create);
+            data["capture"] = json!(if create.target_app.is_some() { "app" } else { "screen" });
+            if !confirm {
+                data["confirmations"] = json!(false);
+            }
+            self.send(ev::SESSION_CREATE, &data)?;
+        } else {
+            self.send(ev::SESSION_CREATE, &create)?;
+        }
         // No arithmetic that can panic (public #3210): a huge timeout does
         // not overflow the deadline, and the time left is zero, not a panic,
         // when the deadline passes between the check and the subtraction.
         let deadline = deadline_after(timeout);
         let left = || deadline.saturating_duration_since(Instant::now());
-        let Some(expected) = expected else {
+        if expected.is_none() && desktop_confirmations.is_none() {
             while Instant::now() < deadline {
                 let event = self.pump(left()).map_err(another_freefall)?;
                 if let Some(BrainEvent::SessionCreated(c)) = event {
@@ -539,7 +564,15 @@ impl<T: Transport> Client<T> {
         // in the Mac app. A brain started with a token closes a session that
         // does not prove it; one that does not answer is no more ours.
         while Instant::now() < deadline {
-            let text = match self.t.recv(left()) {
+            if cancelled() {
+                return Err("Session stopped".into());
+            }
+            let poll = if desktop_confirmations.is_some() {
+                left().min(Duration::from_millis(50))
+            } else {
+                left()
+            };
+            let text = match self.t.recv(poll) {
                 Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
                 Ok(Some(Incoming::Text(t))) => t,
                 Ok(Some(Incoming::Closed)) => {
@@ -551,7 +584,9 @@ impl<T: Transport> Client<T> {
             let Ok(BrainEvent::SessionCreated(c)) = BrainEvent::parse(&text) else {
                 continue;
             };
-            if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
+            if let Some(expected) = &expected
+                && !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, expected))
+            {
                 return Err(NOT_OURS.into());
             }
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
@@ -621,7 +656,7 @@ impl<T: Transport> Client<T> {
             }
             return Ok(false);
         }
-        let frame = grab?;
+        let frame = grab.inspect_err(|_| self.capture_failed = true)?;
         let focus = self.b.capture.frame_focus_identity();
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
@@ -734,7 +769,17 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
-        self.pump_once(timeout).inspect_err(|_| {
+        self.pump_observing(timeout, |_| {})
+    }
+
+    /// Observe UI payloads after validation and local handling. Sensitive
+    /// commands and confirmations are available only in the typed result.
+    pub fn pump_observing(
+        &mut self,
+        timeout: Duration,
+        observe: impl FnOnce(&str),
+    ) -> Result<Option<BrainEvent>, String> {
+        self.pump_once(timeout, observe).inspect_err(|_| {
             self.approved = None;
             self.pending = None;
             self.queue.clear();
@@ -743,7 +788,7 @@ impl<T: Transport> Client<T> {
         })
     }
 
-    fn pump_once(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+    fn pump_once(&mut self, timeout: Duration, observe: impl FnOnce(&str)) -> Result<Option<BrainEvent>, String> {
         if self
             .pending
             .as_ref()
@@ -773,6 +818,15 @@ impl<T: Transport> Client<T> {
                 return Ok(None);
             }
             request.summary = confirmation_summary(&request.summary);
+        }
+        if !matches!(
+            event,
+            BrainEvent::Commands(_)
+                | BrainEvent::ConfirmRequest(_)
+                | BrainEvent::AxQuery(_)
+                | BrainEvent::SessionCreated(_)
+        ) {
+            observe(&text);
         }
         Ok(Some(event))
     }
@@ -1447,6 +1501,20 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
+        self.interrupt(scope)?;
+        Ok(d)
+    }
+
+    fn interrupt(&mut self, scope: NackScope) -> Result<(), String> {
+        if self.interactive && matches!(scope, NackScope::Escape) {
+            // A command already on the wire may arrive after the user
+            // resumes. Only frames from after this stop may authorize it.
+            self.frames.clear();
+            self.frame_focus.clear();
+            self.tables.clear();
+            self.reported_focus = None;
+            self.last_table_context = None;
+        }
         let released = self.release_input();
         self.cancel_confirmation()?;
         self.wake = None;
@@ -1472,8 +1540,7 @@ impl<T: Transport> Client<T> {
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
-        self.send_results()?;
-        Ok(d)
+        self.send_results()
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the

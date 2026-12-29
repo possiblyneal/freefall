@@ -22,6 +22,8 @@ pub trait Capture {
     fn privacy_hold(&self) -> Option<&'static str> {
         None
     }
+    /// Discard stale buffers and request damage for a new desktop connection.
+    fn request_fresh_frame(&mut self) {}
     /// A verified static stream has no new buffer to encode.
     fn unchanged(&self) -> bool {
         false

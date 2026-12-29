@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use zbus::blocking::{Connection, MessageIterator};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
+use crate::desktop::{Shortcut, Shortcuts};
 use crate::guard::{Evidence, Guard, UNKNOWN};
 use crate::input::{self, Op};
 use crate::keysyms;
@@ -433,6 +435,9 @@ pub struct PortalSession {
     pub fd: Option<OwnedFd>,
 }
 
+pub(crate) const WAITING_FOR_FRAME: &str = "Screen paused. Waiting for a fresh frame from the compositor.";
+pub(crate) const SHARING_REVOKED: &str = "The desktop stopped sharing or revoked permission";
+
 impl PortalSession {
     fn active(&self) -> Result<(), String> {
         let reply = crate::bus::with_timeout(
@@ -445,7 +450,7 @@ impl PortalSession {
                 &(SESSION, "version"),
             ),
         )
-        .map_err(|_| "The desktop stopped sharing or revoked permission")?;
+        .map_err(|_| SHARING_REVOKED)?;
         let version: OwnedValue = reply.body().deserialize().map_err(e)?;
         u32::try_from(version).map_err(e)?;
         Ok(())
@@ -625,6 +630,13 @@ impl Capture for PortalCapture {
     fn set_see_freefall(&mut self, see: bool) {
         self.see = see;
     }
+    fn request_fresh_frame(&mut self) {
+        // Start a new verification interval. The next refresh discards
+        // cached pixels and requests a repaint, even on an idle screen.
+        self.before = None;
+        self.pending = None;
+        self.hold = Some(WAITING_FOR_FRAME);
+    }
     fn unchanged(&self) -> bool {
         self.hold.is_none() && self.pending.is_none()
     }
@@ -657,7 +669,7 @@ impl Capture for PortalCapture {
         self.pending = None;
         self.hold = Some(UNKNOWN);
         if self.session.active().is_err() {
-            self.hold = Some("The desktop stopped sharing or revoked permission");
+            self.hold = Some(SHARING_REVOKED);
             self.before = None;
             return;
         }
@@ -686,7 +698,7 @@ impl Capture for PortalCapture {
                 if was_ready && self.guard.verify().is_ok() {
                     self.hold = None;
                 } else {
-                    self.hold = Some("Screen paused. Waiting for a fresh frame from the compositor.");
+                    self.hold = Some(WAITING_FOR_FRAME);
                     // Retain the lower bound. A one-off frame may arrive
                     // between refreshes while the display is otherwise idle.
                     if was_ready {
@@ -730,7 +742,7 @@ impl Capture for PortalCapture {
         let (f, presented) = match self.pending.take() {
             Some(res) => res?,
             None => {
-                self.hold = Some("Screen paused. Waiting for a fresh frame from the compositor.");
+                self.hold = Some(WAITING_FOR_FRAME);
                 self.before = Some(before);
                 return Err(UNKNOWN.into());
             }
@@ -779,7 +791,7 @@ impl Capture for PortalCapture {
             let before_stamp = before.presented;
             self.before = Some(retry_baseline(before, after));
             self.hold = Some(if presented <= before_stamp {
-                "Screen paused. Waiting for a fresh frame from the compositor."
+                WAITING_FOR_FRAME
             } else {
                 reason
             });
@@ -1165,10 +1177,78 @@ fn shortcut_stop(msg: &zbus::Message, owner: &str, session: &OwnedObjectPath) ->
     }
 }
 
+fn activation(msg: &zbus::Message, owner: &str, session: &OwnedObjectPath) -> Option<Shortcut> {
+    let h = msg.header();
+    if msg.message_type() != zbus::message::Type::Signal
+        || h.sender()?.as_str() != owner
+        || h.interface()?.as_str() != GS
+        || h.path()?.as_str() != OBJECT
+    {
+        return None;
+    }
+    let down = match h.member()?.as_str() {
+        "Activated" => true,
+        "Deactivated" => false,
+        _ => return None,
+    };
+    let (handle, id, _, _) = msg
+        .body()
+        .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+        .ok()?;
+    if handle != *session {
+        return None;
+    }
+    match id.as_str() {
+        "freefall-talk" => Some(Shortcut::Talk(down)),
+        "freefall-open" if down => Some(Shortcut::Open),
+        monitor::STOP_SHORTCUT_ID if down => Some(Shortcut::Stop),
+        _ => None,
+    }
+}
+
+// The binding response and subsequent portal signals arrive on different
+// threads. Once either sees Stop, losing it must end the session.
+struct BindingPolicy {
+    require_stop: AtomicBool,
+}
+
+impl BindingPolicy {
+    fn new(require_stop: bool) -> Self {
+        Self {
+            require_stop: require_stop.into(),
+        }
+    }
+
+    fn retain(&self, keys: &[(String, String)]) -> bool {
+        if monitor::bound_trigger(keys).is_ok() {
+            self.require_stop.store(true, Ordering::Release);
+            return true;
+        }
+        !self.require_stop.load(Ordering::Acquire)
+            && keys
+                .iter()
+                .any(|(id, key)| matches!(id.as_str(), "freefall-talk" | "freefall-open") && !key.trim().is_empty())
+    }
+}
+
+fn deliver_key(key: Shortcut, panel: impl FnOnce(Shortcut) -> bool, tx: &Sender<monitor::Signal>) -> bool {
+    let sent = panel(key);
+    if key == Shortcut::Stop {
+        // A panel launched without Stop has no separate stop monitor.
+        // Its shortcut event still immediately interrupts input and audio.
+        let _ = tx.send(monitor::Signal::Stop);
+    }
+    sent
+}
+
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
 /// activations from a thread: the keys the compositor bound. Fails when the
 /// portal backend lacks it or binds no keys.
 pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, String> {
+    bind_shortcuts(tx, None)
+}
+
+pub(crate) fn bind_shortcuts(tx: Sender<monitor::Signal>, desktop: Option<Shortcuts>) -> Result<String, String> {
     let mut p = Portal::connect()?;
     // An unsandboxed client must name an app id on the bus before it can bind
     // GlobalShortcuts; GNOME refuses with "An app id is required" (public
@@ -1191,18 +1271,71 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, Str
     let token = p.token();
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token.as_str()));
-    let mut props: HashMap<&str, Value> = HashMap::new();
-    props.insert("description", Value::from("Stop Freefall (everything it is doing)"));
-    props.insert("preferred_trigger", Value::from(monitor::STOP_SHORTCUT_TRIGGER));
-    let shortcuts = vec![(monitor::STOP_SHORTCUT_ID, props)];
+    fn binding<'a>(id: &'static str, description: &'static str, trigger: &'a str) -> (&'static str, Options<'a>) {
+        let mut props = Options::new();
+        props.insert("description", Value::from(description));
+        props.insert("preferred_trigger", Value::from(trigger));
+        (id, props)
+    }
+    let stop = desktop
+        .as_ref()
+        .map_or(monitor::STOP_SHORTCUT_TRIGGER, |d| d.stop.as_str());
+    let mut shortcuts = vec![binding(
+        monitor::STOP_SHORTCUT_ID,
+        "Stop Freefall (everything it is doing)",
+        stop,
+    )];
+    if let Some(d) = &desktop {
+        shortcuts.push(binding("freefall-talk", "Hold to talk to Freefall", &d.talk));
+        shortcuts.push(binding("freefall-open", "Open Freefall", &d.open));
+    }
+    let events = desktop.as_ref().map(|d| d.events.clone());
     // Drain the bounded message queue while the dialog is open. The
     // iterator keeps this dedicated connection alive after binding.
+    let policy = std::sync::Arc::new(BindingPolicy::new(desktop.as_ref().is_none_or(|d| d.require_stop)));
+    let changes = policy.clone();
     let watched = session.clone();
+    let (bound_tx, bound_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("freefall-stop-shortcut".into())
         .spawn(move || {
             for message in messages {
                 let Ok(msg) = message else { break };
+                if let Some(events) = &events {
+                    if let Some(key) = activation(&msg, &owner, &watched) {
+                        if !deliver_key(key, |key| events.shortcut(key), &tx) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let h = msg.header();
+                    if h.sender().is_some_and(|s| s.as_str() == owner)
+                        && h.interface().is_some_and(|i| i.as_str() == GS)
+                        && h.member().is_some_and(|m| m.as_str() == "ShortcutsChanged")
+                        && h.path().is_some_and(|p| p.as_str() == OBJECT)
+                        && let Ok((path, keys)) = msg
+                            .body()
+                            .deserialize::<(OwnedObjectPath, Vec<(String, HashMap<String, OwnedValue>)>)>()
+                        && path == watched
+                    {
+                        let bindings = keys
+                            .into_iter()
+                            .map(|(id, mut props)| {
+                                let key = props
+                                    .remove("trigger_description")
+                                    .and_then(|v| String::try_from(v).ok())
+                                    .unwrap_or_default();
+                                (id, key)
+                            })
+                            .collect::<Vec<_>>();
+                        events.shortcut(Shortcut::Changed);
+                        Shortcuts::report(&bindings);
+                        if !changes.retain(&bindings) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 if shortcut_stop(&msg, &owner, &watched) {
                     break;
                 }
@@ -1210,23 +1343,49 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, Str
             // ChannelMonitor reports the disconnected sender as one stop,
             // including when the bus itself disappears.
             freefall_client_core::session::interrupt_input();
+            if let Some(events) = events
+                && bound_rx.recv() == Ok(true)
+            {
+                events.shortcut(Shortcut::Lost);
+            }
             drop(tx);
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
-    let bound = p
-        .request(
+    // As in upstream #1916, reuse Plasma's saved bindings on launch.
+    // Preserve deliberate unbindings too. Only ask for missing actions.
+    let existing = desktop.as_ref().and_then(|_| {
+        let list = p.token();
+        let opts = Options::from([("handle_token", Value::from(list.as_str()))]);
+        p.request(GS, "ListShortcuts", &list, &(ObjectPath::from(&session), opts))
+            .ok()
+            .and_then(|result| result.get("shortcuts").map(|v| parse_shortcuts(v)))
+    });
+    let result = if let Some(keys) =
+        existing.filter(|keys| shortcuts.iter().all(|(id, _)| keys.iter().any(|(key, _)| key == id)))
+    {
+        Ok(keys)
+    } else {
+        p.request(
             GS,
             "BindShortcuts",
             &token,
             &(ObjectPath::from(&session), shortcuts, "", o),
         )
-        .and_then(|results| {
-            let keys = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-            monitor::bound_trigger(&keys)
-        });
+        .map(|results| results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default())
+    };
+    let keep = result.as_ref().is_ok_and(|keys| policy.retain(keys));
+    let bound = result.and_then(|keys| {
+        if desktop.is_some() {
+            Shortcuts::report(&keys);
+        }
+        monitor::bound_trigger(&keys)
+    });
+    let _ = bound_tx.send(keep);
     bound.map_err(|err| {
         // Do not leave a blocked signal reader behind after cancellation.
-        let _ = p.conn.close();
+        if !keep {
+            let _ = p.conn.close();
+        }
         monitor::bind_error(err, &app_id, &registered)
     })
 }
@@ -1240,8 +1399,117 @@ mod tests {
     const HERE: &str = "/org/freedesktop/portal/desktop/session/test/here";
     const OTHER: &str = "/org/freedesktop/portal/desktop/session/test/other";
 
+    #[test]
+    fn partial_desktop_bindings_keep_talk_without_claiming_stop() {
+        let keys = [
+            ("freefall-talk".into(), "Ctrl+Space".into()),
+            (monitor::STOP_SHORTCUT_ID.into(), "".into()),
+        ];
+        assert!(monitor::bound_trigger(&keys).is_err());
+        assert!(!BindingPolicy::new(true).retain(&keys));
+        assert!(BindingPolicy::new(false).retain(&keys));
+        assert!(!BindingPolicy::new(false).retain(&[("freefall-talk".into(), " ".into())]));
+    }
+
+    #[test]
+    fn partial_talk_rebind_preserves_session_until_stop_is_lost() {
+        let mut keys = [
+            ("freefall-talk".into(), "Ctrl+Space".into()),
+            (monitor::STOP_SHORTCUT_ID.into(), "".into()),
+        ];
+        let panel = BindingPolicy::new(false);
+        let drive = BindingPolicy::new(true);
+        assert!(panel.retain(&keys));
+        assert!(!drive.retain(&keys));
+        keys[0].1 = "Meta+Shift+T".into();
+        assert!(panel.retain(&keys));
+        assert!(!drive.retain(&keys));
+        keys[1].1 = "Meta+Escape".into();
+        assert!(panel.retain(&keys));
+        let bound = BindingPolicy::new(false);
+        assert!(bound.retain(&keys));
+        keys[1].1.clear();
+        assert!(!panel.retain(&keys));
+        assert!(!bound.retain(&keys));
+        assert!(!drive.retain(&keys));
+    }
+
+    #[test]
+    fn stop_added_after_partial_binding_reaches_the_panel() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut keys = Vec::new();
+        let mut send = |key| {
+            keys.push(key);
+            true
+        };
+        assert!(deliver_key(Shortcut::Stop, &mut send, &tx));
+        assert_eq!(rx.try_recv(), Ok(monitor::Signal::Stop));
+        drop(rx);
+        assert!(deliver_key(Shortcut::Stop, &mut send, &tx));
+        assert!(keys == [Shortcut::Stop, Shortcut::Stop]);
+    }
+
     fn stops(msg: Message) -> bool {
         shortcut_stop(&msg, OWNER, &OwnedObjectPath::try_from(HERE).unwrap())
+    }
+
+    #[test]
+    fn desktop_keys_are_scoped_to_the_portal_owner_and_session() {
+        let key = |sender: &str, path: &str, id: &str, edge: &str| {
+            let msg = Message::signal(OBJECT, GS, edge)
+                .unwrap()
+                .sender(sender)
+                .unwrap()
+                .build(&(ObjectPath::try_from(path).unwrap(), id, 1u64, Options::new()))
+                .unwrap();
+            activation(&msg, OWNER, &OwnedObjectPath::try_from(HERE).unwrap())
+        };
+        assert!(key(OWNER, HERE, "freefall-talk", "Activated") == Some(Shortcut::Talk(true)));
+        assert!(key(OWNER, HERE, "freefall-talk", "Deactivated") == Some(Shortcut::Talk(false)));
+        assert!(key(OWNER, HERE, "freefall-open", "Activated") == Some(Shortcut::Open));
+        assert!(key(OWNER, HERE, monitor::STOP_SHORTCUT_ID, "Activated") == Some(Shortcut::Stop));
+        assert!(key(OWNER, OTHER, "freefall-talk", "Activated").is_none());
+        assert!(key(":1.66", HERE, "freefall-talk", "Activated").is_none());
+        assert!(key(OWNER, HERE, "freefall-open", "Deactivated").is_none());
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn both_talk_edges_reach_the_global_shortcut_subscription() {
+        let bus = crate::test_bus::TestBus::start();
+        let portal = bus.connect();
+        portal.request_name(DESTINATION).unwrap();
+        let session = OwnedObjectPath::try_from(HERE).unwrap();
+        let (messages, owner) = shortcut_signals(&bus.connect(), &session).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for msg in messages {
+                let Ok(msg) = msg else { break };
+                if let Some(key) = activation(&msg, &owner, &session) {
+                    tx.send(key).unwrap();
+                    if key == Shortcut::Talk(false) {
+                        break;
+                    }
+                }
+            }
+        });
+        for (edge, down) in [("Activated", true), ("Deactivated", false)] {
+            portal
+                .emit_signal(
+                    None::<&str>,
+                    OBJECT,
+                    GS,
+                    edge,
+                    &(
+                        ObjectPath::try_from(HERE).unwrap(),
+                        "freefall-talk",
+                        1u64,
+                        Options::new(),
+                    ),
+                )
+                .unwrap();
+            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap() == Shortcut::Talk(down));
+        }
     }
 
     #[test]
