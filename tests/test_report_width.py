@@ -30,7 +30,7 @@ def doctor(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(cli, "_config_from_args", lambda args: cfg)
     monkeypatch.setattr(cli, "_perm_checks", lambda: [("Screen Recording", "granted", "needed to see the screen")])
     monkeypatch.setattr(cli, "_local_servers", AsyncMock(return_value=[]))
-    monkeypatch.setattr(cli, "_port_open", lambda *args: False)
+    monkeypatch.setattr(cli, "brain_status", AsyncMock(return_value="not running"))
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
     for check in ("pointer_check", "voice_check", "chatgpt_plan_check"):
         monkeypatch.setattr(cli, check, lambda cfg: ("off", None))
@@ -43,9 +43,9 @@ def doctor(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(displays, "list_displays", lambda: [])
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
 
-    def run(columns: int) -> list[str]:
+    def run(columns: int, *args: str) -> list[str]:
         monkeypatch.setenv("COLUMNS", str(columns))
-        assert cli.main(["doctor"]) == 0
+        assert cli.main(["doctor", *args]) == 0
         return capsys.readouterr().out.splitlines()
 
     return run
@@ -97,3 +97,12 @@ def test_a_very_narrow_terminal_stops_at_the_floor_instead_of_crashing(doctor):
     assert lines
     # the floor keeps the report at the width of its own columns, not at 141
     assert all(fits(line, 32) for line in lines)
+
+
+def test_doctor_uses_selected_brain_port(doctor, monkeypatch):
+    probe = AsyncMock(return_value="not running")
+    monkeypatch.setattr(cli, "brain_status", probe)
+    report = " ".join(doctor(200, "--port", "8799"))
+    probe.assert_awaited_once_with("127.0.0.1", 8799)
+    assert "Brain on 127.0.0.1:8799: not running" in report
+    assert "freefall serve --port 8799" in report

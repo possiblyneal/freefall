@@ -533,3 +533,14 @@ def test_voice_that_stays_on_this_mac_is_never_moved_to_deepseek(monkeypatch):
     cfg = Config(provider="deepseek:deepseek-flash", decider="local")
     serve_notes(cfg)
     assert cfg.stt == "off"  # nor OpenAI without its key (public #1250)
+
+
+@pytest.mark.parametrize("error", [PermissionError("unsafe data directory"), OSError(5, "storage unavailable")])
+def test_serve_reports_non_port_errors(monkeypatch, capsys, error):
+    import freefall.server as server
+
+    monkeypatch.setattr(server, "serve", AsyncMock(side_effect=error))
+    assert main(["serve", "--provider", "fake:demo"]) == 2
+    err = capsys.readouterr().err
+    assert str(error) in err
+    assert "--port" not in err and "in use" not in err
