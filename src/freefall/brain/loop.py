@@ -8339,6 +8339,7 @@ class Brain:
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
             task=self.task,
+            platform=self.cfg.platform,
             frame=frame,
             turn=turn,
             max_turns=self.cfg.max_turns,

@@ -10,11 +10,6 @@ from .. import platforms
 from ..types import Frame
 
 
-def local_platform() -> str:
-    """Resolve the current host at call time, including simulated client hosts."""
-    return platforms.local_platform()
-
-
 # Sequences in a user's note that could pass for prompt structure: code fences,
 # chat-template tokens and role tags, heading or quote markers, separator runs.
 _NOTE_MARKERS = re.compile(
@@ -402,6 +397,7 @@ def build_context(
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
     confirmed_names: bool = False,
+    platform: str | None = None,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
@@ -424,7 +420,7 @@ def build_context(
             lines.extend(f"- {line}" for line in app_lines)
     screen = f"Screenshot: {frame.width}x{frame.height} px"
     if d is not None:
-        unit = "px" if local_platform() == "windows" else "pt"  # the brain's own capture on Windows
+        unit = platforms.display_unit(platform)
         screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
     screen += f", captured at t={frame.t:.2f}s"
     if grid:
