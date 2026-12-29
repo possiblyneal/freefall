@@ -162,6 +162,19 @@ fn a_password_manager_that_opens_during_the_grab_is_hidden_too() {
 }
 
 #[test]
+fn background_table_has_its_own_read_time_when_pixels_are_buffered() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    *h.buffered.borrow_mut() = Some((Instant::now(), fakes::FIXTURE_JPEG.to_vec()));
+    let before = c.now();
+    c.capture_once().unwrap();
+    brain.expect("media");
+    let pixels = brain.expect("media.frame.meta")["captured"].as_f64().unwrap();
+    let table = brain.expect("ax.elements");
+    let read = table["read_t"].as_f64().expect("timestamp of AT-SPI read");
+    assert!(pixels <= before && before <= read && read <= c.now());
+}
+
+#[test]
 fn reading_a_buffer_after_a_click_preserves_when_the_pixels_arrived() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     c.capture_once().unwrap();

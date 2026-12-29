@@ -612,13 +612,22 @@ impl<T: Transport> Client<T> {
             self.frames.pop_front();
         }
         if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+            self.send_table(target, seq, plan.region, size, frame.captured.is_some())?;
         }
         Ok(true)
     }
 
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
+    fn send_table(
+        &mut self,
+        target: TargetBinding,
+        seq: u32,
+        region: [f64; 4],
+        size: [u32; 2],
+        buffered: bool,
+    ) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        // A quiet Wayland stream can reuse pixels that predate this read.
+        let read_t = (buffered && self.cfg.mode == Mode::Background).then(|| self.now());
         self.report_focus(&tree, target)?;
         let snapshot = privacy::action_table(&tree, target, size);
         let offscreen = privacy::gate_table(&tree, target, size, &snapshot.elements);
@@ -667,8 +676,7 @@ impl<T: Transport> Client<T> {
                 truncated: truncated.then_some(true),
                 unchanged: None,
                 offscreen: (!offscreen.is_empty()).then_some(offscreen),
-                // Not stamped here: the brain then pairs as before.
-                read_t: None,
+                read_t,
             },
         )
     }

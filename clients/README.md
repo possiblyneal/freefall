@@ -181,7 +181,9 @@ for the first usable PipeWire frame. If the portal omits the stream size
 or reports an empty size, Freefall uses the frame dimensions. A pause or
 an unreadable frame clears the previous image. A cached frame keeps the
 time Freefall dequeued its PipeWire buffer, so rereading it cannot verify
-a later action. Each refresh waits up to
+a later action. A Background control read has its own timestamp. When
+the image stays unchanged, a fresh change to the targeted control can
+still reach verification. Each refresh waits up to
 2 seconds for a usable frame. If that wait expires, the run ends and
 you need to restart it.
 The capture links only to the portal's own stream: by its `pipewire-serial`

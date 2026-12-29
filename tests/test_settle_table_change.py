@@ -26,7 +26,7 @@ LABEL = dict(RESULT, x=700, y=500, w=100, h=40)
 CLOCK = dict(n=5, role="AXStaticText", value="10:41", id="clock", x=4, y=34, w=80, h=14)
 
 
-def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_done=True, linux=False):
+def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_done=True, linux=False, read_t=None):
     """A click, then done in the same turn. After the click the client sends a
     frame with the same pixels (captured on the client clock; the click was
     posted at 1.5) and an element table: `changed` (the result label now says
@@ -64,7 +64,9 @@ def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_don
                 brain.ring.push(Frame(frame.jpeg, *SIZE, t, display=DISPLAY, changed=False, meta=meta))
             after = brain.ring.seq
             if new_table == "changed":
-                brain.elements.put(table(changed, other, table="t2", seq=after, size=SIZE))
+                updated = table(changed, other, table="t2", seq=after, size=SIZE)
+                updated.read_t = read_t
+                brain.elements.put(updated)
             elif new_table == "elsewhere":
                 brain.elements.put(table(label, elsewhere, table="t2", seq=after, size=SIZE))
             elif new_table == "stale":
@@ -144,4 +146,13 @@ def test_linux_background_press_requires_a_fresh_change_on_the_target(monkeypatc
     assert judged and "3 results" in judged[-1]
     for update in ("stale", "elsewhere"):
         result, _, second, judged = run(linux=True, new_table=update)
+        assert result.status != "done" and REFUSED in second and not judged
+
+
+def test_linux_background_press_with_cached_pixels_needs_a_post_action_read(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+    result, _, _, judged = run(linux=True, captured=1.2, read_t=1.8)
+    assert result.status == "done" and judged and "3 results" in judged[-1]
+    for read_t in (None, 1.4, 1.5):
+        result, _, second, judged = run(linux=True, captured=1.2, read_t=read_t)
         assert result.status != "done" and REFUSED in second and not judged
