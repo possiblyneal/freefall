@@ -253,6 +253,7 @@ def match(
     text: str,
     *,
     last_scroll: tuple[float, int, int] | None = None,
+    pending_scroll: bool = False,
     now: float | None = None,
     platform: str | None = None,
     app: str | None = None,
@@ -262,6 +263,8 @@ def match(
 
     `last_scroll` is (time, dx, dy) of the last scroll that ran in this
     session; "again" and "a little more" match only within 15 s of it.
+    `pending_scroll` lets a list preflight recognize a repeat before
+    the scroll runs. Match it again at dispatch for the actual deltas.
     `platform` (session.create; None: the brain's own OS): zoom uses ctrl off macOS.
     `app` is the app input goes to (the target app, else the frontmost app
     the client reports; None: unknown). Find, back, forward, reload and new
@@ -412,6 +415,9 @@ def match(
     m = _PAGE_KEY.match(low)
     if m:
         return Intent("scroll", pages=1.0 if m.group(1) == "down" else -1.0)
+
+    if pending_scroll and (_ANOTHER_PAGE.match(low) or _REPEAT.match(low)):
+        return Intent("repeat")
 
     if _ANOTHER_PAGE.match(low):
         if last_scroll is not None and now is not None:

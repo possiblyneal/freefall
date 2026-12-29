@@ -970,3 +970,23 @@ def test_keyless_preview_runs_only_a_wholly_local_list(monkeypatch):
 
     asyncio.run(run())
     assert net.calls == []
+
+
+@pytest.mark.parametrize("followup", ["another page", "again"])
+def test_local_list_repeats_the_preceding_scroll(monkeypatch, followup):
+    as_brain_host(monkeypatch, "linux")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    net = NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("dry-run", platform="linux") as (ws, session):
+            await send(ws, "input.text.append", text=f"1. scroll up\n2. {followup}")
+            for title in ("scroll up", followup):
+                command = (await until(ws, "computer.commands"))["cmds"][0]
+                assert command["line"] == "scroll 64 48 0 -360"
+                await ack(ws, command)
+                await until(ws, "task.updated", title=title, state="done")
+            await asyncio.wait_for(session.list_job, 1)
+
+    asyncio.run(run())
+    assert net.calls == []

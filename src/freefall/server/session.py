@@ -1713,7 +1713,7 @@ class Session:
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
-    def instant_request(self, text):
+    def instant_request(self, text, *, pending_scroll=False):
         # Browser shortcuts need the app input goes to: the target, else
         # the app the client reports in front (None when it does not say).
         front = self.state.get("frontmost_app")
@@ -1721,6 +1721,7 @@ class Session:
         return instant.match(
             text,
             last_scroll=self.last_scroll,
+            pending_scroll=pending_scroll,
             now=self.clock.now(),
             platform=self.platform,
             app=app,
@@ -1731,10 +1732,12 @@ class Session:
     def local_previews(self, items):
         """Preflight the whole list before creating tasks or sending any commands."""
         previews = []
+        pending_scroll = False
         for text in items:
-            intent = self.instant_request(text)
+            intent = self.instant_request(text, pending_scroll=pending_scroll)
             if intent is None or routines.match(self.routines, text):
                 return []
+            pending_scroll |= intent.kind in ("scroll", "repeat")
             previews.append(intent)
         return previews
 
@@ -1860,7 +1863,12 @@ class Session:
                 carry = self.last_planned[1] if self.last_planned and self.last_planned[0] in earlier else None
                 try:
                     if i < len(previews):
-                        self.start_instant(t.title, previews[i], "dry-run", decider, user, key=tid)
+                        intent = previews[i]
+                        if intent.kind == "repeat":
+                            intent = self.instant_request(t.title)
+                            if intent is None:
+                                raise instant.InstantError("No recent scroll to repeat.")
+                        self.start_instant(t.title, intent, "dry-run", decider, user, key=tid)
                     else:
                         await self.start(t.title, mode, provider, decider, key=tid, user=user, carry=carry)
                 except Exception as exc:
