@@ -138,6 +138,9 @@ def test_selected_model_reply_counts_with_an_equivalent_alias(doctor):
     assert "All good" in output
 
 
-def test_same_model_on_another_server_does_not_verify_selection(doctor):
+def test_same_model_on_another_server_does_not_verify_selection(doctor, monkeypatch):
+    ping = AsyncMock(return_value=(True, "ok  first token"))
+    monkeypatch.setattr(cli, "_ping", ping)
     _, output = doctor("--ping", "--ping-spec", "lmstudio:local", provider="ollama:local")
+    assert ping.await_args.args[0] == "lmstudio:local"
     assert "ollama:local was not pinged" in output and "All good" not in output
