@@ -74,9 +74,21 @@ pub enum TypedCheck {
 }
 
 /// Resolve and optionally launch a target. The last app id belongs only to this task.
-pub type Opener = fn(&str, Mode, bool, Option<TargetBinding>, &mut Option<String>) -> Result<&'static str, String>;
+pub type Opener = fn(
+    &str,
+    Mode,
+    bool,
+    Option<TargetBinding>,
+    &mut Option<String>,
+    &dyn Fn() -> Result<(), String>,
+) -> Result<&'static str, String>;
 
 pub trait Input {
+    /// Recheck desktop-specific authority after lookup and before dispatch.
+    fn check_open(&self, _mode: Mode) -> Result<(), String> {
+        Ok(())
+    }
+
     fn opener(&self) -> Option<Opener> {
         None
     }

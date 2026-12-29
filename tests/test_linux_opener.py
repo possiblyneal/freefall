@@ -190,3 +190,52 @@ def test_real_gio_resolution_without_launching(tmp_path):
             env=dict(HOME=str(tmp_path), XDG_DATA_HOME=str(tmp_path), XDG_DATA_DIRS=str(tmp_path), PATH="/usr/bin"),
         )
         assert r.returncode == code
+
+
+def test_recheck_after_discovery_before_dispatch():
+    app = App("Browser", "org.example.browser.desktop")
+    gio = SimpleNamespace(AppInfo=SimpleNamespace(get_all=lambda: [app]))
+
+    def stop():
+        raise SystemExit(24)
+
+    with pytest.raises(SystemExit) as stopped:
+        xdg.dispatch("Browser", "", False, None, gio, None, authorize=stop)
+    assert stopped.value.code == 24 and not app.calls
+    with pytest.raises(SystemExit) as attempted:
+        xdg.dispatch("Browser", "", False, None, gio, None, authorize=lambda: None)
+    assert attempted.value.code == 1 and app.calls == [[]]
+
+
+@pytest.mark.parametrize("answer", [b"-", b"+"])
+def test_helper_waits_for_permission_and_returns_only_the_desktop_id(tmp_path, answer):
+    import socket
+
+    py = Path("/usr/bin/python3")
+    if not py.exists() or subprocess.run([str(py), "-I", "-c", "from gi.repository import Gio"]).returncode:
+        pytest.skip("Debian python3-gi required")
+    apps = tmp_path / "applications"
+    apps.mkdir()
+    desktop = "org.example.Test.desktop"
+    (apps / desktop).write_text("[Desktop Entry]\nType=Application\nName=Test\nExec=/usr/bin/true\n")
+    parent, child = socket.socketpair()
+    with (
+        subprocess.Popen(
+            [str(py), "-I", str(SCRIPT), "drive", str(os.getpid()), "1"],
+            stdin=subprocess.PIPE,
+            stdout=child,
+            stderr=subprocess.DEVNULL,
+            env=dict(HOME=str(tmp_path), XDG_DATA_HOME=str(tmp_path), XDG_DATA_DIRS=str(tmp_path), PATH="/usr/bin"),
+        ) as helper,
+        parent,
+        child,
+    ):
+        helper.stdin.write(b"Test\x00")
+        helper.stdin.close()
+        child.close()
+        parent.settimeout(5)
+        assert parent.recv(1) == b"?"
+        assert helper.poll() is None
+        parent.sendall(answer)
+        assert helper.wait(5) == (10 if answer == b"+" else 1)
+        assert parent.recv(512) == (desktop.encode() if answer == b"+" else b"")

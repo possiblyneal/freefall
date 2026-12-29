@@ -1064,6 +1064,61 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
 }
 
 #[test]
+fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_target_rule() {
+    struct Desktop;
+    impl Input for Desktop {
+        fn name(&self) -> &'static str {
+            "desktop"
+        }
+
+        fn opener(&self) -> Option<freefall_client_core::backend::Opener> {
+            Some(|name, mode, activate, target, _, check| {
+                check()?;
+                assert_eq!(name, "Kate");
+                assert_eq!(mode, Mode::Background);
+                assert!(activate);
+                assert!(target.is_none());
+                Ok("app")
+            })
+        }
+
+        fn check_open(&self, mode: Mode) -> Result<(), String> {
+            if mode == Mode::Drive {
+                return Err("overlay_missing".into());
+            }
+            Ok(())
+        }
+
+        fn post(&mut self, _: &[PlannedEvent], _: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
+            panic!("a full-screen Background launch must not grant other input")
+        }
+    }
+
+    for mode in [Mode::Drive, Mode::Background] {
+        let (client_end, brain_end) = mem_pair();
+        let (mut backends, _) = fakes::backends(None);
+        backends.input = Box::new(Desktop);
+        let mut cfg = ClientConfig::new("freefall-linux/0.4");
+        cfg.mode = mode;
+        cfg.drive_consent = true;
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
+        let mut c = Client::new(cfg, client_end, backends);
+        c.start(T).unwrap();
+        brain.expect("session.create");
+        let open = json!([{"cmd_id":"c1", "line":"open \"Kate\"", "activate":true, "mode":mode.as_str()}]);
+        let result = command(&mut brain, &mut c, open);
+        if mode == Mode::Drive {
+            assert_eq!(result[0]["error"], "overlay_missing");
+        } else {
+            assert_eq!(result[0]["observed"], json!({"via":"workspace", "open":"app"}));
+            let press = json!([{"cmd_id":"c2","line":"press a","mode":"background"}]);
+            assert_eq!(command(&mut brain, &mut c, press)[0]["ok"], false);
+        }
+    }
+}
+
+#[test]
 fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
     let (mut c, mut brain, _) = session(Mode::DryRun, false);

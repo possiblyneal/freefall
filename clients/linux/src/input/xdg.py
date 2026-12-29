@@ -147,7 +147,7 @@ def bound(app, identity):
     )
 
 
-def private_open(app, identity, uri, dry, gio, glib):
+def private_open(app, identity, uri, dry, gio, glib, authorize):
     # An interpreter or a profile can serve multiple desktop apps. Deliver
     # only to an already running, unique bus owner with the bound PID.
     service = app.get_id().removesuffix(".desktop")
@@ -175,6 +175,7 @@ def private_open(app, identity, uri, dry, gio, glib):
     except glib.Error:
         raise SystemExit(22) from None
     if not dry:
+        authorize()
         path = "/" + service.replace(".", "/").replace("-", "_")
         bus.call_sync(
             owner,
@@ -189,7 +190,7 @@ def private_open(app, identity, uri, dry, gio, glib):
         )
 
 
-def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=False):
+def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=False, authorize=lambda: None):
     name = name.strip()
     scheme = link(name)
     installed = gio.AppInfo.get_all()
@@ -210,7 +211,7 @@ def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=
             if identity:
                 if target not in browsers:
                     raise SystemExit(22)
-                private_open(target, identity, uri, dry, gio, glib)
+                private_open(target, identity, uri, dry, gio, glib, authorize)
                 return kind, ""
             else:
                 app = next((a for a in browsers if a.get_id() == previous), None)
@@ -226,6 +227,7 @@ def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=
             raise SystemExit(22)
         if kind == 11:
             bus = gio.bus_get_sync(gio.BusType.SESSION, None)
+            authorize()
             bus.call_sync(
                 "org.freedesktop.FileManager1",
                 "/org/freedesktop/FileManager1",
@@ -240,11 +242,13 @@ def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=
             ok = True
         elif identity and kind == 10:
             if not background:
-                private_open(app, identity, None, dry, gio, glib)
+                private_open(app, identity, None, dry, gio, glib, authorize)
             ok = True
         elif app:
+            authorize()
             ok = app.launch_uris([uri], None) if uri else app.launch([], None)
         else:
+            authorize()
             ok = gio.AppInfo.launch_default_for_uri(uri, None)
         if not ok:
             raise SystemExit(1)
@@ -272,8 +276,23 @@ if __name__ == "__main__":
     os.environ.pop("DESKTOP_STARTUP_ID", None)
     if mode == "background" and (not activate or link(name.strip())):
         os.environ["DESKTOP_STARTUP_ID"] = "0"
+
+    def recheck():
+        os.write(result, b"?")
+        if os.read(result, 1) != b"+":
+            sys.exit(1)
+
     kind, app_id = dispatch(
-        name, previous, mode == "dry-run", sys.argv[4:], Gio, GLib, drive=mode == "drive", activate=activate
+        name,
+        previous,
+        mode == "dry-run",
+        sys.argv[4:],
+        Gio,
+        GLib,
+        drive=mode == "drive",
+        activate=activate,
+        authorize=recheck,
     )
-    os.write(result, app_id.encode())
+    if mode != "dry-run":
+        os.write(result, app_id.encode())
     sys.exit(kind)
