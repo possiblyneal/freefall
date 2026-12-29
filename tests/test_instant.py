@@ -1009,3 +1009,24 @@ def test_failed_first_preview_announces_the_queue_before_stopping(monkeypatch):
             await asyncio.wait_for(session.list_job, 1)
 
     asyncio.run(run())
+
+
+def test_instant_deadline_includes_the_first_task_update(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, session):
+            session.cfg.max_seconds = 0.1
+            publish = session.publish_tasks
+
+            async def stall_first_update():
+                monkeypatch.setattr(session, "publish_tasks", publish)
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(session, "publish_tasks", stall_first_update)
+            await send(ws, "input.text.append", text="scroll down")
+            await until(ws, "error", code="timeout")
+            await until(ws, "task.updated", state="stopped")
+            assert session.sent_cmd_id is None
+
+    asyncio.run(run())

@@ -2518,11 +2518,11 @@ class Session:
         handoff = None  # the planner brain an instant open that found no app goes on with
         not_front = None  # why an opened app is not shown in front
         try:
-            # Announce queued siblings before even a planning failure can
-            # make the first update terminal and end the CLI session.
-            await self.publish_tasks()
             self._log_task_start(t.id, instant=intent.kind)
             async with asyncio.timeout(self.cfg.max_seconds):
+                # Announce queued siblings before even a planning failure can
+                # make the first update terminal and end the CLI session.
+                await self.publish_tasks()
                 await self.fresh(allow_held=True)
                 linux_type = intent.kind == "type" and resolve_platform(self.platform) == "linux"
                 b = self.brain(decider=decider, model=NoModel(), offline=linux_type)
