@@ -104,6 +104,45 @@ def test_local_voice_and_reconnect(panel):
     assert view.connected
 
 
+def test_reconnection_retains_the_new_disclosure(panel):
+    view, _ = panel
+    view.receive(dict(type="ready", message="Previous recipients"))
+    view.receive(dict(type="reconnecting", message="Trying again"))
+    view.receive(dict(type="ready", message="New recipients", verified=False, missing_key_env="OPENAI_API_KEY"))
+    view.receive(dict(type="reconnected", message="Back online"))
+    details = view.message.text()
+    assert "New recipients" in details and "Previous recipients" not in details
+    assert "started separately" in details and "OPENAI_API_KEY" in details and "Back online" in details
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_microphone_status_during_a_task(panel, live):
+    from PySide6.QtWidgets import QProgressBar, QLabel
+
+    view, _ = panel
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="task.updated", data=dict(task_id=1, title="Request", state="active")))
+    view.receive(dict(type="microphone", on=True, live=live, level=0.2))
+    meter = view.findChild(QProgressBar)
+    assert meter and meter.isVisible() and meter.accessibleName()
+    quiet = meter.value()
+    view.receive(dict(type="microphone", on=True, live=live, level=0.9))
+    loud = meter.value()
+    assert 0 < quiet < loud < 90
+    view.receive(dict(type="microphone", on=True, live=live, level=0))
+    assert quiet < meter.value() < loud
+    view.receive(dict(type="microphone_warning", message="No microphone audio"))
+    warning = next(w for w in view.findChildren(QLabel) if w.text() == "No microphone audio")
+    assert warning.isVisible() and view.status.text() == "Working"
+    view.receive(dict(type="microphone", on=True, live=live, level=0.5))
+    assert not warning.isVisible()
+    view.receive(dict(type="microphone", on=False, live=False))
+    assert not meter.isVisible()
+    view.receive(dict(type="microphone", on=True, live=live, level=0.5))
+    view.receive(dict(type="reconnecting", message="Trying again"))
+    assert not meter.isVisible() and not view.mic.isChecked()
+
+
 def test_report_excludes_task_and_screen_text(panel, monkeypatch):
     view, _ = panel
     view.receive(dict(type="ready"))

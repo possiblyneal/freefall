@@ -1,5 +1,6 @@
 """Tray command box. The Rust session alone owns input and capture."""
 
+from math import exp
 from time import monotonic
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QCheckBox,
     QGroupBox,
+    QProgressBar,
     QScrollArea,
     QListWidget,
     QDialog,
@@ -138,6 +140,13 @@ class Panel(QWidget):
         if self.mic.icon().isNull():
             self.mic.setText("Talk")
         layout.addWidget(row(self.mic, self.ask))
+        self.meter = QProgressBar()
+        self.meter.setAccessibleName("Microphone level")
+        self.meter.setTextVisible(False)
+        self.mic_warning = label()
+        layout.addWidget(self.meter)
+        layout.addWidget(self.mic_warning)
+        self.microphone(False)
         self.hint = label()
         layout.addWidget(row(self.hint, None, label("Instant: “scroll down”")))
         self.bound_talk = None
@@ -326,6 +335,20 @@ class Panel(QWidget):
     def talk(self):
         self.runtime.send("ptt", down=self.mic.isChecked())
 
+    def microphone(self, on, live=False, level=0):
+        self.mic.setChecked(on and not live)
+        self.mic.setAccessibleName("Stop listening" if self.mic.isChecked() else "Talk")
+        self.mic_warning.hide()
+        self.meter.setVisible(on)
+        if on:
+            # Each worker sample spans 40 ms. Match BuddyModel's attack and release.
+            target = min(level, 1) if level > 0.001 else 0
+            tau = 40 if target > self.level else 180
+            self.level += (target - self.level) * (1 - exp(-40 / tau))
+        else:
+            self.level = 0
+        self.meter.setValue(round(self.level * 100))
+
     def submit(self):
         text = self.ask.text().strip()
         if not text or self.pending or self.held:
@@ -356,7 +379,7 @@ class Panel(QWidget):
         self.pending.clear()
         self.ask.setEnabled(True)
         self.live.setChecked(False)
-        self.mic.setChecked(False)
+        self.microphone(False)
         self.detail.setText("Talk while it watches and acts")
         for task in self.tasks.values():
             if task["state"] == "active":
@@ -458,6 +481,9 @@ class Panel(QWidget):
 
             dialog.finished.connect(answer)
             dialog.open()
+        elif kind == "reconnected" and self.connected:
+            # The worker sends ready with the new disclosure immediately before this notice.
+            self.message.setText("\n".join(filter(None, (self.message.text(), message))))
         elif kind in ("ready", "reconnected"):
             if not self.connected:
                 self.connection += 1
@@ -506,7 +532,7 @@ class Panel(QWidget):
             if self.held:
                 self.session += 1
                 self.pending.clear()
-                self.mic.setChecked(False)
+                self.microphone(False)
                 self.live.setChecked(False)
                 self.detail.setText("Talk while it watches and acts")
             self.refresh()
@@ -554,17 +580,21 @@ class Panel(QWidget):
             self.copy_note.setText(
                 "Dry run" if data.get("dry_run") else "Inserted" if data.get("ok") else "Could not insert"
             )
-        elif kind == "microphone_warning" and self.status.text() in ("Listening", "Ready"):
-            self.message.setText(message)
+        elif kind == "microphone_warning" and not self.meter.isHidden():
+            self.mic_warning.setText(message)
+            self.mic_warning.show()
+            self.meter.setValue(0)
+            self.level = 0
         elif kind == "live.transcript":
             self.detail.setText(data.get("text", ""))
         elif kind == "live.activity":
             self.detail.setText("Speaking" if data["who"] == "agent" and data["active"] else "Listening and watching")
         elif kind == "microphone":
-            self.mic.setChecked(data["on"] and not data.get("live"))
+            self.microphone(data["on"], data.get("live"), data.get("level", 0))
             if not data.get("live") and not self.current:
-                self.state("Listening" if data["on"] else "Ready")
-            self.mic.setAccessibleName("Stop listening" if self.mic.isChecked() else "Talk")
+                status = "Listening" if data["on"] else "Ready"
+                if status != self.status.text():
+                    self.state(status)
         elif kind == "live.state":
             self.live.setChecked(data["on"])
             self.detail.setText(
