@@ -542,7 +542,7 @@ impl OwnTasks {
                 };
             }
         } else if (self.0.is_empty() && task.origin.as_deref() != Some("model"))
-            || (task.origin.as_deref() == Some("user") && task.state == "queued")
+            || (matches!(task.origin.as_deref(), Some("user") | None) && task.state == "queued")
         {
             self.0.push(TrackedTask {
                 update: task,
@@ -1512,6 +1512,11 @@ mod tests {
         let user = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t", "origin": "user"});
         let model = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "m", "origin": "model"});
         let bare = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t"});
+
+        assert_eq!(
+            run(&[bare(1, "active"), bare(2, "queued"), bare(1, "done")], None),
+            Err(TASK_TIMEOUT.into())
+        );
 
         // Both a skipped tail and a keep-going tail must be accounted for.
         let mut list = vec![
