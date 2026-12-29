@@ -78,10 +78,10 @@ class Activity(QWidget):
         self.raise_()
         self.adjustSize()
 
-    def change(self, status):
+    def change(self, status, drive):
         self.status.setText(status)
         self.setVisible(
-            self.pill is not None or status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error")
+            drive or self.pill is not None or status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error")
         )
         self.adjustSize()
 
@@ -138,6 +138,7 @@ class Panel(QWidget):
         layout.addWidget(row(self.mic, self.ask))
         self.hint = label()
         layout.addWidget(row(self.hint, None, label("Instant: “scroll down”")))
+        self.bound_talk = ""
         self.shortcut = label()
         self.shortcut.hide()
         layout.addWidget(self.shortcut)
@@ -203,7 +204,7 @@ class Panel(QWidget):
 
     def refresh(self):
         p = self.p
-        self.hint.setText(f"Hold {display(p['talk_shortcut'])} to talk from any app")
+        self.hint.setText(f"Hold {self.bound_talk or display(p['talk_shortcut'])} to talk from any app")
         self.live.setEnabled(self.connected and not (p.voice_local or self.local_voice))
         self.mic.setEnabled(self.connected)
         self.ask.setEnabled(not self.pending)
@@ -363,7 +364,7 @@ class Panel(QWidget):
         self.last_status += 1
         sequence = self.last_status
         self.status.setText(status)
-        self.activity.change(status)
+        self.activity.change(status, self.connected and self.p.mode == "drive")
         if status in ("Done", "Error"):
             QTimer.singleShot(
                 2000, lambda: self.state("Ready") if self.last_status == sequence and self.connected else None
@@ -421,8 +422,9 @@ class Panel(QWidget):
             self.present()
         elif kind == "consent":
             if self.consent:
-                self.runtime.send("consent", allow=False)
-                return
+                self.consent.reject()
+            worker = self.runtime.generation
+            identity = event.get("id")
             dialog = self.consent = QDialog(self)
             dialog.setWindowTitle("Before Freefall starts")
             layout = QVBoxLayout(dialog)
@@ -436,9 +438,11 @@ class Panel(QWidget):
             n = self.session
 
             def answer(result):
+                if self.consent is not dialog:
+                    return
                 self.consent = None
-                if n == self.session:
-                    self.runtime.send("consent", allow=result == QDialog.Accepted)
+                if n == self.session and worker == self.runtime.generation:
+                    self.runtime.send("consent", id=identity, allow=result == QDialog.Accepted)
                 dialog.deleteLater()
 
             dialog.finished.connect(answer)
@@ -462,6 +466,9 @@ class Panel(QWidget):
                 self.submit()
         elif kind in ("stopped", "failure", "reconnecting"):
             self.connected = False
+            if kind != "reconnecting":
+                self.bound_talk = ""
+                self.shortcut.hide()
             self.reset_task()
             self.state("Connecting" if kind == "reconnecting" else "Not reachable")
             self.message.setText(message)
@@ -541,5 +548,11 @@ class Panel(QWidget):
             self.shortcut.setText(message)
             self.shortcut.show()
         elif kind == "shortcuts":
-            self.shortcut.hide()
-            self.hint.setText(f"Hold {data.get('talk', '')} to talk from any app")
+            self.bound_talk = data.get("talk") or ""
+            self.shortcut.setText(
+                "   ".join(
+                    f"{name}: {data[key]}" for key, name in (("open", "Open"), ("stop", "Stop")) if data.get(key)
+                )
+            )
+            self.shortcut.setVisible(bool(self.shortcut.text()))
+            self.refresh()

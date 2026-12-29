@@ -70,7 +70,7 @@ def test_stop_revokes_consent_and_clears_pending(panel):
     view.receive(dict(type="consent", message="Provider has changed"))
     view.stop()
     view.receive(dict(type="ready"))
-    assert sent == [dict(type="consent", allow=False), dict(type="cancel")]
+    assert sent == [dict(type="consent", id=None, allow=False), dict(type="cancel")]
 
 
 def test_partial_is_never_actionable(panel):
@@ -233,3 +233,112 @@ raise SystemExit(shell.main())
     finally:
         first.terminate()
         first.wait(10)
+
+
+def test_portal_bindings_survive_refresh(panel):
+    view, _ = panel
+    view.receive(dict(type="shortcuts", talk="Meta+T", open="Meta+O", stop="Meta+S"))
+    view.receive(dict(type="ready"))
+    assert "Meta+T" in view.hint.text()
+    assert "Meta+O" in view.shortcut.text() and "Meta+S" in view.shortcut.text()
+    view.receive(dict(type="shortcut_error", message="Talk is unavailable"))
+    assert "unavailable" in view.shortcut.text()
+
+
+def test_drive_stop_remains_visible_while_connected(panel):
+    view, _ = panel
+    view.p.select("ollama")
+    view.p.set("drive_consent", True)
+    view.p.set("mode", "drive")
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="microphone", on=True, live=False))
+    assert view.activity.isVisible()
+    assert view.activity.windowFlags() & Qt.WindowDoesNotAcceptFocus
+    view.receive(dict(type="reconnecting", message="Lost connection"))
+    assert not view.activity.isVisible()
+
+
+@pytest.mark.skipif(not os.environ.get("FREEFALL_TEST_CLIENT"), reason="requires a desktop worker build")
+def test_resident_session(tmp_path, monkeypatch):
+    """Use the real JSONL boundary, a loopback brain and synthetic devices only."""
+    import asyncio
+    from unittest.mock import patch
+
+    from websockets.asyncio.server import serve
+    from brain_host import as_brain_host
+
+    from freefall.config import Config
+    from freefall.providers.fake import FakeProvider
+    from freefall.server import Hub
+
+    as_brain_host(monkeypatch, "linux")
+    token = "fixture-owner-token-00000000000000"
+
+    class SyntheticRuntime(Runtime):
+        def process(self, owner):
+            proc = super().process({"FREEFALL_OWNER_TOKEN": token, "FREEFALL_OWNER_BRAIN": self.url})
+            start = proc.start
+            proc.start = lambda program, args: start(program, [*args, "--fake"])
+            return proc
+
+    app = QApplication.instance() or QApplication([])
+    p = Preferences(QSettings(str(tmp_path / "prefs.ini"), QSettings.IniFormat))
+    p.set("auto", False)
+    runtime = SyntheticRuntime(app, p, client=os.environ["FREEFALL_TEST_CLIENT"])
+    view = Panel(p, runtime, lambda: None, lambda: None, lambda: None)
+
+    async def until(predicate):
+        async with asyncio.timeout(15):
+            while not predicate():
+                app.processEvents()
+                assert view.status.text() != "Not reachable", view.message.text()
+                await asyncio.sleep(0.01)
+
+    async def exercise():
+        hub = Hub(Config(provider="fake", decider="fake", stt="fake:fixture", grounder=""), owner_token=token)
+        async with serve(hub.websocket, "127.0.0.1", 0) as server:
+            p.set("brain", f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/session")
+            runtime.launch()
+            try:
+                await until(lambda: view.consent)
+                view.consent.accept()
+                await until(lambda: view.connected)
+                assert "started separately" not in view.message.text()
+                view.present()
+                view.ask.setText("fixture request")
+                QTest.keyClick(view.ask, Qt.Key_Return)
+                view.hide()
+                await until(lambda: "fixture request" in view.recent.text())
+                view.present()
+                view.mic.click()
+                await until(lambda: view.status.text() == "Listening")
+                await until(lambda: next(iter(hub.sessions)).audio)
+                view.mic.click()
+                await until(lambda: len(view.tasks) == 2 and not view.current)
+                assert len(hub.sessions) == 1
+                assert all(t["state"] == "done" for t in view.tasks.values())
+                view.stop()
+            finally:
+                runtime.shutdown()
+                view.close()
+                view.activity.hide()
+                view.deleteLater()
+                app.processEvents()
+
+    with patch("freefall.server.session.get_provider", return_value=FakeProvider(script='done "finished"\n')):
+        asyncio.run(exercise())
+
+
+def test_superseded_consent_cannot_approve_new_recipient(panel):
+    view, sent = panel
+    view.receive(dict(type="consent", message="First", id="one"))
+    first = view.consent
+    view.receive(dict(type="consent", message="Replacement", id="two"))
+    first.accept()
+    assert not any(event["allow"] for event in sent)
+    view.consent.accept()
+    assert sent[-1] == dict(type="consent", id="two", allow=True)
+    view.receive(dict(type="consent", message="Different worker", id="three"))
+    view.runtime.generation += 1
+    view.consent.accept()
+    assert sent[-1]["id"] == "two"
