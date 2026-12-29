@@ -132,12 +132,18 @@ impl Canvas {
         n * (y2 - y1) as usize
     }
 
-    /// Box-average down by an integer factor so the width is at most `max_w`.
+    /// Box-average by one factor for both axes, respecting the server area cap.
     pub fn fit_width(self, max_w: u32) -> Canvas {
-        if self.width <= max_w || max_w == 0 {
+        // Match the decoded pixel limit in freefall.server.session.
+        const MAX_PIXELS: u64 = 16_000_000;
+        let mut factor = if max_w == 0 { 1 } else { self.width.div_ceil(max_w) };
+        while u64::from(self.width / factor) * u64::from(self.height / factor) > MAX_PIXELS {
+            factor += 1;
+        }
+        if factor == 1 {
             return self;
         }
-        let k = self.width.div_ceil(max_w) as usize;
+        let k = factor as usize;
         let (w, h) = (self.width as usize / k, self.height as usize / k);
         let mut rgb = vec![0u8; w * h * 3];
         for y in 0..h {
@@ -382,6 +388,26 @@ mod tests {
         assert_eq!(lit, vec![5, 6, 9, 10]);
         assert_eq!(c.paste(&white, 3, 3, 10, 10, [0, 0, 4, 4]), 0, "outside the canvas");
         assert_eq!(c.paste(&white[..5], 3, 3, 0, 0, [0, 0, 4, 4]), 0, "short source");
+    }
+
+    #[test]
+    fn maximum_width_still_respects_the_server_pixel_limit() {
+        use freefall_client_core::plan::Mapping;
+        for (w, h, expected) in [
+            (7680, 2160, [3840, 1080]),
+            (2160, 7680, [1080, 3840]),
+            (1920, 1080, [1920, 1080]),
+        ] {
+            let c = Canvas::black(w, h).fit_width(*crate::MAX_WIDTH_RANGE.end());
+            assert_eq!([c.width, c.height], expected);
+            let map = Mapping {
+                region: [0., 0., w.into(), h.into()],
+                frame: expected,
+            };
+            let point = map.to_global((c.width / 2).into(), (c.height / 2).into()).unwrap();
+            assert!((point.0 - f64::from(w / 2)).abs() <= 1.);
+            assert!((point.1 - f64::from(h / 2)).abs() <= 1.);
+        }
     }
 
     #[test]

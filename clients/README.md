@@ -56,7 +56,8 @@ twice, the run stops with an error instead of dropping the first one. For
 several tasks, put them in one `--text` as a numbered list, one task per line.
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
-`--max-width N` (320 to 7680) sets another cap. A vision model on this
+`--max-width N` (320 to 7680) sets another cap. Both orientations also stay
+within the server limit of 16 million pixels. A vision model on this
 computer (Ollama, LM Studio, vLLM) can take over a minute to read a 1920 px
 screenshot on a small GPU or the CPU; `--max-width 1280` sends 960 px on a
 1920-wide screen and answers much sooner (public #1225). The brain gives a
