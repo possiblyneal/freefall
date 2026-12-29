@@ -38,6 +38,8 @@ the output again on each probe. A Private request stops before the picker
 because the KDE window stream lacks owner evidence. It never falls back
 to a monitor. Other compositors cannot supply the required KWin checks.
 
+When a frame cannot be distinguished from a queued image, Freefall
+withholds it and requests a repaint from KWin on the next capture.
 If sharing pauses, check accessibility and focus a supported field in the
 intended app. Close sensitive windows or continue without screen sharing
 if the app cannot report its focused control. The client checks the active

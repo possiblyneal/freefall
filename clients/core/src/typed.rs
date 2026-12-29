@@ -13,15 +13,21 @@ const QUOTES: [(char, char); 5] = [('"', '"'), ('\'', '\''), ('“', '”'), ('�
 /// replaced by its length, to the closing quote on that line or, without
 /// one, to the end of the line.
 pub fn without_typed_text(s: &str) -> String {
-    s.split_inclusive('\n').map(line).collect()
+    s.split_inclusive('\n').map(|s| line(s, false)).collect()
 }
 
-fn line(s: &str) -> String {
+/// A confirmation is raw command text. Never infer prose or an already
+/// sanitized value from its spelling, even if it resembles our output.
+pub fn confirmation_summary(s: &str) -> String {
+    s.split_inclusive('\n').map(|s| line(s, true)).collect()
+}
+
+fn line(s: &str, raw: bool) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < chars.len() {
-        if let Some((verb_end, open)) = type_start(&chars, i) {
+        if let Some((verb_end, open)) = type_start(&chars, i, raw) {
             let body_end = chars.len() - usize::from(chars.last() == Some(&'\n'));
             let quoted = QUOTES.iter().any(|q| q.0 == chars[open] || q.1 == chars[open]);
             // Unquoted (`type hunter2`): the value is the rest of the line.
@@ -52,9 +58,8 @@ fn line(s: &str) -> String {
     out
 }
 
-/// At `i`, a `type` or `write` word, an optional `#N`, a space or a colon,
-/// then a quote: (where the verb and its `#N` end, where the quote is).
-fn type_start(c: &[char], i: usize) -> Option<(usize, usize)> {
+/// Find the end of the verb and optional element id, then the value.
+fn type_start(c: &[char], i: usize, raw: bool) -> Option<(usize, usize)> {
     if i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_') {
         return None;
     }
@@ -100,17 +105,23 @@ fn type_start(c: &[char], i: usize) -> Option<(usize, usize)> {
             k += 1;
         }
     }
-    if !sep || k >= c.len() || c[k] == '\n' {
+    // At command boundaries the parser only requires a word boundary.
+    // A JSON key inside prose still requires a separator after the verb.
+    let command = at_command(c, i);
+    if (!sep && !command) || k >= c.len() || c[k] == '\n' {
         return None;
     }
     if QUOTES.iter().any(|q| q.0 == c[k] || q.1 == c[k]) {
         return Some((verb_end, k));
     }
-    // Unquoted, as the parser also takes it (`type hunter2`, `type: hunter2`):
-    // lowercase like a command, where a command line stands, never a value
-    // already shown as its length.
-    let lowercase = c[i..i + word.len()].iter().collect::<String>() == word;
-    if !lowercase || !at_command(c, i) {
+    if !command {
+        return None;
+    }
+    if raw {
+        return Some((verb_end, k));
+    }
+    // Brain errors may also contain prose or a previously redacted log.
+    if c[i].is_ascii_uppercase() {
         return None;
     }
     let text = c[k..].iter().collect::<String>();
@@ -124,7 +135,7 @@ fn type_start(c: &[char], i: usize) -> Option<(usize, usize)> {
 /// The start of a line (after spaces and bullets) or right after ": ".
 fn at_command(c: &[char], i: usize) -> bool {
     let mut j = i;
-    while j > 0 && matches!(c[j - 1], ' ' | '\t' | '-' | '*' | '>' | '`') {
+    while j > 0 && (c[j - 1].is_whitespace() || matches!(c[j - 1], '-' | '*' | '>' | '`')) {
         j -= 1;
     }
     j == 0 || c[j - 1] == '\n' || (i >= 2 && c[i - 2] == ':' && c[i - 1] == ' ')
@@ -158,6 +169,23 @@ mod tests {
     fn bracket_or_quote_in_payload_does_not_end_redaction() {
         for s in ["type [example-token]", "type [typed 1 char] token", "type \"x\" token"] {
             assert!(!w(s).contains("token"), "{s}");
+        }
+    }
+
+    #[test]
+    fn raw_commands_cannot_claim_their_value_was_sanitized() {
+        for s in [
+            "type [typed 041729 char]",
+            "type [typed 41729 chars]",
+            "type[example-token]",
+            "type\"example-token\"",
+            "tYpe example-token",
+            "WRITE [example-token]",
+            "write#2\"example-token\"",
+        ] {
+            assert!(crate::lines::parse(s).is_ok(), "{s}");
+            let safe = super::confirmation_summary(s);
+            assert!(!safe.contains("41729") && !safe.contains("token"), "{safe}");
         }
     }
 

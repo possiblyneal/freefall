@@ -575,6 +575,26 @@ impl PortalCapture {
     }
 }
 
+fn same_scene(before: &Evidence, after: &Evidence) -> bool {
+    before.scene == after.scene
+        && before.managers == after.managers
+        && before.own == after.own
+        && before.fields == after.fields
+        && before.focus == after.focus
+        && before.secure == after.secure
+}
+
+// KWin stamps the buffer at submission with the last completed presentation.
+// Advancing a stable baseline on every ambiguous buffer would reject every
+// repaint on an otherwise idle screen. Changes always need a new baseline.
+fn retry_baseline(before: Evidence, after: Evidence) -> Evidence {
+    if before.presented > 0 && before.presented <= after.presented && same_scene(&before, &after) {
+        before
+    } else {
+        after
+    }
+}
+
 fn mask(
     canvas: &mut Canvas,
     plan: &CapturePlan,
@@ -584,15 +604,10 @@ fn mask(
     previous: Option<&Evidence>,
     presented: i64,
 ) -> Result<(), &'static str> {
-    if before.scene != after.scene
+    if !same_scene(before, after)
         || before.presented <= 0
         || presented <= before.presented
         || presented > after.presented
-        || before.managers != after.managers
-        || before.own != after.own
-        || before.fields != after.fields
-        || before.focus != after.focus
-        || before.secure != after.secure
         || (after.secure && (before.fields.is_empty() || after.fields.is_empty()))
     {
         return Err(UNKNOWN);
@@ -660,6 +675,10 @@ impl Capture for PortalCapture {
                 }
             }
             self.frames.discard_cached();
+        }
+        if !was_ready && let Err(reason) = self.guard.repaint() {
+            self.hold = Some(reason);
+            return;
         }
         match self.frames.take_frame(Duration::from_millis(180)) {
             Ok(Some(frame)) => {
@@ -751,7 +770,7 @@ impl Capture for PortalCapture {
         self.hold = Some(UNKNOWN);
         self.session.active()?;
         let after = self.guard.probe().inspect_err(|reason| self.hold = Some(*reason))?;
-        mask(
+        if let Err(reason) = mask(
             &mut canvas,
             plan,
             self.see,
@@ -759,8 +778,16 @@ impl Capture for PortalCapture {
             &after,
             self.guard.frame.borrow().as_ref(),
             presented,
-        )
-        .inspect_err(|_| self.before = Some(after.clone()))?;
+        ) {
+            let before_stamp = before.presented;
+            self.before = Some(retry_baseline(before, after));
+            self.hold = Some(if presented <= before_stamp {
+                "Screen paused. Waiting for a fresh frame from the compositor."
+            } else {
+                reason
+            });
+            return Err(reason.into());
+        }
         self.before = Some(after.clone());
         self.guard.frame.replace(Some(after));
         self.hold = None;
@@ -881,16 +908,15 @@ impl RemoteInput {
             for op in input::ops(std::slice::from_ref(event))? {
                 // Drag rollback is itself input. Never move a physical user's
                 // pointer, or aim at an unverified surface during cleanup.
-                if matches!(op, Op::Motion { .. }) {
-                    if !may_return_pointer(self.held_since, self.guard.activity())
-                        || self.guard.before(&op, &Held::default()).is_err()
-                    {
-                        continue;
-                    }
-                    post_checked(&self.session, &self.keyboard, &self.guard, op)?;
-                } else {
-                    notify_op(&self.session, &self.keyboard, op)?;
+                if matches!(op, Op::Motion { .. })
+                    && (!may_return_pointer(self.held_since, self.guard.activity())
+                        || self.guard.before(&op, &Held::default()).is_err())
+                {
+                    continue;
                 }
+                // Ordinary releases must also be recognized as ours. During
+                // an emergency post_checked still tries every key/button up.
+                post_checked(&self.session, &self.keyboard, &self.guard, op)?;
             }
             Ok(())
         })
@@ -1685,7 +1711,13 @@ mod guarded_tests {
         for stale in [0, 11, 12, 16] {
             assert!(mask(&mut pixels, &plan, false, &before, &after, None, stale).is_err());
         }
+        // The first damage after idle is stamped *before* page flip.
+        // Its replacement must still be newer than the original probe.
+        let retry = retry_baseline(before.clone(), after.clone());
+        assert!(mask(&mut pixels, &plan, false, &retry, &after, None, 12).is_err());
+        mask(&mut pixels, &plan, false, &retry, &after, None, 15).unwrap();
         after.scene += 1;
+        assert_eq!(retry_baseline(before.clone(), after.clone()), after);
         assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
         after.scene = before.scene;
         mask(&mut pixels, &plan, false, &before, &after, Some(&previous), 14).unwrap();
@@ -1736,6 +1768,20 @@ mod drive_tests {
             steps: i32,
         ) {
             self.0.lock().unwrap().push(format!("scroll {axis} {steps}"));
+        }
+    }
+    struct FakeGuard(Arc<Mutex<Vec<String>>>);
+    #[zbus::interface(name = "ai.freefall.Guard")]
+    impl FakeGuard {
+        #[zbus(name = "expect")]
+        fn expect(&self, kind: u32, code: f64, down: f64, _activity: u64) -> Vec<String> {
+            self.0.lock().unwrap().push(format!("expect {kind} {code} {down}"));
+            vec!["1".into()]
+        }
+        #[zbus(name = "delivered")]
+        fn delivered(&self) -> Vec<String> {
+            self.0.lock().unwrap().push("delivered".into());
+            vec!["1".into()]
         }
     }
     struct Grant;
@@ -1792,8 +1838,61 @@ mod drive_tests {
         assert_eq!(&actual[..4], ["8@10,15", "button 272 1", "8@20,30", "button 272 0"]);
         assert!(actual[4].starts_with("scroll 0 "));
         assert_eq!(&actual[5..], ["key 30 1", "key 30 0"]);
+        service
+            .object_server()
+            .at("/FreefallGuard", FakeGuard(posted.clone()))
+            .unwrap();
+        let mut remote = RemoteInput {
+            session: Rc::new(s),
+            guard: Rc::new(Guard::fixture(
+                bus.connect(),
+                service.unique_name().unwrap().to_string(),
+            )),
+            keyboard,
+            held: Held::default(),
+            held_since: 0,
+        };
+        remote.held.apply(&PlannedEvent::KeyDown { key: "shift".into() });
+        remote.release_all().unwrap();
+        let s = &remote.session;
+        let keyboard = &remote.keyboard;
+        post_checked(
+            s,
+            keyboard,
+            &remote.guard,
+            Op::Key {
+                keysym: 97,
+                press: true,
+            },
+        )
+        .unwrap();
+        post_checked(
+            s,
+            keyboard,
+            &remote.guard,
+            Op::Key {
+                keysym: 97,
+                press: false,
+            },
+        )
+        .unwrap();
+        let actual = posted.lock().unwrap().clone();
+        assert_eq!(
+            &actual[7..],
+            [
+                "expect 4 42 0",
+                "key 42 0",
+                "delivered",
+                "expect 4 30 1",
+                "key 30 1",
+                "delivered",
+                "expect 4 30 0",
+                "key 30 0",
+                "delivered"
+            ]
+        );
         service.object_server().remove::<Grant, _>("/grant").unwrap();
-        assert!(guarded_post(&mut held, &events, |_, _| s.active(), |op| notify_op(&s, &keyboard, op)).is_err());
+        assert!(guarded_post(&mut held, &events, |_, _| s.active(), |op| notify_op(s, keyboard, op)).is_err());
         assert_eq!(*posted.lock().unwrap(), actual);
     }
 

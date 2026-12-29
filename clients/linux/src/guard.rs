@@ -1,4 +1,4 @@
-//! Read-only evidence from the compositor and AT-SPI. No window titles,
+//! Safety evidence from the compositor and AT-SPI. No window titles,
 //! field values or keystrokes leave these probes.
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
@@ -209,6 +209,20 @@ pub struct Guard {
 }
 
 impl Guard {
+    #[cfg(test)]
+    pub(crate) fn fixture(conn: Connection, owner: String) -> Self {
+        Self {
+            owner,
+            display: Vec::new(),
+            pointer: Cell::default(),
+            bus: RefCell::new(DbusSource::fixture(conn.clone())),
+            conn,
+            parent: 0,
+            last: Cell::default(),
+            frame: RefCell::default(),
+        }
+    }
+
     pub fn connect() -> Result<Self, String> {
         let conn = crate::bus::connect(
             zbus::connection::Builder::session().map_err(|_| UNAVAILABLE)?,
@@ -400,6 +414,13 @@ impl Guard {
         }
         evidence.presented = after.presented;
         Ok((evidence, after))
+    }
+
+    pub fn repaint(&self) -> Result<(), &'static str> {
+        if self.read("repaint", &())? != ["1"] {
+            return Err(UNAVAILABLE);
+        }
+        Ok(())
     }
 
     pub fn probe(&self) -> Result<Evidence, &'static str> {

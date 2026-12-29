@@ -23,7 +23,7 @@ use crate::protocol::brain::AxFocus;
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport, deadline_after};
-use crate::typed::without_typed_text;
+use crate::typed::{confirmation_summary, without_typed_text};
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -813,7 +813,7 @@ impl<T: Transport> Client<T> {
             if self.pending.is_none() {
                 return Ok(None);
             }
-            request.summary = without_typed_text(&request.summary);
+            request.summary = confirmation_summary(&request.summary);
         }
         if !matches!(
             event,
@@ -960,7 +960,7 @@ impl<T: Transport> Client<T> {
                 let approved = !self.interactive && self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
-                    .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
+                    .push(format!("confirm {:?}: {}", approved, confirmation_summary(&r.summary)));
                 self.send(
                     ev::CONFIRM_REPLY,
                     &ConfirmReply {
