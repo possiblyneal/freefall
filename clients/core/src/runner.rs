@@ -356,8 +356,17 @@ pub fn run_with_output(
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
-    for r in &c.results {
-        output(result_line(r));
+    if !c.previews.is_empty() {
+        output(DRY_RUN_NOTE.into());
+        for (index, (ok, action)) in c.previews.iter().enumerate() {
+            // Number locally. A raw error or command ID can contain arbitrary text.
+            let state = if *ok { "planned" } else { "refused" };
+            output(format!("c_{} ok={ok} {state} {action}", index + 1));
+        }
+    } else {
+        for r in &c.results {
+            output(result_line(r));
+        }
     }
     own.print_answers(&c.said, &mut output);
     if let Some(progress) = own.unfinished_list() {
@@ -1328,6 +1337,47 @@ mod tests {
             fixes[0].contains("This terminal has PATH, but the brain does not"),
             "{seen:?}"
         );
+    }
+
+    #[test]
+    fn linux_previews_a_mixed_batch_without_posting_or_printing_secrets() {
+        let batch = serde_json::json!({"cmds": [
+            {"cmd_id":"c_1", "mode":"dry-run", "line":"click 12 34", "frame_seq":1},
+            {"cmd_id":"c_2", "mode":"dry-run", "line":"type \"private-value\""},
+            {"cmd_id":"c_3", "mode":"dry-run", "line":"click 7 8", "frame_seq":99},
+            {"cmd_id":"c_4", "mode":"dry-run", "line":"press secret-token"},
+            {"cmd_id":"c_5", "mode":"dry-run", "line":"open \"https://user:password@example.com\""}
+        ]});
+        let (url, brain) = scripted_brain(
+            anthropic_brain(),
+            vec![
+                (crate::protocol::ev::COMMANDS, batch),
+                (
+                    crate::protocol::ev::TASK_UPDATED,
+                    serde_json::json!({"task_id":1,"state":"done","title":"t"}),
+                ),
+            ],
+        );
+        let a = parse_args(&s(&["--brain", &url, "--text", "preview", "--seconds", "5"])).unwrap();
+        let (backends, h) = fakes::backends(None);
+        let out = run("freefall-linux/0.2", &a, backends).unwrap();
+        brain.join().unwrap();
+        let plan: Vec<_> = out.iter().filter(|l| l.starts_with("c_")).collect();
+        assert!(out.iter().any(|line| line == DRY_RUN_NOTE));
+        assert_eq!(plan.len(), 5, "{out:?}");
+        for (step, expected) in plan.iter().zip([
+            "planned click 12 34",
+            "planned type 13 chars",
+            "refused click 7 8",
+            "planned press",
+            "planned open",
+        ]) {
+            assert!(step.contains(expected), "{step}");
+        }
+        for value in ["private-value", "secret-token", "password"] {
+            assert!(!out.join("\n").contains(value));
+        }
+        assert!(h.posted.borrow().is_empty());
     }
 
     #[test]
