@@ -207,8 +207,10 @@ def test_recheck_after_discovery_before_dispatch():
     assert attempted.value.code == 1 and app.calls == [[]]
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="Linux process binding")
+@pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize("answer", [b"-", b"+"])
-def test_helper_waits_for_permission_and_returns_only_the_desktop_id(tmp_path, answer):
+def test_helper_waits_for_permission_and_returns_only_the_desktop_id(tmp_path, answer, private):
     import socket
 
     py = Path("/usr/bin/python3")
@@ -217,11 +219,18 @@ def test_helper_waits_for_permission_and_returns_only_the_desktop_id(tmp_path, a
     apps = tmp_path / "applications"
     apps.mkdir()
     desktop = "org.example.Test.desktop"
-    (apps / desktop).write_text("[Desktop Entry]\nType=Application\nName=Test\nExec=/usr/bin/true\n")
+    exe = f"/proc/{os.getpid()}/exe" if private else "/usr/bin/true"
+    (apps / desktop).write_text(f"[Desktop Entry]\nType=Application\nName=Test\nExec={exe}\n")
+    pid = str(os.getpid())
+    args = (
+        ["background", pid, "0", pid, Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]]
+        if private
+        else ["drive", pid, "1"]
+    )
     parent, child = socket.socketpair()
     with (
         subprocess.Popen(
-            [str(py), "-I", str(SCRIPT), "drive", str(os.getpid()), "1"],
+            [str(py), "-I", str(SCRIPT), *args],
             stdin=subprocess.PIPE,
             stdout=child,
             stderr=subprocess.DEVNULL,

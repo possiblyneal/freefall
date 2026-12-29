@@ -243,6 +243,10 @@ def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=
         elif identity and kind == 10:
             if not background:
                 private_open(app, identity, None, dry, gio, glib, authorize)
+            else:
+                # The existing window needs no activation. Complete the
+                # handshake before returning its ID on the same socket.
+                authorize()
             ok = True
         elif app:
             authorize()
