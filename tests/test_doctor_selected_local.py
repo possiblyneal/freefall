@@ -1,5 +1,7 @@
 """doctor must not say "All good" when the selected local provider cannot serve a model (#113)."""
 
+from unittest.mock import AsyncMock
+
 import httpx
 import pytest
 
@@ -43,7 +45,7 @@ def _doctor(monkeypatch, capsys, tmp_path, provider: str, handler) -> str:
     monkeypatch.setattr(cli, "_local_servers", lambda cfg: real(cfg, transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(cli, "_perm_checks", lambda: ALL_OK)
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
-    monkeypatch.setattr(cli, "_port_open", lambda host, port: True)
+    monkeypatch.setattr(cli, "brain_status", AsyncMock(return_value="running"))
     monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("ok", None))
     monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("not used", None))
     monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])  # no real CLI runs

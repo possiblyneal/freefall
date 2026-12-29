@@ -71,14 +71,27 @@ sha256_of() {
   fi
 }
 
-# verify <file> <name>: the file's SHA-256 must equal the line for <name> in SHA256SUMS.
-verify() {
-  expected=$(awk -v n="$2" '{ f = $2; sub(/^\*/, "", f); if (f == n) { print tolower($1); exit } }' "$TMP/$SUMS_NAME")
-  [ -n "$expected" ] || fail "$2 is not listed in $SUMS_NAME; nothing was installed"
+read_checksum() {
+  expected=$(awk -v n="$1" '
+    { f = $2; sub(/^\*/, "", f) }
+    f == n {
+      if (NF != 2 || seen++) exit 1
+      hash = tolower($1)
+    }
+    END { print hash }
+  ' "$TMP/$SUMS_NAME") \
+    || fail "$SUMS_NAME has a malformed line for $1; nothing was installed"
+  [ -n "$expected" ] || fail "$1 is not listed in $SUMS_NAME; nothing was installed"
   case "$expected" in
-    *[!0-9a-f]*) fail "$SUMS_NAME has a malformed line for $2; nothing was installed" ;;
+    *[!0-9a-f]*) fail "$SUMS_NAME has a malformed line for $1; nothing was installed" ;;
   esac
-  [ "${#expected}" -eq 64 ] || fail "$SUMS_NAME has a malformed line for $2; nothing was installed"
+  [ "${#expected}" -eq 64 ] || fail "$SUMS_NAME has a malformed line for $1; nothing was installed"
+  [ "$expected" != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" ] \
+    || fail "$SUMS_NAME lists an empty file for $1; nothing was installed"
+}
+
+verify() {
+  [ -s "$1" ] || fail "empty download for $2; nothing was installed"
   actual=$(sha256_of "$1")
   [ "$actual" != "none" ] || fail "need sha256sum or shasum to check the download; nothing was installed"
   [ "$actual" = "$expected" ] || fail "checksum mismatch for $2 (expected $expected, got $actual); nothing was installed"
@@ -89,6 +102,7 @@ download_checked() {
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/freefall-install.XXXXXX")
   say "Downloading $1"
   fetch "$BASE/$SUMS_NAME" "$TMP/$SUMS_NAME"
+  read_checksum "$1"
   fetch "$BASE/$1" "$TMP/$1"
   verify "$TMP/$1" "$1"
 }

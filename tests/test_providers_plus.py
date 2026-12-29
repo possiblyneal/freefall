@@ -10,6 +10,7 @@ import json
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler
+from unittest.mock import AsyncMock
 
 import pytest
 from loopback_http import LoopbackHTTPServer
@@ -460,7 +461,7 @@ def test_doctor_lists_the_vercel_key_by_name_only(monkeypatch, capsys):
         return []
 
     monkeypatch.setattr(cli, "_local_servers", no_local)
-    monkeypatch.setattr(cli, "_port_open", lambda *a: False)
+    monkeypatch.setattr(cli, "brain_status", AsyncMock(return_value="not running"))
     monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("off", None))
     monkeypatch.setattr(cli, "voice_check", lambda cfg: ("fake", None))
     monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("none", None))

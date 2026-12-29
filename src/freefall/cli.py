@@ -296,6 +296,15 @@ def _perm_checks() -> list[tuple[str, str, str]]:
     return _perm_checks_macos()
 
 
+def _ping_target(spec: str) -> tuple[str, str]:
+    from .providers import VENDORS
+
+    vendor, model = split_spec(spec)
+    adapter = VENDORS.get(vendor, vendor)
+    # Compatible servers share an adapter but each vendor selects its own endpoint.
+    return (vendor if adapter == "openai_compatible" else adapter), model
+
+
 def _ping_specs(cfg: Config) -> list[str]:
     from .providers import VENDORS
 
@@ -907,15 +916,36 @@ def agent_accounts_check(detect=None) -> list[str]:
     return accounts.summary((detect or accounts.detect)())
 
 
-def _port_open(host: str, port: int) -> bool:
-    import socket
+async def brain_status(host: str, port: int) -> str:
+    """Probe the hub's path rejection, which runs before session creation."""
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import WebSocketException
 
-    with socket.socket() as s:
-        s.settimeout(0.3)
-        return s.connect_ex((host, port)) == 0
+    try:
+        # A preconnected socket prevents redirects to other services.
+        with socket.socket() as sock:
+            async with asyncio.timeout(1):
+                sock.setblocking(False)
+                await asyncio.get_running_loop().sock_connect(sock, (host, port))
+                async with connect(
+                    f"ws://{host}:{port}/doctor", sock=sock, proxy=None, close_timeout=0.1, max_size=1024
+                ) as ws:
+                    await ws.wait_closed()
+                    if ws.close_code == 1008 and ws.close_reason == "expected /v1/session":
+                        return "running"
+    except ConnectionRefusedError:
+        return "not running"
+    except TimeoutError:
+        return "check timed out"
+    except (OSError, WebSocketException):
+        pass
+    return "unrecognized service"
 
 
 def cmd_doctor(args) -> int:
+    if not 1 <= args.port <= 65535:
+        print(f"error: port must be 1-65535, got {args.port}", file=sys.stderr)
+        return 2
     cfg = _config_from_args(args)
     print(f"freefall {__version__} doctor\n")
     print_report(f"Permissions of {_host_app()}, the app that runs this terminal (only for freefall run here):")
@@ -977,16 +1007,27 @@ def cmd_doctor(args) -> int:
     selection = (None, None) if sys.platform == "win32" else app_selection()
     for line in selected_key_report(cfg, *selection):
         print_report(line, rest="  ")
-    brain_up = _port_open("127.0.0.1", 8765)
+    status = asyncio.run(brain_status("127.0.0.1", args.port))
     if sys.platform == "win32":
         how = "start with freefall serve"
     else:
         how = "Freefall.app starts one by itself; by hand: freefall serve"
-    print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
+    if status == "not running":
+        if args.port != 8765:
+            how = f"start with freefall serve --port {args.port}"
+        status += f" ({how})"
+    print_report(f"Brain on 127.0.0.1:{args.port}: {status}", rest="  ")
     failed_pings = []
+    skipped_ping = None
+    if args.ping_spec and not args.ping:
+        skipped_ping = "--ping-spec requires --ping because text requests may incur charges. No request was sent."
     if args.ping:
         print("\nPing (tiny text requests, provider charges may apply):")
         specs = args.ping_spec or _ping_specs(cfg)
+        if not specs:
+            skipped_ping = "No eligible automatic ping targets. Use --ping --ping-spec with a provider and model."
+        elif _ping_target(cfg.provider) not in map(_ping_target, specs):
+            skipped_ping = f"Selected model {cfg.provider} was not pinged. Use --ping --ping-spec {cfg.provider}."
         for spec in specs:
             ok, message = asyncio.run(_ping(spec, cfg))
             print(f"  {spec:<40} {message}")
@@ -1010,6 +1051,8 @@ def cmd_doctor(args) -> int:
         # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.
         for fix in terminal_permission_fixes(perms, _host_app()):
             print(f"\nNote (only for freefall run in this terminal, Freefall.app does not need it): {fix}")
+    if skipped_ping:
+        fixes.append(skipped_ping)
     if failed_pings:
         fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model name and access.")
     if dict(local).get("ollama", "").endswith(OLLAMA_MODEL_NOT_LISTED):
@@ -1816,8 +1859,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")
     common(d)
+    d.add_argument("--port", type=int, default=8765, help="loopback brain port to check")
     d.add_argument("--ping", action="store_true", help="send a tiny request to each provider with a key")
-    d.add_argument("--ping-spec", action="append", help="provider spec to ping (repeatable)")
+    d.add_argument("--ping-spec", action="append", help="provider spec to ping (repeatable, requires --ping)")
     d.add_argument("--stt", help="check this speech-to-text spec instead of the configured one (e.g. whisper-local)")
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
@@ -2280,7 +2324,7 @@ def cmd_serve(args):
         )
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
-        if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
+        if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048)):
             check = f"netstat -ano | findstr :{args.port}" if sys.platform == "win32" else f"lsof -i :{args.port}"
             print(
                 f"error: port {args.port} is in use by another program (another brain, or an app such as "
@@ -2292,7 +2336,8 @@ def cmd_serve(args):
         if isinstance(exc, socket.gaierror):
             print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
             return 2
-        raise
+        print(f"error: cannot start the brain: {exc}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         return 0
 
