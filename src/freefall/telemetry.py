@@ -4,7 +4,7 @@ One file per session under `runs/`. Each line is a JSON object with `t`
 (session seconds), `type` and fields. Frames are not stored, only their
 sizes and timestamps. Typed text is never stored: every string goes through
 typed_text.scrub, which keeps only its length and a kind
-(`[typed 12 chars: password]`). The logs still hold what you asked, what the
+(`[typed 12 chars: password]`). Unless timings_only is set, the logs still hold what you asked, what the
 model said and the names of what it acted on, so they stay owner-only.
 """
 
@@ -19,17 +19,48 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from .clock import SessionClock
+from .clock import ActionTiming, SessionClock
 from .redact import redact_value
 from .typed_text import scrub, scrub_obj
 from .private_dir import make_private_dir
 
 
+def _timing_fields(kind: str, fields: dict[str, Any]) -> dict[str, Any]:
+    """Keep only numeric measurements and fixed labels needed by replay."""
+    keys = ("turn", "index", "frame_seq", "turns", "commands", "wait_ms", "waited_s")
+    if kind == "timing":
+        marks = (
+            "frame_t",
+            "request_t",
+            "headers_t",
+            "line_start_t",
+            "line_done_t",
+            "dispatched_t",
+            "app_response_t",
+            "feedback_t",
+        )
+        values = {k: fields[k] for k in (*marks, "turn", "index") if type(fields.get(k)) in (int, float)}
+        return ActionTiming(command="[omitted]", **values).to_dict()
+    data = {k: fields[k] for k in keys if type(fields.get(k)) in (int, float)}
+    if kind == "run_done":
+        data["status"] = "finished"
+    return data
+
+
 class Telemetry:
-    def __init__(self, runs_dir: str | Path, clock: SessionClock, session_id: str | None = None, enabled: bool = True):
+    def __init__(
+        self,
+        runs_dir: str | Path,
+        clock: SessionClock,
+        session_id: str | None = None,
+        enabled: bool = True,
+        *,
+        timings_only: bool = False,
+    ):
         self.clock = clock
         self.session_id = session_id or time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         self.enabled = enabled
+        self.timings_only = timings_only
         self.path: Path | None = None
         self._fh = None
         if enabled:
@@ -44,6 +75,8 @@ class Telemetry:
     def event(self, type_: str, **fields: Any) -> None:
         if not self._fh:
             return
+        if self.timings_only:
+            fields = _timing_fields(type_, fields)
         rec = {"t": round(self.clock.now(), 4), "type": type_, **scrub_obj(fields)}
         # default: an object (a parsed line) is written as its scrubbed str().
         # Backstop: no key reaches runs/, whatever a caller put in any field.

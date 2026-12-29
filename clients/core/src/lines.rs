@@ -97,7 +97,33 @@ pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
 pub const MAX_OPEN_CHARS: usize = 200;
 
+pub(crate) fn preview(parsed: Result<Line, String>) -> String {
+    parsed.map_or_else(|_| "invalid command".into(), |line| line.preview())
+}
+
 impl Line {
+    /// Terminal-safe description. Key names and open targets are arbitrary
+    /// text too, so never echo them or fall back to the original line.
+    fn preview(&self) -> String {
+        match self {
+            Line::Move { x, y } => format!("move {x} {y}"),
+            Line::Click { x, y, button, count } => format!("click {x} {y} {button:?} x{count}"),
+            Line::Double { x, y } => format!("double click {x} {y}"),
+            Line::Drag { x1, y1, x2, y2 } => format!("drag {x1} {y1} to {x2} {y2}"),
+            Line::Scroll { x, y, dx, dy } => format!("scroll at {x} {y} by {dx} {dy}"),
+            Line::Type { text } => format!("type {} chars", text.chars().count()),
+            Line::Press { keys } => format!("press {} key(s)", keys.len()),
+            Line::Hold { .. } => "hold input".into(),
+            Line::Release { .. } => "release input".into(),
+            Line::Wait { ms } => format!("wait {ms} ms"),
+            Line::PressElement { n } => format!("press #{n}"),
+            Line::TypeElement { n, text } => format!("type {} chars into #{n}", text.chars().count()),
+            Line::FocusElement { n } => format!("focus #{n}"),
+            Line::Open { .. } => "open app or folder".into(),
+            Line::NoInput { verb } => format!("{verb} (no input)"),
+        }
+    }
+
     pub fn is_element(&self) -> bool {
         matches!(
             self,
