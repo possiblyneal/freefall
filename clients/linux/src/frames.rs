@@ -209,9 +209,7 @@ impl FrameSlot {
         if let Ok(mut s) = self.state.lock()
             && s.error.is_none()
         {
-            if matches!(why, Skip::Empty | Skip::ShortBuffer | Skip::Corrupted) {
-                s.frame = None;
-            }
+            s.frame = None;
             s.skipped = Some(why);
         }
     }
@@ -569,7 +567,15 @@ mod tests {
     }
     #[test]
     fn invalid_chunks_clear_old_pixels_until_a_new_frame_arrives() {
-        for reason in [Skip::Empty, Skip::ShortBuffer, Skip::Corrupted] {
+        for reason in [
+            Skip::Empty,
+            Skip::ShortBuffer,
+            Skip::Corrupted,
+            Skip::GpuRead,
+            Skip::NoFormat,
+            Skip::NotMapped,
+            Skip::Undrawn,
+        ] {
             let slot = FrameSlot::private();
             slot.put(sample_frame(2, 1));
             slot.skip(reason);
