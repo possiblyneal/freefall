@@ -161,10 +161,16 @@ pub fn watch(path: PathBuf, signal: bool, tx: Sender<Signal>) -> Result<(), Stri
                     Ok(stop) => stop,
                     Err(err) => {
                         // Dropping the sender tells ChannelMonitor to stop once.
+                        if signal {
+                            freefall_client_core::session::interrupt_input();
+                        }
                         eprintln!("cannot watch stop file {}: {err}", path.display());
                         return;
                     }
                 };
+                if stop && signal {
+                    freefall_client_core::session::interrupt_input();
+                }
                 if stop && tx.send(Signal::Stop).is_err() {
                     return;
                 }

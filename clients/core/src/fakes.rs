@@ -20,6 +20,8 @@ pub type PostedLog = Rc<RefCell<Vec<(Mode, PlannedEvent)>>>;
 
 pub struct FakeCapture {
     pub display: DisplayInfo,
+    pub focus: Rc<RefCell<Option<String>>>,
+    pub press: Rc<std::cell::Cell<u64>>,
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
@@ -52,6 +54,8 @@ impl FakeCapture {
                 scale: 1.0,
                 origin: [0.0, 0.0],
             },
+            focus: Rc::default(),
+            press: Rc::default(),
             windows: Rc::default(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
@@ -73,6 +77,15 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn frame_focus_identity(&self) -> Option<String> {
+        self.focus.borrow().clone()
+    }
+    fn focus_identity(&mut self) -> Result<Option<String>, String> {
+        Ok(self.frame_focus_identity())
+    }
+    fn user_press(&self) -> Option<u64> {
+        Some(self.press.get())
+    }
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![self.display.clone()]
     }
@@ -229,6 +242,8 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub focus: Rc<RefCell<Option<String>>>,
+    pub press: Rc<std::cell::Cell<u64>>,
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
@@ -266,6 +281,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let input = FakeInput::default();
     capture.posted = Some(input.posted.clone());
     let handles = FakeHandles {
+        focus: capture.focus.clone(),
+        press: capture.press.clone(),
         windows: capture.windows.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),

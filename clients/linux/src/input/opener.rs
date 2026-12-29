@@ -85,6 +85,9 @@ fn wait_for_open(
     pipe.set_nonblocking(true).map_err(|_| "open_failed")?;
     let mut sent = false;
     while Instant::now() < end {
+        if freefall_client_core::session::input_interrupted() {
+            return Err("bad_command: input paused".into());
+        }
         if let Some(status) = child.try_wait().map_err(|_| "open_failed")? {
             return Ok(status);
         }

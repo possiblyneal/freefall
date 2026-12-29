@@ -61,26 +61,41 @@ pub struct DbusSource {
 }
 
 impl DbusSource {
+    #[cfg(test)]
+    pub(crate) fn fixture(conn: Connection) -> Self {
+        Self { conn }
+    }
+
     /// Connect to the accessibility bus (its address comes from the session
     /// bus), turning toolkit accessibility on for apps that wait for it.
     /// Called only for Private mode (an element table of the bound target);
-    /// full-screen sessions never connect, so they never switch it on.
+    /// full-screen sessions use the separate read-only connection.
     pub fn connect() -> Result<DbusSource, String> {
         Self::connect_on(Builder::session().map_err(e)?)
     }
 
     fn connect_on(bus: Builder<'_>) -> Result<DbusSource, String> {
+        Self::open(bus, true, CALL_TIMEOUT)
+    }
+
+    pub(crate) fn read_only() -> Result<Self, String> {
+        Self::open(Builder::session().map_err(e)?, false, Duration::from_millis(100))
+    }
+
+    fn open(bus: Builder<'_>, enable: bool, timeout: Duration) -> Result<Self, String> {
         // Bound calls to the accessibility launcher as well as to apps.
-        let session = crate::bus::connect(bus, CALL_TIMEOUT).map_err(e)?;
+        let session = crate::bus::connect(bus, timeout).map_err(e)?;
         // org.a11y.Status.IsEnabled = true: GTK4 and Qt only expose their
         // trees once an assistive technology is announced. Best effort.
-        let _ = session.call_method(
-            Some("org.a11y.Bus"),
-            "/org/a11y/bus",
-            Some("org.freedesktop.DBus.Properties"),
-            "Set",
-            &("org.a11y.Status", "IsEnabled", Value::from(true)),
-        );
+        if enable {
+            let _ = session.call_method(
+                Some("org.a11y.Bus"),
+                "/org/a11y/bus",
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &("org.a11y.Status", "IsEnabled", Value::from(true)),
+            );
+        }
         let address: String = session
             .call_method(
                 Some("org.a11y.Bus"),
@@ -93,7 +108,7 @@ impl DbusSource {
             .body()
             .deserialize()
             .map_err(e)?;
-        let conn = crate::bus::connect(Builder::address(address.as_str()).map_err(e)?, CALL_TIMEOUT).map_err(e)?;
+        let conn = crate::bus::connect(Builder::address(address.as_str()).map_err(e)?, timeout).map_err(e)?;
         Ok(DbusSource { conn })
     }
 
@@ -295,5 +310,269 @@ mod tests {
             .expect("discovery stalled")
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
+    }
+}
+
+impl DbusSource {
+    /// Like SecureFieldMask, inspect roles and geometry without requesting
+    /// names, descriptions, values or text. Bind the walk to one active
+    /// top-level object (upstream #2868) and one bus owner.
+    pub(crate) fn password_fields(
+        &mut self,
+        pid: u32,
+        window: [f64; 4],
+        siblings: &[[f64; 4]],
+    ) -> Result<(String, bool, Vec<[f64; 4]>), &'static str> {
+        use crate::atspi::{ROLE_PASSWORD_TEXT, has_state, state};
+        use crate::guard::UNKNOWN;
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let check = || {
+            if std::time::Instant::now() >= deadline || freefall_client_core::session::input_interrupted() {
+                return Err(UNKNOWN);
+            }
+            Ok(())
+        };
+        check()?;
+        let mut budget = 1500;
+        let mut active = None;
+        let mut others = Vec::new();
+        let states = |s: &Self, o: &ObjRef| -> Result<Vec<u32>, &'static str> {
+            check()?;
+            let v: Vec<u32> = s
+                .call(&o.bus, &o.path, ACCESSIBLE, "GetState", &())
+                .map_err(|_| UNKNOWN)?;
+            if v.is_empty() {
+                return Err(UNKNOWN);
+            }
+            Ok(v)
+        };
+        for app in self.apps().map_err(|_| UNKNOWN)? {
+            check()?;
+            if self.pid(&app.bus) != Some(pid) {
+                continue;
+            }
+            check()?;
+            for top in self.children(&app).map_err(|_| UNKNOWN)? {
+                if top.bus != app.bus || budget == 0 {
+                    return Err(UNKNOWN);
+                }
+                budget -= 1;
+                let flags = states(self, &top)?;
+                if has_state(&flags, 1) {
+                    if active.replace(top).is_some() {
+                        return Err(UNKNOWN);
+                    }
+                } else if has_state(&flags, state::SHOWING) {
+                    others.push(top);
+                }
+            }
+        }
+        let root = active.ok_or(UNKNOWN)?;
+        check()?;
+        // Some Wayland bridges silently give window-relative points.
+        // Trust global coordinates only with a matching top level.
+        let rect: (i32, i32, i32, i32) = self
+            .call(&root.bus, &root.path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+            .map_err(|_| UNKNOWN)?;
+        if [rect.0, rect.1, rect.2, rect.3].map(f64::from) != window {
+            return Err(UNKNOWN);
+        }
+        let mut stack = vec![(root.clone(), window, true)];
+        let mut remaining = siblings.to_vec();
+        for other in others {
+            check()?;
+            if other.bus != root.bus {
+                return Err(UNKNOWN);
+            }
+            let rect: (i32, i32, i32, i32) = self
+                .call(&other.bus, &other.path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+                .map_err(|_| UNKNOWN)?;
+            let bounds = [rect.0, rect.1, rect.2, rect.3].map(f64::from);
+            let i = remaining.iter().position(|r| *r == bounds).ok_or(UNKNOWN)?;
+            remaining.swap_remove(i);
+            stack.push((other, bounds, false));
+        }
+        let mut focus = None;
+        // An unrepresented sibling is opaque to AT-SPI. Cover its whole frame.
+        let mut masks = remaining;
+        while let Some((o, bounds, primary)) = stack.pop() {
+            if o.bus != root.bus || budget == 0 {
+                return Err(UNKNOWN);
+            }
+            budget -= 1;
+            let flags = states(self, &o)?;
+            let focused = has_state(&flags, state::FOCUSED);
+            if o != root && !has_state(&flags, state::SHOWING) {
+                if focused {
+                    return Err(UNKNOWN);
+                }
+                continue;
+            }
+            check()?;
+            let role: u32 = self
+                .call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())
+                .map_err(|_| UNKNOWN)?;
+            check()?;
+            let name: String = self
+                .call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())
+                .map_err(|_| UNKNOWN)?;
+            if role == 0 || matches!(name.as_str(), "" | "unknown" | "invalid") {
+                return Err(UNKNOWN);
+            }
+            let secure = role == ROLE_PASSWORD_TEXT || name == "password text";
+            if focused
+                && (!primary
+                    || o == root
+                    || matches!(name.as_str(), "document web" | "document frame" | "web area")
+                    || focus
+                        .replace((format!("{}:{}:{}", o.bus, root.path, o.path), secure))
+                        .is_some())
+            {
+                return Err(UNKNOWN);
+            }
+            if secure {
+                const BOUNDS: &str = "Screen paused: a password field is focused";
+                check()?;
+                let (x, y, w, h): (i32, i32, i32, i32) = self
+                    .call(&o.bus, &o.path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+                    .map_err(|_| BOUNDS)?;
+                let [x, y, w, h] = [x, y, w, h].map(f64::from);
+                let [left, top, width, height] = bounds;
+                if w <= 0. || h <= 0. || x < left || y < top || x + w > left + width || y + h > top + height {
+                    return Err(BOUNDS);
+                }
+                masks.push([x, y, w, h]);
+                continue;
+            }
+            check()?;
+            let children = self.children(&o).map_err(|_| UNKNOWN)?;
+            if children.len() + stack.len() > budget {
+                return Err(UNKNOWN);
+            }
+            stack.extend(children.into_iter().map(|child| (child, bounds, primary)));
+        }
+        let (field, secure) = focus.ok_or(UNKNOWN)?;
+        check()?;
+        if self.pid(&root.bus) != Some(pid) {
+            return Err(UNKNOWN);
+        }
+        check()?;
+        Ok((field, secure, masks))
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    // A password node without any text, name or value interfaces. The
+    // geometry probe must work without asking the application for content.
+    struct Node {
+        owner: String,
+        child: Option<&'static str>,
+        state: u32,
+        role: u32,
+    }
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Node {
+        fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+            if self.child == Some("/both") {
+                return ["/top", "/other"]
+                    .into_iter()
+                    .map(|path| (self.owner.clone(), OwnedObjectPath::try_from(path).unwrap()))
+                    .collect();
+            }
+            if self.child == Some("/slow") {
+                return vec![(self.owner.clone(), OwnedObjectPath::try_from("/slow").unwrap()); 18];
+            }
+            self.child
+                .iter()
+                .map(|p| (self.owner.clone(), OwnedObjectPath::try_from(*p).unwrap()))
+                .collect()
+        }
+        fn get_state(&self) -> Vec<u32> {
+            if self.state == 99 {
+                std::thread::sleep(Duration::from_millis(45));
+                return vec![0, 0];
+            }
+            vec![self.state, 0]
+        }
+        fn get_role(&self) -> u32 {
+            self.role
+        }
+        fn get_role_name(&self) -> &str {
+            if self.role == 40 { "password text" } else { "frame" }
+        }
+    }
+    struct BoxAt(i32, i32, i32, i32);
+    #[zbus::interface(name = "org.a11y.atspi.Component")]
+    impl BoxAt {
+        fn get_extents(&self, coord: u32) -> (i32, i32, i32, i32) {
+            assert_eq!(coord, COORD_SCREEN);
+            (self.0, self.1, self.2, self.3)
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn masks_only_with_a_live_owner_and_verified_screen_coordinates() {
+        use crate::atspi::state;
+        let bus = crate::test_bus::TestBus::start();
+        let service = bus.connect();
+        service.request_name(REGISTRY).unwrap();
+        let node = |child, state, role| Node {
+            owner: service.unique_name().unwrap().to_string(),
+            child,
+            state,
+            role,
+        };
+        let server = service.object_server();
+        server.at(ROOT, node(Some("/app"), 0, 1)).unwrap();
+        server.at("/app", node(Some("/top"), 0, 1)).unwrap();
+        server.at("/top", node(Some("/field"), 2, 23)).unwrap();
+        server.at("/top", BoxAt(10, 20, 80, 60)).unwrap();
+        server
+            .at("/field", node(None, (1 << state::FOCUSED) | (1 << state::SHOWING), 40))
+            .unwrap();
+        let mut source = DbusSource { conn: bus.connect() };
+        let pid = std::process::id();
+        let window = [10., 20., 80., 60.];
+        assert!(source.password_fields(pid, window, &[]).is_err());
+        server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
+        let (_, secure, rects) = source.password_fields(pid, window, &[]).unwrap();
+        assert!(secure);
+        let other = [100., 20., 40., 20.];
+        assert!(
+            source
+                .password_fields(pid, window, &[other])
+                .unwrap()
+                .2
+                .contains(&other)
+        );
+        assert_eq!(rects, [[12., 25., 50., 10.]]);
+        assert!(source.password_fields(pid, [0., 0., 80., 60.], &[]).is_err());
+        server.remove::<Node, _>("/app").unwrap();
+        server.at("/app", node(Some("/both"), 0, 1)).unwrap();
+        server
+            .at("/other", node(Some("/second"), 1 << state::SHOWING, 23))
+            .unwrap();
+        server.at("/other", BoxAt(100, 20, 40, 20)).unwrap();
+        server.at("/second", node(None, 1 << state::SHOWING, 40)).unwrap();
+        server.at("/second", BoxAt(101, 21, 10, 10)).unwrap();
+        let (_, _, masks) = source.password_fields(pid, window, &[other]).unwrap();
+        assert!(masks.contains(&[101., 21., 10., 10.]));
+        assert!(masks.contains(&rects[0]));
+        assert!(source.password_fields(pid, window, &[]).is_err());
+        server.remove::<Node, _>("/field").unwrap();
+        assert!(source.password_fields(pid, window, &[]).is_err());
+        server.remove::<Node, _>("/app").unwrap();
+        server.at("/app", node(Some("/slow"), 0, 1)).unwrap();
+        server.at("/slow", node(None, 99, 23)).unwrap();
+        let start = std::time::Instant::now();
+        assert!(source.password_fields(pid, window, &[]).is_err());
+        assert!(
+            start.elapsed() < Duration::from_millis(650),
+            "slow top levels exhausted the stop budget"
+        );
     }
 }

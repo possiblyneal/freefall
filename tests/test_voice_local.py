@@ -17,6 +17,7 @@ from email.parser import BytesParser
 from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -509,7 +510,7 @@ def test_doctor_prints_the_voice_line(offline, whisper, capsys, monkeypatch):
 
     monkeypatch.setattr(cli, "_perm_checks", lambda: [])
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
-    monkeypatch.setattr(cli, "_port_open", lambda *a: False)
+    monkeypatch.setattr(cli, "brain_status", AsyncMock(return_value="not running"))
     # No real codex, claude or agy runs in tests.
     monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("not used", None))
     monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])

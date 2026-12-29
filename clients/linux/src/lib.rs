@@ -9,7 +9,7 @@
 //!   closed: a window shows only after the Damage extension reports the app
 //!   drew into it. Drive-mode input with XTest. Esc twice from XInput2 raw events.
 //! - Wayland ([`portal_dbus`]): the ScreenCast portal (monitor source for full
-//!   screen, window source for Private mode) with frames from PipeWire
+//!   screen, Private refused without owner evidence) with frames from PipeWire
 //!   (`pipewire` feature); the user's choice is remembered with a restore
 //!   token ([`restore`]); drive-mode input through the RemoteDesktop portal;
 //!   the GlobalShortcuts portal binds a stop shortcut that stops everything.
@@ -21,7 +21,7 @@
 //!   again for every bus name met while walking. Background mode acts through
 //!   Action, EditableText and Component.GrabFocus, never the pointer. Password
 //!   text is never read: the field is listed by role and frame only, and only
-//!   focused by element. Full-screen sessions do not touch AT-SPI at all.
+//!   focused by element. Wayland masking checks only roles, state and geometry.
 //!
 //! `platform: "linux"` in session.create comes from the client name (core
 //! `platform_of`). User input reaches the session through the core runner's
@@ -56,6 +56,8 @@ pub mod atspi_dbus;
 mod bus;
 #[cfg(target_os = "linux")]
 pub mod gpu;
+#[cfg(target_os = "linux")]
+mod guard;
 #[cfg(target_os = "linux")]
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -350,8 +352,12 @@ mod linux {
         let (keys_monitor, tx) = ChannelMonitor::new();
         let mut stops = StopMethods::default();
         let mut monitors = Vec::new();
-        // AT-SPI only in Private mode: full screen reads no app's tree, so it
-        // neither connects to the accessibility bus nor turns it on.
+        // KDE window streams carry no process identity. Never substitute a
+        // monitor for a Private request or switch accessibility on for it.
+        if matches!(server, DisplayServer::Wayland) && private.is_some() {
+            return Err("Private mode needs a verified window owner. This portal does not identify the selected process. Continue without sharing.".into());
+        }
+        // The separate Wayland masking probe never enables accessibility.
         let mut atspi = match private {
             Some(_) => Some(
                 atspi_dbus::DbusSource::connect()
@@ -400,24 +406,20 @@ mod linux {
                 })
             }
             DisplayServer::Wayland => {
-                let target = match (private, atspi.as_mut()) {
-                    (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
-                        atspi_candidates(a, &probe)
-                    })?),
-                    _ => None,
-                };
-                // The window token is kept per --private name (`restore`).
-                let window_for = private.filter(|_| target.is_some());
-                let mut session = portal_dbus::Portal::connect()?.start(window_for, mode == Mode::Drive)?;
+                let target = None;
+                let guard = std::rc::Rc::new(guard::Guard::connect()?);
+                let mut session = portal_dbus::Portal::connect()?.start(None, mode == Mode::Drive)?;
+                guard.bind(&mut session.stream)?;
+                let initial = guard.probe().ok();
                 let frames = frame_source(
                     session.fd.take().ok_or("no PipeWire remote")?,
                     &session.stream,
                     target.is_some(),
                 )?;
                 let session = std::rc::Rc::new(session);
-                let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target)?;
+                let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target, guard.clone(), initial)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(portal_dbus::RemoteInput::new(session, target.is_some()))
+                    Box::new(portal_dbus::RemoteInput::new(session, guard)?)
                 } else {
                     Box::new(input::ElementsOnly)
                 };
@@ -426,9 +428,11 @@ mod linux {
                 // before 48, Hyprland). With neither, acting modes are refused.
                 match portal_dbus::start_shortcut_monitor(tx) {
                     Ok(keys) => {
+                        stops.esc_twice = true;
                         stops.shortcut = Some(keys);
                         monitors.push(keys_monitor);
                     }
+                    Err(err) if mode == Mode::Drive => return Err(format!("Drive needs a bound stop shortcut: {err}")),
                     Err(err) => stops.missing.push(format!("the stop shortcut: {err}")),
                 }
                 add_stop_file(stopfile::default_path(), true, &mut stops, &mut monitors);
