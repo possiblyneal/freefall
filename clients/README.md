@@ -150,7 +150,9 @@ names what was released, and a hold counts as busy for takeover. With `--private
 that shows most of the app's top window, as on Windows.
 After the Wayland portal opens the stream, Freefall waits up to 5 seconds
 for the first usable PipeWire frame. If the portal omits the stream size
-or reports an empty size, Freefall uses the frame dimensions.
+or reports an empty size, Freefall uses the frame dimensions. A pause or
+an empty, corrupt or short buffer clears the previous frame. Capture
+resumes when a usable frame arrives.
 The capture links only to the portal's own stream: by its `pipewire-serial`
 (ScreenCast v6), or, from an older portal, by the node id that session
 returned, and only when the portal's PipeWire remote lists that node. If it
