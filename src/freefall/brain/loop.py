@@ -8339,6 +8339,7 @@ class Brain:
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
             task=self.task,
+            platform=self.cfg.platform,
             frame=frame,
             turn=turn,
             max_turns=self.cfg.max_turns,
@@ -8411,6 +8412,7 @@ class Brain:
             height=frame.height,
             space=self.space,
             elements=table if table else None,
+            elements_only=self.cfg.background and resolve_platform(self.cfg.platform) == "linux",
             named=self.cfg.named_press and not self.cfg.guide,
         )
         queue: asyncio.Queue = asyncio.Queue()

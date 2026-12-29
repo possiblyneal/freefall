@@ -490,6 +490,30 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
     (number(found), truncated)
 }
 
+/// Rows the brain can address, plus just the roles and bounds of rows
+/// beyond its limit. Those can rule out a match but never receive an action.
+#[derive(PartialEq)]
+pub(crate) struct ActionTable {
+    pub elements: Vec<AxElement>,
+    pub omitted: Vec<(String, [i64; 4])>,
+}
+
+pub(crate) fn action_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> ActionTable {
+    let found = rows(roots, binding, frame, &|n| !n.offscreen);
+    let omitted = found
+        .iter()
+        .skip(MAX_ELEMENTS)
+        .map(|(_, node, _)| {
+            let role = if node.secure { SECURE_ROLE } else { &node.role };
+            (role.to_owned(), node.rect)
+        })
+        .collect();
+    ActionTable {
+        elements: number(found),
+        omitted,
+    }
+}
+
 /// The rows for the brain's safety gate only (`ax.elements` `offscreen`):
 /// the table the read gave before out-of-view nodes were dropped (its
 /// `first_read` nodes, out of view or not, by the same rules and limit),

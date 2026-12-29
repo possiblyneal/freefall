@@ -78,6 +78,19 @@ names this flag.
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
+In Linux Background mode, share one app with `--private`. Freefall can
+press a listed control or type into a listed field without moving keyboard
+focus. For example, `type #8 "hello"` uses the offline safety check and
+writes to field 8 only while the same list still applies. If the list
+changes, check the number again. Freefall refuses ambiguous controls and
+checks that a Qt field supports AT-SPI `EditableText` before typing.
+For Chromium controls, it tries `doDefault` only when no more specific
+press action is available.
+
+If the Wayland stop shortcut is removed or loses its keys, the shortcut
+session closes, or the portal restarts, the monitor stops the run. Rebinding
+the shortcut to another key combination keeps the session alive.
+
 Every run prints at its start which stops are active, for example
 `stop: press the stop shortcut (Super+Escape); or run freefall-linux stop ...;
 or run kill -USR1 4242`, and, on its own line, why one that usually works is
@@ -103,8 +116,10 @@ client's process id (printed at start) does the same. A stop file left from
 before a run is removed when the run starts, so it never stops a new run.
 Ctrl+C in the client's terminal also ends the run. Esc twice on X11 and the
 stop shortcut on Wayland keep working as before, next to it, and if any of
-these watchers ends, the run stops. The Linux client sends no voice, so a
-spoken stop word does not apply to it.
+these watchers ends, the run stops. If the client loses permission to check
+the stop file or a directory blocks its path, it prints the error and stops
+the run. The Linux client sends no voice, so a spoken stop word does not
+apply to it.
 
 Background mode needs at least one working stop (Esc twice, a bound stop
 shortcut, or the stop file): without any, only dry-run and guide run, and
@@ -120,7 +135,9 @@ picker within 60 s`, without opening the picker again. Drive mode on
 Wayland needs the portal's RemoteDesktop interface; on a desktop whose
 portal has none (xdg-desktop-portal-hyprland) the client says so before any
 picker opens, and dry-run, guide and background (with `--private`) still
-work there.
+work there. Freefall requests a cursor in the stream only when the portal
+advertises that option. If the portal cannot create a session, Freefall
+stops before sending the saved sharing choice and keeps it for the next run.
 The screen-share dialog is remembered (public #2608): Freefall asks the
 portal to keep the choice until revoked (`persist_mode` 2, on SelectSources
 for a screencast, on SelectDevices for screencast plus remote desktop) and
@@ -145,7 +162,10 @@ names what was released, and a hold counts as busy for takeover. With `--private
 that shows most of the app's top window, as on Windows.
 After the Wayland portal opens the stream, Freefall waits up to 5 seconds
 for the first usable PipeWire frame. If the portal omits the stream size
-or reports an empty size, Freefall uses the frame dimensions.
+or reports an empty size, Freefall uses the frame dimensions. A pause or
+an unreadable frame clears the previous image. Each refresh waits up to
+2 seconds for a usable frame. If that wait expires, the run ends and
+you need to restart it.
 The capture links only to the portal's own stream: by its `pipewire-serial`
 (ScreenCast v6), or, from an older portal, by the node id that session
 returned, and only when the portal's PipeWire remote lists that node. If it
@@ -248,3 +268,5 @@ Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
 Linux: `x11rb` 0.13.2, `zbus` 5.19.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
 Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).
+Freefall uses two dependencies of `zbus` directly to time out D-Bus startup,
+`async-io` 2.6.0 and `futures-lite` 2.6.1.

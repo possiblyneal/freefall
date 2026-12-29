@@ -188,8 +188,16 @@ pub trait Source {
 pub const MAX_NODES: usize = 3000;
 pub const MAX_DEPTH: usize = 48;
 pub const MAX_TEXT: i32 = 500;
-/// Actions tried in order for `press #N`.
-pub const PRESS_ACTIONS: [&str; 6] = ["click", "press", "activate", "toggle", "jump", "open"];
+// Chromium exposes doDefault even on static text. Only allow it as
+// a last resort on roles that represent actionable controls.
+const CONTROL_ACTIONS: [&str; 7] = ["click", "press", "activate", "toggle", "jump", "open", "dodefault"];
+
+pub fn press_actions(role: &str) -> &'static [&'static str] {
+    match role {
+        "button" | "link" | "tab" | "menuitem" | "checkbox" | "radio" => &CONTROL_ACTIONS,
+        _ => &CONTROL_ACTIONS[..CONTROL_ACTIONS.len() - 1],
+    }
+}
 
 /// The most actions read from one element: each is a D-Bus call, and an
 /// element offers a handful (a button 1, a check box 2).
@@ -399,9 +407,13 @@ pub fn find<'a>(
     label: Option<&String>,
     rect: [i64; 4],
 ) -> Option<&'a Listed> {
-    listed
+    // The table has no bus or object path. Two controls can have the same
+    // description and bounds, especially when the toolkit omits extents.
+    let mut matches = listed
         .iter()
-        .find(|l| l.role == role && l.title.as_ref() == title && l.label.as_ref() == label && l.rect == rect)
+        .filter(|l| l.role == role && l.title.as_ref() == title && l.label.as_ref() == label && l.rect == rect);
+    let first = matches.next()?;
+    matches.all(|l| l.obj == first.obj).then_some(first)
 }
 
 #[cfg(test)]
@@ -417,12 +429,26 @@ pub mod tests {
     }
 
     #[test]
+    fn chromium_default_is_only_a_fallback_on_controls() {
+        for role in [
+            "button", "link", "tab", "menuitem", "checkbox", "radio", "text", "image", "field",
+        ] {
+            let pick =
+                |actions: &[&str]| press_action_index(actions.len(), listed(actions), |_| None, press_actions(role));
+            assert_eq!(pick(&["doDefault", "click"]), Some(1));
+            assert_eq!(pick(&["showContextMenu"]), None);
+            let control = !matches!(role, "text" | "image" | "field");
+            assert_eq!(pick(&["doDefault", "showContextMenu"]), control.then_some(0));
+        }
+    }
+
+    #[test]
     fn a_press_is_found_whatever_the_desktop_language() {
         // #1142: GTK under LANG=de_DE names a button's action "Klicken"
         // (GetLocalizedName); GetName(0) still says "click".
         let untranslated = |i: i32| (i == 0).then(|| "click".to_string());
         assert_eq!(
-            press_action_index(1, untranslated, listed(&["Klicken"]), &PRESS_ACTIONS),
+            press_action_index(1, untranslated, listed(&["Klicken"]), press_actions("button")),
             Some(0)
         );
 
@@ -431,7 +457,12 @@ pub mod tests {
         let names = ["toggle", "click"];
         let untranslated = |i: i32| names.get(i as usize).map(|n| n.to_string());
         assert_eq!(
-            press_action_index(2, untranslated, listed(&["alternar", "clicar"]), &PRESS_ACTIONS),
+            press_action_index(
+                2,
+                untranslated,
+                listed(&["alternar", "clicar"]),
+                press_actions("button")
+            ),
             Some(1)
         );
     }
@@ -442,11 +473,11 @@ pub mod tests {
         // even though it is action 0.
         let untranslated = |_: i32| Some("delete".to_string());
         assert_eq!(
-            press_action_index(1, untranslated, listed(&["Löschen"]), &PRESS_ACTIONS),
+            press_action_index(1, untranslated, listed(&["Löschen"]), press_actions("button")),
             None
         );
         assert_eq!(
-            press_action_index(0, |_: i32| None, |_: i32| None, &PRESS_ACTIONS),
+            press_action_index(0, |_: i32| None, |_: i32| None, press_actions("button")),
             None
         );
     }
@@ -455,7 +486,7 @@ pub mod tests {
     fn a_failed_get_name_falls_back_to_the_localized_name() {
         // An English desktop's localized names are the untranslated ones.
         assert_eq!(
-            press_action_index(2, |_: i32| None, listed(&["expand", "Press"]), &PRESS_ACTIONS),
+            press_action_index(2, |_: i32| None, listed(&["expand", "Press"]), press_actions("button")),
             Some(1)
         );
     }
@@ -474,14 +505,20 @@ pub mod tests {
             fallback.push(i);
             Some("Drücken".to_string())
         };
-        assert_eq!(press_action_index(3, untranslated, localized, &PRESS_ACTIONS), Some(0));
+        assert_eq!(
+            press_action_index(3, untranslated, localized, press_actions("button")),
+            Some(0)
+        );
         assert_eq!((asked, fallback), (vec![0, 1, 2], vec![1]));
         let mut count = 0;
         let many = |_: i32| {
             count += 1;
             Some("expand".to_string())
         };
-        assert_eq!(press_action_index(1 << 20, many, |_: i32| None, &PRESS_ACTIONS), None);
+        assert_eq!(
+            press_action_index(1 << 20, many, |_: i32| None, press_actions("button")),
+            None
+        );
         assert_eq!(count, MAX_ACTIONS);
         let source = include_str!("atspi_dbus.rs");
         assert!(

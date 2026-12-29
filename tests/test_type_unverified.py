@@ -32,6 +32,7 @@ def notes(s):
 
 
 def test_an_unverified_instant_type_is_done_only_when_the_screen_changes(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
     NoNetwork(monkeypatch)
 
     async def type_banana(ws, s, observed, then_frame):
@@ -79,6 +80,7 @@ def test_an_unverified_instant_type_is_done_only_when_the_screen_changes(monkeyp
 
 
 def test_an_unverified_code_is_kept_only_when_it_is_a_short_code(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
     NoNetwork(monkeypatch)
 
     async def run():

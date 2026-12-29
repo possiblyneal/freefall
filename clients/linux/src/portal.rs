@@ -241,6 +241,9 @@ pub fn response_wait(
 /// end of the wait still leaves the next step (Start) time to answer.
 pub const PICKER_STEP_MIN: Duration = Duration::from_secs(10);
 
+pub const PORTAL_GONE: &str = "the portal went away";
+pub const RESPONSE_TIMED_OUT: &str = "the portal did not answer";
+
 /// Wait for a portal Response that a helper thread forwards on `answered`.
 /// `picker`: the wait is the user's (the picker error), not the portal's.
 pub fn wait_response<T>(
@@ -252,21 +255,11 @@ pub fn wait_response<T>(
     use std::sync::mpsc::RecvTimeoutError;
     match answered.recv_timeout(wait) {
         Ok(Some(msg)) => Ok(msg),
-        Ok(None) | Err(RecvTimeoutError::Disconnected) => Err("the portal went away".into()),
+        Ok(None) | Err(RecvTimeoutError::Disconnected) => Err(PORTAL_GONE.into()),
         // The whole picker wait, not what was left of it for this step.
         Err(RecvTimeoutError::Timeout) if picker => Err(picker_timed_out(method, PICKER_TIMEOUT)),
-        Err(RecvTimeoutError::Timeout) => Err(format!(
-            "the portal did not answer {method} within {} s",
-            wait.as_secs()
-        )),
+        Err(RecvTimeoutError::Timeout) => Err(format!("{RESPONSE_TIMED_OUT} {method} within {} s", wait.as_secs())),
     }
-}
-
-/// Whether a failed SelectSources is asked again without an embedded
-/// cursor: not after the user cancelled or nobody answered the picker
-/// (that would show the picker a second time).
-pub fn retry_without_cursor(error: &str) -> bool {
-    !error.contains("cancelled") && !error.contains(PICKER_TIMED_OUT)
 }
 
 /// Whether a D-Bus error says the portal has no such interface: GDBus
@@ -332,7 +325,7 @@ mod tests {
         );
         // It names the whole wait, not what was left of it for this step.
         assert!(err.contains("within 60 s"), "{err}");
-        assert!(!retry_without_cursor(&err) && !crate::restore::retry_without_token(true, &err));
+        assert!(!crate::restore::retry_without_token(true, &err));
         // Outside the picker, the portal's own timeout words.
         let err = wait_response(&rx, Duration::from_millis(10), "CreateSession", false).unwrap_err();
         assert_eq!(err, "the portal did not answer CreateSession within 0 s");
@@ -379,18 +372,6 @@ mod tests {
             response_wait(None, now, Duration::from_secs(120)),
             Duration::from_secs(120)
         );
-    }
-
-    #[test]
-    fn select_sources_is_asked_again_without_a_cursor_only_for_other_errors() {
-        assert!(retry_without_cursor(
-            "portal: org.freedesktop.DBus.Error.InvalidArgs: cursor_mode"
-        ));
-        assert!(!retry_without_cursor(&response(1).unwrap_err()));
-        assert!(!retry_without_cursor(&picker_timed_out(
-            "SelectSources",
-            PICKER_TIMEOUT
-        )));
     }
 
     #[test]

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from freefall import instant
+from freefall import instant, typed_text
 from freefall.commands import Command, Rejected, parse_line
 from freefall.config import Config
 from freefall.safety.gate import SafetyGate
@@ -111,6 +111,11 @@ def test_grammar_matches(text, kind, extra):
 )
 def test_everything_else_goes_to_the_model(text):
     assert instant.match(text) is None
+
+
+def test_quoted_element_id_is_literal_text():
+    assert instant.match('type "#8 room"') == instant.Intent("type", text="#8 room")
+    assert instant.match("type #8-5534", platform="linux") == instant.Intent("type", text="#8-5534")
 
 
 @pytest.mark.parametrize("text", ["rıght click", "zoom ın", "scroll up fıve pages", "ſcroll down"])
@@ -406,7 +411,7 @@ class NoNetwork:
 
 
 @asynccontextmanager
-async def client(mode="dry-run", **cfg):
+async def client(mode="dry-run", platform=None, **cfg):
     # A real provider and decider spec with no key set: instant commands must
     # not need either.
     config = Config(**{"provider": "openai:gpt-6-luna", "decider": "openai:gpt-6-luna", "stt": "fake:search", **cfg})
@@ -419,6 +424,7 @@ async def client(mode="dry-run", **cfg):
                 mode=mode,
                 modes=["dry-run", "background", "drive"],
                 drive_consent=True,
+                **({"platform": platform, "capabilities": ["ax.elements"], "target_app": "KWrite"} if platform else {}),
                 **owner_fields(),
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
             )
@@ -503,6 +509,7 @@ def test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network(monk
 
 
 def test_instant_runs_through_gate_and_mode(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     NoNetwork(monkeypatch)
 
     async def run():
@@ -569,6 +576,7 @@ def test_background_type_that_never_arrived_is_reported_not_done(monkeypatch):
     """Public #214: a Background `type` whose text did not reach the field
     comes back type_not_delivered; the instant task ends with a plain reason
     instead of a done check."""
+    as_brain_host(monkeypatch, "macos")
     NoNetwork(monkeypatch)
 
     async def run():
@@ -602,6 +610,7 @@ def test_background_type_the_client_could_not_confirm_is_unconfirmed_not_ok_or_f
     the text or never got it. The client acks ok with observed.confirm
     "unconfirmed": the line is recorded as unconfirmed (never plain ok), and
     the task is not failed."""
+    as_brain_host(monkeypatch, "macos")
     NoNetwork(monkeypatch)
 
     async def run():
@@ -710,6 +719,73 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
 
     asyncio.run(run())
     assert built == ["openai:gpt-6-luna", "openai:gpt-6-luna"]
+
+
+@pytest.mark.parametrize("text", ['type #8 "hello"', 'type #8"hello"', 'type #8: "hello"', "type #8 hello"])
+def test_linux_type_keeps_the_element_id_out_of_the_text(text):
+    intent = instant.match(text, platform="linux")
+    assert intent == instant.Intent("type", text="hello", element=8)
+    assert instant.plan(intent, 128, 96) == ['type #8 "hello"']
+
+
+def test_linux_background_type_without_a_client_platform_needs_a_field(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+    network = NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("background") as (ws, s):
+            assert s.platform is None
+            await send(ws, "input.text.append", text="type hello")
+            result = await until(ws, "error", code="instant")
+            assert "needs a listed text field" in result["message"]
+            assert not network.calls
+
+    asyncio.run(run())
+
+
+def test_linux_background_type_uses_the_listed_field_without_a_model(monkeypatch):
+    from test_elements import payload
+
+    as_brain_host(monkeypatch, "linux")
+    network = NoNetwork(monkeypatch)
+    monkeypatch.setattr("freefall.server.session.get_decider", lambda *args: network.calls.append("decider"))
+
+    async def run():
+        async with client("background", platform="linux") as (ws, s):
+            await send(ws, "ax.elements", **payload(dict(n=8, role="field", title="Search", x=4, y=10, w=80, h=16)))
+            for text, reason in [
+                ("type hello", "needs a listed text field"),
+                ('type #0 "hello"', "starting at 1"),
+                ('type #8"hello\tworld"', "printable characters"),
+                ('type #8 ""', "printable characters"),
+                ("type #8 " + "x" * 2100, "printable characters"),
+                ('type #9 "hello"', "not an available text field"),
+            ]:
+                await send(ws, "input.text.append", text=text)
+                assert reason in (await until(ws, "error", code="instant"))["message"]
+                await asyncio.wait_for(s.job, 2)
+            await send(ws, "input.text.append", text='type #8"hello"')
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == 'type #8 "hello"' and c["element"] == dict(table="t1", n=8)
+            await ack(ws, c)
+            await asyncio.wait_for(s.job, 2)
+            assert typed_text.scrub("hello") == "[typed 5 chars: text]"
+            assert not network.calls
+
+            # The same number now points to a different field.
+            original = s.fresh
+
+            async def replace_table(**kwargs):
+                await original(**kwargs)
+                s.elements.receive(payload(dict(n=8, role="field", title="Email", x=4, y=10, w=80, h=16), table="t2"))
+
+            monkeypatch.setattr(s, "fresh", replace_table)
+            await send(ws, "input.text.append", text='type #8 "private"')
+            assert "field list changed" in (await until(ws, "error", code="instant"))["message"]
+            await asyncio.wait_for(s.job, 2)
+            assert not network.calls
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

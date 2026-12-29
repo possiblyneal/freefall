@@ -11,25 +11,29 @@ No TCP, model or OS input: real WebSocket frames against the session.
 """
 
 import asyncio
-import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import pytest
 from brain_host import as_brain_host
 from test_server import ack, client, until
 
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
-from freefall.live.agent import LIVE_PROMPT, TOOLS, LiveAgent
+from freefall.live.agent import TOOLS, LiveAgent, live_prompt
 from freefall.live.base import LiveEvent
 from freefall.live.fake import FakeLiveBackend
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the Mac prompt")
+def test_linux_live_uses_control_for_navigation():
+    prompt = live_prompt("linux")
+    assert "Linux desktop" in prompt and "press ctrl+a" in prompt and "ctrl+l" in prompt
+    assert "press cmd+" not in prompt and "Mac" not in prompt
+
+
 def test_live_is_told_to_open_apps_and_not_to_use_app_search():
-    assert 'open "App Name"' in LIVE_PROMPT and "Never press cmd+space" in LIVE_PROMPT
+    prompt = live_prompt("macos")
+    assert 'open "App Name"' in prompt and "Never press cmd+space" in prompt
     act = next(t for t in TOOLS if t.name == "act")
     assert 'open "App Name"' in act.description
 
