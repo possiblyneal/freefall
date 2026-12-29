@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Id": "freefall_guard",
+        "Name": "Freefall",
+        "Description": "Check window privacy and stop Drive when you take over",
+        "EnabledByDefault": false
+    }
+}

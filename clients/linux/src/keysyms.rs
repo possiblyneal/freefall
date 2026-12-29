@@ -2,8 +2,8 @@
 //! to X button numbers and evdev codes. Pure, so it is tested on any OS.
 //!
 //! XTest (X11 drive mode) needs a keycode: the backend looks the keysym up
-//! in the keyboard map. The RemoteDesktop portal (Wayland drive mode) takes
-//! the keysym itself.
+//! in the keyboard map. Wayland Drive uses the active KWin layout
+//! to select an explicit keycode for the RemoteDesktop portal.
 
 use freefall_client_core::lines::Button;
 
