@@ -102,9 +102,10 @@ For Chromium controls, it tries `doDefault` only when no more specific
 press action is available.
 
 On Wayland, keep one window visible in the shared app. Freefall maps
-window-relative AT-SPI positions to the shared frame. On Linux, repeated
-presses of the same button are spaced 300 ms apart so GTK can finish
-the previous activation. You can still stop the run during that wait.
+window-relative AT-SPI positions to the shared frame.
+Linux waits at least 300 ms between accessibility
+presses on the same listed button so GTK can finish the previous
+activation. You can still stop the run during that wait.
 
 If the Wayland stop shortcut is removed or loses its keys, the shortcut
 session closes, or the portal restarts, the monitor stops the run. Rebinding
