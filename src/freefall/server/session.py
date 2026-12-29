@@ -1675,19 +1675,7 @@ class Session:
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
         if routine is None and key is None and provider is None:
-            # Browser shortcuts need the app input goes to: the target, else
-            # the app the client reports in front (None when it does not say).
-            front = self.state.get("frontmost_app")
-            app = self.target_app or (front if isinstance(front, str) else None)
-            intent = instant.match(
-                text,
-                last_scroll=self.last_scroll,
-                now=self.clock.now(),
-                platform=self.platform,
-                app=app,
-                # Only the Mac client opens a "~/" path.
-                home=Path.home() if resolve_platform(self.platform) == "macos" else None,
-            )
+            intent = self.instant_request(text)
             if intent is None and (name := instant.button_name(text)) is not None:
                 # "press Save": the one control of that name, else the planner as before.
                 intent = self.named_press(name)
@@ -1721,6 +1709,31 @@ class Session:
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
+    def instant_request(self, text):
+        # Browser shortcuts need the app input goes to: the target, else
+        # the app the client reports in front (None when it does not say).
+        front = self.state.get("frontmost_app")
+        app = self.target_app or (front if isinstance(front, str) else None)
+        return instant.match(
+            text,
+            last_scroll=self.last_scroll,
+            now=self.clock.now(),
+            platform=self.platform,
+            app=app,
+            # Only the Mac client opens a "~/" path.
+            home=Path.home() if resolve_platform(self.platform) == "macos" else None,
+        )
+
+    def local_previews(self, items):
+        """Preflight the whole list before creating tasks or sending any commands."""
+        previews = []
+        for text in items:
+            intent = self.instant_request(text)
+            if intent is None or routines.match(self.routines, text):
+                return []
+            previews.append(intent)
+        return previews
+
     async def start_list(self, listed, mode=None, provider=None, decider=None, user=False, typed=False):
         """A task list (tasks/queue.py): every task goes into the task list
         at once (queued, so the app and MCP show them), the first one starts
@@ -1728,7 +1741,14 @@ class Session:
         reach the caller), and `run_list` starts each next one after the one
         before ended. Returns the first task, with `list`: every task id."""
         self.validate_mode(mode or self.mode)
-        self.require_key(provider or self.cfg.provider)
+        previews = (
+            self.local_previews(listed.items) if user and provider is None and (mode or self.mode) == "dry-run" else []
+        )
+        if not previews:
+            self.require_key(provider or self.cfg.provider)
+        for intent in previews:
+            if intent.kind == "type":
+                remember_typed(intent.text)
         entries = [(self.tasks.add(text).id, mode, provider, decider, user) for text in listed.items]
         ids = [e[0] for e in entries]
         if user:
@@ -1736,7 +1756,10 @@ class Session:
         if typed:
             self.typed_tasks.update(ids)
         try:
-            first = await self.start(listed.items[0], mode, provider, decider, key=ids[0], user=user)
+            if previews:
+                first = self.start_instant(listed.items[0], previews[0], "dry-run", decider, user, key=ids[0])
+            else:
+                first = await self.start(listed.items[0], mode, provider, decider, key=ids[0], user=user)
         except Exception:
             for tid in ids:
                 self.tasks.done(tid)
@@ -1744,7 +1767,7 @@ class Session:
             await self.publish_tasks()
             raise
         self.list = (listed, entries)
-        self.list_job = asyncio.create_task(self.run_list())
+        self.list_job = asyncio.create_task(self.run_list(previews))
         return {**first, "list": ids}
 
     def plain_request(self, text, provider=None):
@@ -1813,7 +1836,7 @@ class Session:
             return "stopped" if self.stopping or self.closing or status == "stopped" else "failed"
         return "done"
 
-    async def run_list(self):
+    async def run_list(self, previews=()):
         """Run the tasks of `self.list` one after another. The first one is
         already running as `job`. The list may grow while it runs
         (queue_next); it is closed (`self.list = None`) the moment its last
@@ -1832,7 +1855,10 @@ class Session:
                 earlier = {e[0] for e in entries[:i]}
                 carry = self.last_planned[1] if self.last_planned and self.last_planned[0] in earlier else None
                 try:
-                    await self.start(t.title, mode, provider, decider, key=tid, user=user, carry=carry)
+                    if i < len(previews):
+                        self.start_instant(t.title, previews[i], "dry-run", decider, user, key=tid)
+                    else:
+                        await self.start(t.title, mode, provider, decider, key=tid, user=user, carry=carry)
                 except Exception as exc:
                     # Refused as it started (a missing key, drive consent, a
                     # scripted planner outside dry-run): reported like a
@@ -2441,10 +2467,10 @@ class Session:
             raise instant.TableChanged(intent.text)
         self._named_event("pressed", **seen)
 
-    def start_instant(self, text, intent, mode=None, decider=None, user=False):
+    def start_instant(self, text, intent, mode=None, decider=None, user=False, *, key=None):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
-        t = self.tasks.add(text, activate=True)
+        t = self.tasks.activate(key) if key is not None else self.tasks.add(text, activate=True)
         if user:
             self.user_tasks.add(t.id)
         self.stopped.discard(t.id)

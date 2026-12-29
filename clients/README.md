@@ -58,6 +58,9 @@ The client waits for the queued tasks to finish. A stopped item makes
 the run fail even when you ask it to keep going after a failure.
 The client prints a completed task’s final note as `answer` when it differs
 from what the task already said.
+A dry run of local commands such as `scroll down` followed by `scroll up`
+needs no planner key. If any item requires a planner, the server checks
+for its key before starting the list.
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
 `--max-width N` (320 to 7680) sets another cap. A vision model on this

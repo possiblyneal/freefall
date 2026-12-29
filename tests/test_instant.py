@@ -945,3 +945,28 @@ def test_open_my_projects_folder_runs_without_the_planner(monkeypatch, mac_home,
 
     asyncio.run(run())
     assert net.calls == []
+
+
+def test_keyless_preview_runs_only_a_wholly_local_list(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    net = NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("dry-run") as (ws, session):
+            await send(ws, "input.text.append", text="1. scroll down\n2. scroll up")
+            for title, delta in [("scroll down", 360), ("scroll up", -360)]:
+                command = (await until(ws, "computer.commands"))["cmds"][0]
+                assert command["line"] == f"scroll 64 48 0 {delta}" and command["mode"] == "dry-run"
+                await ack(ws, command)
+                await until(ws, "task.updated", title=title, state="done")
+            await asyncio.wait_for(session.list_job, 1)
+            assert len(session.tasks.list()) == 2
+        for mode, last in [("dry-run", "summarize the invoices"), ("background", "scroll up")]:
+            async with client(mode) as (ws, session):
+                await send(ws, "input.text.append", text=f"1. scroll down\n2. {last}")
+                await until(ws, "error", code="missing_key")
+                assert session.tasks.list() == []
+                assert session.sent_cmd_id is None
+
+    asyncio.run(run())
+    assert net.calls == []
