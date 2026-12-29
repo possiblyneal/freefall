@@ -120,7 +120,10 @@ def test_microphone_default_is_chosen_at_startup(prefs):
     settings.open_page("Voice")
     app.processEvents()
     assert any(w.currentText() == "Not connected (system default)" for w in settings.findChildren(QComboBox))
-    assert any("during a recording" in w.text() and "startup" in w.text() for w in settings.findChildren(QLabel))
+    assert any(
+        "startup" in w.text() and "unplug the selected microphone during a recording" in w.text()
+        for w in settings.findChildren(QLabel)
+    )
     prefs.devices = {"input.usb": "USB microphone"}
     assert prefs.start()["microphone"] == "input.usb"
     settings.close()

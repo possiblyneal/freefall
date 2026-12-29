@@ -245,7 +245,7 @@ class Settings(QWidget):
             label(
                 "The microphone opens while you hold the talk keys and stays open while Live is on. "
                 "If the selected microphone is missing at startup, Freefall uses the system default. "
-                "It won't switch microphones during a recording."
+                "If you unplug the selected microphone during a recording, Freefall won't switch to another input."
             )
         )
         f = self.group("Speech to text")
