@@ -120,7 +120,7 @@ fn capture(target: Option<String>, tx: SyncSender<Vec<u8>>, stop: pw::channel::R
             let Some(bytes) = data.data().and_then(|b| b.get(offset..offset.saturating_add(size))) else {
                 return;
             };
-            if size % 2 != 0 || !chunks.borrow_mut().push(bytes, &output) {
+            if !size.is_multiple_of(2) || !chunks.borrow_mut().push(bytes, &output) {
                 failed.quit();
             }
         })
