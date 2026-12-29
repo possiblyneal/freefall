@@ -531,6 +531,8 @@ impl OwnTasks {
                     .and_then(|notes| notes.last_note())
                     .map(str::trim)
                 && !note.is_empty()
+                // Instant receipts include raw command arguments hidden by the preview.
+                && !note.starts_with("instant: ")
                 && !spoken.iter().any(|line| line.trim() == note)
             {
                 output(format!("answer: {}", without_typed_text(note)));
@@ -860,6 +862,20 @@ mod tests {
             got
         });
         (url, handle)
+    }
+
+    #[test]
+    fn instant_receipts_do_not_reveal_open_targets_as_answers() {
+        use crate::protocol::ev::TASK_UPDATED;
+        let done = serde_json::json!({
+            "task_id": 1, "state": "done", "title": "open",
+            "notes": [r#"instant: open "https://example.org/private" (ok)"#]
+        });
+        let (url, brain) = scripted_brain(anthropic_brain(), vec![(TASK_UPDATED, done)]);
+        let a = parse_args(&s(&["--brain", &url, "--fake", "--text", "open"])).unwrap();
+        let out = run("freefall-linux/0.1", &a, fakes::backends(None).0).unwrap();
+        brain.join().unwrap();
+        assert!(!out.join("\n").contains("example.org/private"));
     }
 
     #[test]
