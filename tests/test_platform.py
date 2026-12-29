@@ -11,13 +11,14 @@ from brain_host import as_brain_host
 from ws_test_server import socket_dir, ws_connection
 
 from freefall import __version__, instant, platforms
-from freefall.brain.prompt import SYSTEM_PROMPT, GUIDE_PROMPT, system_prompt
+from freefall.brain.prompt import SYSTEM_PROMPT, GUIDE_PROMPT, build_context, system_prompt
 from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
 from freefall.server.dispatch import WireGate
 from freefall.server.session import PLATFORMS, Session
+from freefall.types import DisplayGeometry, Frame
 from test_server import frame, send, until
 
 
@@ -35,6 +36,17 @@ def test_pc_prompts_use_ctrl_shortcuts(platform):
     assert "their Mac" not in guide and "computer" in guide
 
 
+def test_screenshot_line_follows_the_session_platform():
+    display = DisplayGeometry(1, 0, 0, 1920, 1080, scale=1)
+    frame = Frame(jpeg=b"", width=1280, height=720, t=1.0, display=display)
+    common = dict(task="hi", frame=frame, turn=1, max_turns=4, held="none", confirmed=[], feedback=[])
+    linux = build_context(**common, platform="linux")
+    mac = build_context(**common, platform="macos")
+    assert "of display 1 (1920x1080 px)" in linux
+    assert "1080 pt" not in linux
+    assert "of display 1 (1920x1080 pt)" in mac
+
+
 def test_macos_prompt_and_the_fallback_to_the_brains_own_os(monkeypatch):
     mac = system_prompt(platform="macos")
     assert "operates a macOS computer" in mac and "cmd+l" in mac
@@ -46,7 +58,10 @@ def test_macos_prompt_and_the_fallback_to_the_brains_own_os(monkeypatch):
     assert system_prompt() == mac
     monkeypatch.setattr(platforms, "sys", SimpleNamespace(platform="win32"))
     assert system_prompt() == system_prompt(platform="windows")
-    assert SYSTEM_PROMPT in (mac, system_prompt(platform="windows"))
+    monkeypatch.setattr(platforms, "sys", SimpleNamespace(platform="linux"))
+    assert platforms.local_platform() == "linux"
+    assert system_prompt() == system_prompt(platform="linux")
+    assert SYSTEM_PROMPT in (mac, system_prompt(platform="windows"), system_prompt(platform="linux"))
     # The norm1000 rewrite still applies on top.
     assert "0-1000 grid" in system_prompt("norm1000", platform="windows")
 
@@ -96,9 +111,9 @@ def test_gate_uses_the_clients_platform_not_the_brains(monkeypatch):
     assert not win.needs_risk_check(parse_line("press ctrl+l"))
     assert win.needs_risk_check(parse_line("press cmd+l")), "Win+L is not a navigation shortcut"
 
-    # This brain's own OS reads as macOS; the Linux client's gate follows Linux.
+    # A Linux brain reads as Linux, and the Linux client's gate follows Linux.
     as_brain_host(monkeypatch, "linux")
-    assert platforms.local_platform() == "macos"
+    assert platforms.local_platform() == "linux"
     linux = SafetyGate(platform="linux")
     assert linux.platform == "linux"
     assert linux.rule_check(parse_line("press shift+del")).action == "confirm"

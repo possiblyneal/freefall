@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable
 
+from ..private_dir import make_private_dir
 from .speech_worker import SpeechWorker
 
 if TYPE_CHECKING:
@@ -334,7 +335,10 @@ def install(
     model = MODELS[spec]
     folder = model_dir(spec)
     try:
-        folder.mkdir(parents=True, exist_ok=True)
+        if os.environ.get("FREEFALL_MODELS_DIR"):
+            folder.mkdir(parents=True, exist_ok=True)  # the user's own folder, maybe shared: their umask decides
+        else:
+            make_private_dir(folder)
     except OSError as exc:
         raise LocalSpeechError(f"Cannot create the speech model folder: {exc.strerror or exc}") from exc
     total = sum(size for _, size, _ in model.files.values())

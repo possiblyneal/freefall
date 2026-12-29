@@ -19,7 +19,7 @@ from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
-from ..brain.prompt import BACKGROUND_HINT
+from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import read_back_flags, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
@@ -1456,12 +1456,14 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
-    def brain(self, provider=None, decider=None, planning=False, model=None):
+    def brain(self, provider=None, decider=None, planning=False, model=None, *, offline=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
         cfg = self.cfg
         spec = provider or cfg.provider
-        if model is None:
+        if offline:
+            decision = None  # keep literal input inside the gate's offline checker
+        elif model is None:
             decision = get_decider(decider or cfg.decider, cfg)
         else:
             try:
@@ -1522,8 +1524,14 @@ class Session:
                 read_back_stop_on_change=planned and read_back[1],
             ),
         )
-        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
-            b.hints.append(BACKGROUND_HINT)
+        if planning and not self.local and self.mode == "background":
+            # Each platform's background client accepts different lines:
+            # macOS takes clicks and keys inside the app, Linux elements only.
+            platform = resolve_platform(self.platform)
+            if platform == "macos":
+                b.hints.append(BACKGROUND_HINT)
+            elif platform == "linux":
+                b.hints.append(LINUX_BACKGROUND_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -2440,7 +2448,10 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.run_instant(t, intent, decider))
+        # Pin numbered writes before yielding to the receive loop. The same
+        # row number can name a different field in the next table.
+        table = self.elements.latest if intent.kind == "type" and intent.element is not None else None
+        self.job = asyncio.create_task(self.run_instant(t, intent, decider, type_table=table))
         return self.describe(t)
 
     async def pointer_px(self, frame):
@@ -2456,7 +2467,7 @@ class Session:
             raise instant.InstantError("No window position yet. Please try again.")
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
-    async def run_instant(self, t, intent, decider=None):
+    async def run_instant(self, t, intent, decider=None, *, type_table=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
         from ..open_sites import site_for
@@ -2470,13 +2481,18 @@ class Session:
             self._log_task_start(t.id, instant=intent.kind)
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
-                b = self.brain(decider=decider, model=NoModel())
+                linux_type = intent.kind == "type" and resolve_platform(self.platform) == "linux"
+                b = self.brain(decider=decider, model=NoModel(), offline=linux_type)
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
+                if linux_type and self.mode == "background" and intent.element is None:
+                    # A focus hint is for the planner. It cannot identify the
+                    # destination of a background write on its own.
+                    raise instant.InstantError('Linux Background needs a listed text field. Use type #N "text".')
                 point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
                 lines = instant.plan(intent, frame.width, frame.height, point)
                 await self.publish_tasks()
@@ -2494,6 +2510,15 @@ class Session:
                         # otherwise, or list a second of that name.
                         if instant.named_control(table, name) != n:
                             raise instant.TableChanged(name)
+
+                elif intent.kind == "type" and intent.element is not None:
+
+                    def check(table, n=intent.element):
+                        if table is None or table is not type_table or table.frame_seq < frame.seq:
+                            raise instant.InstantError("The field list changed or is missing. Check the field number.")
+                        field = table.get(n)
+                        if not field or field.get("role") != "field" or field.get("enabled") is False:
+                            raise instant.InstantError(f"#{n} is not an available text field on this screen.")
 
                 try:
                     if intent.kind == "element":

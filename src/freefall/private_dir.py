@@ -54,7 +54,12 @@ def make_private_dir(path: str | Path) -> None:
     `mkdir(mode=0o700, exist_ok=True)` does on POSIX."""
     path = Path(path)
     if sys.platform != "win32":
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Not mkdir(parents=True): it gives the mode to the last folder only,
+        # and under umask 0002 a new ~/.freefall above it comes out 0775,
+        # which the brain then refuses.
+        if path.parent != path and not path.parent.exists():
+            make_private_dir(path.parent)
+        path.mkdir(mode=0o700, exist_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     try:

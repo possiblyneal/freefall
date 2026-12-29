@@ -39,7 +39,7 @@ from pathlib import Path
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
-from .commands import MAX_TYPE_CHARS, element_name, quote
+from .commands import MAX_ELEMENT_ID, MAX_TYPE_CHARS, element_name, quote
 from .elements import SECURE_ROLES
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
 from .open_links import instant_link, link_error
@@ -198,7 +198,7 @@ class Intent:
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
     switch: bool = False  # open: said as "switch to <name>" (a name no app has goes to the planner)
-    element: int = 0  # element: the id of that control in the element table
+    element: int | None = None  # numbered press or type in the current element table
 
 
 def _quoted(s: str) -> str | None:
@@ -269,7 +269,18 @@ def match(
     `home` is the user's home folder on a Mac (None: not known): "open my
     Projects folder" then opens ~/Projects when that folder exists.
     """
-    if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
+    if not isinstance(text, str):
+        return None
+    # A numbered Linux write is always literal, even if the value looks
+    # like a task. Reject bad values in plan(), before they can go online.
+    if resolve_platform(platform) == "linux":
+        target = re.fullmatch(r"""type\s+#(\d+)(?=[\s:"'“]|$)(.*)""", _POLITE.sub("", text.strip()), re.I | re.S)
+        if target:
+            field = int(target[1]) if len(target[1]) <= 6 else 0
+            value = target[2].strip().removeprefix(":").strip()
+            quoted = _quoted(value)
+            return Intent("type", text=value if quoted is None else quoted, element=field)
+    if "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
         return None
     # Do this before stripping sentence punctuation: a final dot or ! may
     # belong to the address. Keep multi-part requests on the planner path.
@@ -639,11 +650,17 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "press":
         return ["press " + "+".join(intent.keys)]
     if k == "element":
-        if intent.element < 1:
+        if not intent.element or intent.element < 1:
             raise InstantError("no control by that name")
         return [f"press #{intent.element}"]
     if k == "type":
-        return ["type " + quote(intent.text)]
+        if intent.element is not None:
+            if not 1 <= intent.element <= MAX_ELEMENT_ID:
+                raise InstantError("Use a listed field number starting at 1.")
+            if not intent.text or len(intent.text) > MAX_TYPE_CHARS or not intent.text.isprintable():
+                raise InstantError(f"Use 1 to {MAX_TYPE_CHARS} printable characters on a single line.")
+        target = f"#{intent.element} " if intent.element else ""
+        return ["type " + target + quote(intent.text)]
     if k == "open":
         if error := link_error(intent.text):
             raise InstantError(error)
