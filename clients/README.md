@@ -45,6 +45,10 @@ commands and stops.
 
 ## Linux client
 
+Dry-run prints each planned or refused step in order. It shows coordinates,
+field numbers and text lengths, and hides typed values, key names and open
+targets. No input reaches the app.
+
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
                [--max-width N]
