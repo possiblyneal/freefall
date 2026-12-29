@@ -999,3 +999,13 @@ def test_indented_note_contents_stay_in_the_parent_task(contents):
 @pytest.mark.parametrize("text", ["1. write this:\n- milk\n2. open Calendar", "- a\n1. b", "1. a\n   - b\n2. c"])
 def test_ambiguous_list_stays_whole(text):
     assert queue.split(text) is None
+
+
+def test_checked_note_content_stays_checked():
+    listed = queue.from_texts(["- [x] note:\n  - milk\n- [x] calendar"])
+    assert listed.items == []
+    assert listed.checked == ["note:\n  - milk", "calendar"]
+
+
+def test_nested_colon_keeps_the_following_task_separate():
+    assert queue.from_texts(["1. note:\n  - milk:\n2. calendar"]).items == ["note:\n  - milk:", "calendar"]

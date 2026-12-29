@@ -150,7 +150,8 @@ def split(text: str) -> TaskList | None:
     if lines and CJK_HEADING.fullmatch(lines[0].strip()):
         return _cjk_list(lines[1:], japanese=lines[0].lstrip().startswith("タスク"))
     outer = None
-    content_parent = False
+    parent: list[str] | None = None
+    awaiting_content = False
     for i, line in enumerate(lines):
         if m := ITEM.match(line):
             stripped = line.lstrip()
@@ -158,19 +159,19 @@ def split(text: str) -> TaskList | None:
             style = (indent, stripped[0].isdecimal())
             if outer is None:
                 outer = style
-            if indent > outer[0] and content_parent:
-                items[-1] += "\n" + line
+            if indent > outer[0] and parent is not None:
+                parent[-1] += "\n" + line
+                awaiting_content = False
                 continue
-            if style != outer or (content_parent and items[-1].endswith((":", "："))):
+            if style != outer or awaiting_content:
                 return None
-            content_parent = m["text"].endswith((":", "："))
-            if box := BOX.match(m["text"]):
-                content_parent = content_parent and box["mark"] == " "
-                (items if box["mark"] == " " else checked).append(box["text"])
-            else:
-                items.append(m["text"])
+            box = BOX.match(m["text"])
+            destination = checked if box and box["mark"] != " " else items
+            destination.append(box["text"] if box else m["text"])
+            awaiting_content = destination[-1].endswith((":", "："))
+            parent = destination if awaiting_content else None
         elif KEEP_GOING.match(line):
-            content_parent = False
+            parent = None
             keep_going = True
         elif i == 0 and HEADING.match(line):
             continue
