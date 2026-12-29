@@ -147,7 +147,7 @@ pub struct NodeInfo {
     pub description: String,
     pub states: Vec<u32>,
     pub interfaces: Vec<String>,
-    /// Component.GetExtents in screen coordinates, when it has Component.
+    /// Component.GetExtents in the source coordinate system, when it has Component.
     pub extents: Option<[i32; 4]>,
 }
 
@@ -165,6 +165,10 @@ impl NodeInfo {
 /// The D-Bus side of AT-SPI. The walk calls `text` only for nodes that are
 /// not password text.
 pub trait Source {
+    /// Wayland exposes only window-relative positions for a shared window.
+    fn window_relative(&self) -> bool {
+        false
+    }
     /// Applications registered with the AT-SPI registry (their root objects).
     fn apps(&mut self) -> Result<Vec<ObjRef>, String>;
     /// Unix pid of the D-Bus connection that owns `bus`.
@@ -272,6 +276,7 @@ struct Walk<'a> {
     region: [f64; 4],
     frame: [u32; 2],
     nodes: usize,
+    windows: usize,
     listed: Vec<Listed>,
 }
 
@@ -299,6 +304,16 @@ impl Walk<'_> {
         // subtrees (other tabs, closed menus) are skipped.
         if depth > 0 && !has_state(&info.states, state::SHOWING) {
             return None;
+        }
+        if depth == 1 && self.src.window_relative() {
+            // The portal may report physical pixels or omit its size.
+            // Scale from the logical top-level allocation instead.
+            self.windows += 1;
+            let [_, _, w, h] = info.extents?;
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            self.region = [0., 0., w.into(), h.into()];
         }
         let secure = info.secure();
         let rect = info
@@ -379,6 +394,7 @@ pub fn read_tree(
         region,
         frame,
         nodes: 0,
+        windows: 0,
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
@@ -386,6 +402,9 @@ pub fn read_tree(
         if let Some(a) = w.node(app, 0) {
             roots.push(to_ax(&a, target));
         }
+    }
+    if w.windows > 1 {
+        return Err("ambiguous target: share an app with a single visible window on Wayland".into());
     }
     Ok((roots, w.listed))
 }
@@ -399,9 +418,11 @@ pub fn find<'a>(
     label: Option<&String>,
     rect: [i64; 4],
 ) -> Option<&'a Listed> {
-    listed
+    let mut matches = listed
         .iter()
-        .find(|l| l.role == role && l.title.as_ref() == title && l.label.as_ref() == label && l.rect == rect)
+        .filter(|l| l.role == role && l.title.as_ref() == title && l.label.as_ref() == label && l.rect == rect);
+    let first = matches.next()?;
+    (rect[2] > 0 && rect[3] > 0 && matches.next().is_none()).then_some(first)
 }
 
 #[cfg(test)]
@@ -582,6 +603,7 @@ pub mod tests {
     /// A scripted AT-SPI bus: two applications, one of them the target.
     #[derive(Default)]
     pub struct FakeBus {
+        pub window_relative: bool,
         pub pids: HashMap<String, u32>,
         pub nodes: HashMap<ObjRef, (NodeInfo, Vec<ObjRef>, Option<String>)>,
         pub text_reads: Vec<ObjRef>,
@@ -760,6 +782,9 @@ pub mod tests {
     }
 
     impl Source for FakeBus {
+        fn window_relative(&self) -> bool {
+            self.window_relative
+        }
         fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
             let root = "/org/a11y/atspi/accessible/root";
             let mut apps: Vec<ObjRef> = self

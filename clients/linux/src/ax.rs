@@ -74,6 +74,46 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn wayland_maps_logical_window_positions_into_the_shared_frame() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        bus.window_relative = true;
+        let second = obj(":1.5", "/again");
+        bus.add(second.clone(), "button", 43, "Go", [0, 30, 200, 30], vec![], None);
+        bus.nodes.get_mut(&obj(":1.5", "/go")).unwrap().0.extents = Some([0, 0, 200, 30]);
+        let window = bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap();
+        window.0.extents = Some([0, 0, 200, 146]);
+        window.1.push(second.clone());
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        for scale in [1, 2] {
+            let size = [200 * scale, 146 * scale];
+            let roots = ax.tree(target, [-800., 50., 400., 292.], size).unwrap();
+            let (rows, _) = element_table(&roots, target, size);
+            let buttons: Vec<_> = rows.iter().filter(|e| e.title.as_deref() == Some("Go")).collect();
+            assert_eq!(buttons.len(), 2);
+            assert_eq!((buttons[0].x, buttons[0].y), (0, 0));
+            assert_eq!((buttons[1].x, buttons[1].y), (0, 30 * i64::from(scale)));
+            ax.act(target, buttons[1], &AxAction::Press).unwrap();
+            assert_eq!(ax.src.acted.last().unwrap().1, second);
+        }
+    }
+
+    #[test]
+    fn identical_buttons_need_distinct_geometry() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        let second = obj(":1.5", "/again");
+        bus.add(second.clone(), "button", 43, "Go", [110, 170, 80, 30], vec![], None);
+        bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.push(second.clone());
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        let roots = ax.tree(target, [100., 100., 400., 300.], [400, 300]).unwrap();
+        let (rows, _) = element_table(&roots, target, [400, 300]);
+        let go = rows.iter().find(|e| e.title.as_deref() == Some("Go")).unwrap();
+        assert!(ax.act(target, go, &AxAction::Press).is_err());
+        assert!(ax.src.acted.is_empty());
+    }
+
+    #[test]
     fn acts_on_the_listed_object_and_refuses_stale_ones() {
         let target = TargetBinding { pid: 10, start_time: 7 };
         let mut ax = AtspiAx::new(FakeBus::fixture(), Box::new(Alive(HashMap::from([(10, 7)]))));

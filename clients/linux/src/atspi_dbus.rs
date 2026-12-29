@@ -24,6 +24,7 @@ const EDITABLE: &str = "org.a11y.atspi.EditableText";
 const ACTION: &str = "org.a11y.atspi.Action";
 /// ATSPI_COORD_TYPE_SCREEN.
 const COORD_SCREEN: u32 = 0;
+const COORD_WINDOW: u32 = 1;
 /// A busy application must not stall the client.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -58,6 +59,7 @@ fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, Strin
 
 pub struct DbusSource {
     conn: Connection,
+    coordinates: u32,
 }
 
 impl DbusSource {
@@ -93,7 +95,11 @@ impl DbusSource {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
-        Ok(DbusSource { conn })
+        let coordinates = match crate::display::detect(&|key| std::env::var(key).ok()) {
+            crate::display::DisplayServer::Wayland => COORD_WINDOW,
+            _ => COORD_SCREEN,
+        };
+        Ok(DbusSource { conn, coordinates })
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -134,6 +140,10 @@ impl DbusSource {
 }
 
 impl Source for DbusSource {
+    fn window_relative(&self) -> bool {
+        self.coordinates == COORD_WINDOW
+    }
+
     fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
         let kids: Vec<(String, OwnedObjectPath)> = self.call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", &())?;
         Ok(kids
@@ -160,7 +170,7 @@ impl Source for DbusSource {
         let (b, p) = (o.bus.as_str(), o.path.as_str());
         let interfaces: Vec<String> = self.call(b, p, ACCESSIBLE, "GetInterfaces", &())?;
         let extents = if interfaces.iter().any(|i| i == COMPONENT) {
-            self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+            self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(self.coordinates,))
                 .ok()
                 .map(|(x, y, w, h)| [x, y, w, h])
         } else {
