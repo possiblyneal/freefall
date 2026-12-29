@@ -352,7 +352,9 @@ def _echoed(tail: str, el: dict, named: bool = False) -> bool | None:
     return False if _ECHO.fullmatch(bare) else None
 
 
-def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
+def _element_line(
+    verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements, elements_only: bool = False
+) -> Parsed | None:
     """`press #N`, `click #N`, `type #N "text"`, `focus #N`, `point #N "label"`."""
 
     def bad(reason: str) -> Rejected:
@@ -405,6 +407,11 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         kind = "el_type"
     if elements is None:
+        if elements_only:
+            return bad(
+                "no element table this turn, and coordinates are refused in this mode; "
+                "say with say that no control is available"
+            )
         return bad("no element table this turn; use coordinates")
     if not isinstance(el, dict):
         return bad(f"no element #{n} in the table")
@@ -461,13 +468,15 @@ def parse_line(
     height: int | None = None,
     index: int = 0,
     elements=None,
+    elements_only: bool = False,
     named: bool = False,
 ) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose.
 
     `elements`: the element table the model was shown this turn (anything
     with `.get(n) -> dict`, optionally `.table` for its id). Without it,
-    element lines are rejected so the model falls back to coordinates.
+    element lines are rejected so the model falls back to coordinates,
+    unless `elements_only` (Linux Background), where it is told to say so.
     `named`: read `press "Name"` as a named press (the planner's brain
     resolves it); off, such a line reads as before (a bad key).
     """
@@ -504,7 +513,7 @@ def parse_line(
         verb, rest = sub_verb, sub.group(2).strip()
 
     if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
-        return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
+        return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements, elements_only)
 
     named_verb = verb_raw in {"press", "click", "rightclick", "right_click"}
     if named and named_verb and (p := _named_line(verb_raw, rest, raw, index)) is not None:
@@ -778,6 +787,7 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    elements_only: bool = False  # coordinates refused too (Linux Background)
     named: bool = False  # read press "Name" as a named press (the planner's brain only)
 
     def __post_init__(self) -> None:
@@ -828,13 +838,25 @@ class LineParser:
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
             p = parse_line(
-                line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements, named=self.named
+                line,
+                width=GRID + 1,
+                height=GRID + 1,
+                index=self.count,
+                elements=self.elements,
+                elements_only=self.elements_only,
+                named=self.named,
             )
             if isinstance(p, Command):
                 p = grid_to_frame(p, self.width, self.height)
         else:
             p = parse_line(
-                line, width=self.width, height=self.height, index=self.count, elements=self.elements, named=self.named
+                line,
+                width=self.width,
+                height=self.height,
+                index=self.count,
+                elements=self.elements,
+                elements_only=self.elements_only,
+                named=self.named,
             )
         if p is None:
             if stripped:

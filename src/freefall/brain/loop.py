@@ -8412,6 +8412,7 @@ class Brain:
             height=frame.height,
             space=self.space,
             elements=table if table else None,
+            elements_only=self.cfg.background and resolve_platform(self.cfg.platform) == "linux",
             named=self.cfg.named_press and not self.cfg.guide,
         )
         queue: asyncio.Queue = asyncio.Queue()

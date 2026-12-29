@@ -798,6 +798,25 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
+# The Linux background client refuses pointer and key lines and posts
+# nothing (#2113). Its error is a generic bad_command, so match the refusal
+# itself, not the code: other bad_command errors still stop the task.
+LINUX_BACKGROUND_REFUSAL = "bad_command: background mode on Linux acts on elements only"
+LINUX_BACKGROUND_RECOVERY = (
+    "background mode on Linux acts on elements only. Use press #N or type #N from this "
+    "turn's element list; clicks, coordinates, focus and key presses (including press return) are refused "
+    "here and need Drive mode. If the page needs a key no element can send, say so with say."
+)
+
+
+LINUX_BACKGROUND_FOCUS_RECOVERY = (
+    "focusing that element would bring its app to the front, which Background mode never does, and "
+    "clicks and coordinates are refused on Linux too. Type into it with type #N, or press #N on a "
+    "control that is not a text field; if it really needs focus, say so with say and ask the user "
+    "to switch to Drive mode."
+)
+
+
 def refusal_reason(cmd, error, denied=None) -> str:
     """Why a refused line stopped the task, for the stop note, History,
     brain.log and the model's memory of the task (public #928, #1297): the
@@ -960,7 +979,7 @@ def not_installed(name: str, guess: str | None = None) -> str:
     return f"No app named “{shown}” is on this Mac. Freefall does not search the web or download apps for it."
 
 
-def recoverable(error, mode):
+def recoverable(error, mode, platform=None):
     """The planner hint for a client refusal it may recover from, else None."""
     if not isinstance(error, str) or mode not in ("background", "dry-run", "drive"):
         return None
@@ -969,6 +988,10 @@ def recoverable(error, mode):
         if code in DRIVE_RECOVERABLE:
             return DRIVE_HINTS.get(code)
         return RECOVERY_HINTS.get(code) if code in DRIVE_RETRYABLE else None
+    if mode == "background" and platform == "linux" and error.startswith(LINUX_BACKGROUND_REFUSAL):
+        return LINUX_BACKGROUND_RECOVERY
+    if code == "background_focus" and mode == "background" and platform == "linux":
+        return LINUX_BACKGROUND_FOCUS_RECOVERY
     return RECOVERY_HINTS.get(code)
 
 
@@ -1797,7 +1820,7 @@ class SessionBrain(Brain):
                     self._guess = did_you_mean(error)
                     self._recoveries += 1
                     self.feedback.append(
-                        f"{cmd.raw} did not run (open_not_found): {recoverable(error, task_mode(self))}"
+                        f"{cmd.raw} did not run (open_not_found): {recoverable(error, task_mode(self), s.platform)}"
                         + guess_hint(self._guess)
                     )
                 else:
@@ -1814,7 +1837,7 @@ class SessionBrain(Brain):
                     f"Drive for this task ended before it was done. Left undone: {drive_step(cmd)} and the rest "
                     "of the task."
                 )
-            elif (hint := recoverable(error, task_mode(self))) and self._count_refusal() < MAX_RECOVERIES:
+            elif (hint := recoverable(error, task_mode(self), s.platform)) and self._count_refusal() < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1

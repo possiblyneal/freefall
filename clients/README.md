@@ -74,6 +74,15 @@ names this flag.
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
+In Linux Background mode, share one app with `--private`. Freefall can
+press a listed control or type into a listed field without moving keyboard
+focus. For example, `type #8 "hello"` uses the offline safety check and
+writes to field 8 only while the same list still applies. If the list
+changes, check the number again. Freefall refuses ambiguous controls and
+checks that a Qt field supports AT-SPI `EditableText` before typing.
+For Chromium controls, it tries `doDefault` only when no more specific
+press action is available.
+
 Every run prints at its start which stops are active, for example
 `stop: press the stop shortcut (Super+Escape); or run freefall-linux stop ...;
 or run kill -USR1 4242`, and, on its own line, why one that usually works is
