@@ -135,7 +135,7 @@ def run_doctor(monkeypatch, capsys, tmp_path, app_status_data, perms):
     monkeypatch.setattr(cli, "_config_from_args", lambda args: Config())
     monkeypatch.setattr(cli, "_perm_checks", lambda: perms)
     monkeypatch.setattr(cli, "_local_servers", AsyncMock(return_value=[]))
-    monkeypatch.setattr(cli, "_port_open", lambda *args: True)
+    monkeypatch.setattr(cli, "brain_status", AsyncMock(return_value="running"))
     monkeypatch.setattr(cli, "app_selection", lambda: ("OpenAI", True))
     monkeypatch.setattr(cli, "_host_app", lambda: "Ghostty")
     monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])

@@ -22,7 +22,7 @@ def doctor(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_config_from_args", lambda args: cfg)
     monkeypatch.setattr(cli, "_perm_checks", lambda: [])
     monkeypatch.setattr(cli, "_local_servers", AsyncMock(return_value=[]))
-    monkeypatch.setattr(cli, "_port_open", lambda *args: True)
+    monkeypatch.setattr(cli, "brain_status", AsyncMock(return_value="running"))
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
     for check in ("pointer_check", "voice_check", "chatgpt_plan_check"):
         monkeypatch.setattr(cli, check, lambda cfg: ("ok", None))

@@ -157,6 +157,9 @@ make demo                     # scripted dry run, no key needed
 make doctor                   # what is missing, and how to fix it, in plain words
 ```
 
+If you start the brain with `freefall serve --port 8799`, use `freefall doctor --port 8799`
+to check that loopback port. The check opens no session and sends no screen data.
+
 To test provider access, run `freefall doctor --ping`. This sends a short text request to each
 supported provider with a key and may incur charges. It uses your configured model for a matching
 text provider and defaults for the others. To test just one model, use
