@@ -1051,7 +1051,8 @@ def test_linux_preview_does_not_publish_open_receipts_as_notes(monkeypatch):
     asyncio.run(run())
 
 
-def test_unhandled_job_error_stops_the_list_before_any_more_commands(monkeypatch):
+@pytest.mark.parametrize("failure", ["disconnect", "cancel", "stall", "stall_updates"])
+def test_unhandled_job_error_stops_the_list_before_any_more_commands(monkeypatch, failure):
     as_brain_host(monkeypatch, "linux")
 
     async def run():
@@ -1061,11 +1062,16 @@ def test_unhandled_job_error_stops_the_list_before_any_more_commands(monkeypatch
             entered = asyncio.Event()
 
             async def broken_send(kind, **data):
-                if kind == "task.updated" and not entered.is_set():
+                if kind == "task.updated" and (not entered.is_set() or failure == "stall_updates"):
                     entered.set()
                     await asyncio.Event().wait()
                 if kind == "error":
-                    raise ConnectionError("cannot report timeout")
+                    if failure == "cancel":
+                        raise asyncio.CancelledError
+                    if failure == "stall":
+                        await asyncio.Event().wait()
+                    if failure == "disconnect":
+                        raise ConnectionError("cannot report timeout")
                 await emit(kind, **data)
 
             monkeypatch.setattr(session, "emit", broken_send)

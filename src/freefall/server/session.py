@@ -1888,7 +1888,7 @@ class Session:
                 # A normal failure has a reported outcome. An uncaught error
                 # (for example, losing the connection while reporting it)
                 # cannot safely continue even when keep-going was requested.
-                if not job.cancelled() and job.exception() is not None:
+                if job.cancelled() or job.exception() is not None:
                     if self.current == tid:
                         self.current = None
                     self.end_list_tasks(entries[i:])
@@ -1925,9 +1925,13 @@ class Session:
                 self.tasks.note(f"Not started: {ended.why or 'the list ended'}", tid)
                 self.tasks.done(tid)
                 self.stopped.add(tid)
-        if ended.not_run and ended.why != "stopped":
-            await self.emit("error", code="task_list", message=message[:300])
-        await self.publish_tasks()
+        # Local outcomes are final. A stalled client must not keep the list
+        # job alive when it cannot receive the final report either.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(self.cfg.max_seconds):
+                if ended.not_run and ended.why != "stopped":
+                    await self.emit("error", code="task_list", message=message[:300])
+                await self.publish_tasks()
 
     def end_list_tasks(self, entries):
         """A stopped list: every task of it that has not ended ends now, as
@@ -2523,6 +2527,7 @@ class Session:
         from .dispatch import error_code
 
         announced = False
+        failure = None
         b = None
         status = "stopped"
         handoff = None  # the planner brain an instant open that found no app goes on with
@@ -2694,17 +2699,17 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             log(f"task {t.id} refused: {acting_code(exc)}")
-            await self.emit("error", code=acting_code(exc), message=str(exc))
+            failure = (acting_code(exc), str(exc))
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             log(f"task {t.id} stopped: Instant command could not begin")
-            await self.emit("error", code="instant", message=str(exc))
+            failure = ("instant", str(exc))
         except TimeoutError:
             status = "timeout"
             message = "Task exceeded its time limit"
             self.record_stop(t.id, message)
-            await self.emit("error", code="timeout", message=message)
+            failure = ("timeout", message)
         except asyncio.CancelledError:
             await self._cancelled_job(t)
             raise
@@ -2724,8 +2729,11 @@ class Session:
             return
         self.tasks.done(t.id)
         self.current = None
-        await self.publish_tasks()
-        await self.label("Listening")
+        async with asyncio.timeout(self.cfg.max_seconds):
+            if failure:
+                await self.emit("error", code=failure[0], message=failure[1])
+            await self.publish_tasks()
+            await self.label("Listening")
 
     def _log_instant(self, kind, status, timings):
         # Omit arguments, client errors and the placeholder model timestamps from raw().
