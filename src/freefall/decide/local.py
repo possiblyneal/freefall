@@ -339,10 +339,10 @@ def risky(text: str, hinglish: bool = True) -> bool:
 
     `hinglish=False`: without the Latin-script Hindi verbs (RISKY_HINGLISH)."""
     n = normalize(text).replace("_", " ")
-    for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
-        if _match(t, hinglish) or _match(t.translate(_LOOKALIKES), hinglish):
-            return True
-    return False
+    stripped = strip_marks(_MARKED_SAFE.sub(" ", n))
+    # Most inputs have identical readings. Run the risk patterns once per distinct text.
+    variants = (n, n.translate(_LOOKALIKES), stripped, stripped.translate(_LOOKALIKES))
+    return any(_match(t, hinglish) for t in dict.fromkeys(variants))
 
 
 # The letters the Latin-script lists above are written with (en, es, fr, de,

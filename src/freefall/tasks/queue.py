@@ -149,13 +149,29 @@ def split(text: str) -> TaskList | None:
     lines = [ln for ln in (text or "").splitlines() if ln.strip()]
     if lines and CJK_HEADING.fullmatch(lines[0].strip()):
         return _cjk_list(lines[1:], japanese=lines[0].lstrip().startswith("タスク"))
+    outer = None
+    parent: list[str] | None = None
+    awaiting_content = False
     for i, line in enumerate(lines):
         if m := ITEM.match(line):
-            if box := BOX.match(m["text"]):
-                (items if box["mark"] == " " else checked).append(box["text"])
-            else:
-                items.append(m["text"])
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            style = (indent, stripped[0].isdecimal())
+            if outer is None:
+                outer = style
+            if indent > outer[0] and parent is not None:
+                parent[-1] += "\n" + line
+                awaiting_content = False
+                continue
+            if style != outer or awaiting_content:
+                return None
+            box = BOX.match(m["text"])
+            destination = checked if box and box["mark"] != " " else items
+            destination.append(box["text"] if box else m["text"])
+            parent = destination if destination[-1].endswith((":", "：")) else None
+            awaiting_content = parent is items
         elif KEEP_GOING.match(line):
+            parent = None
             keep_going = True
         elif i == 0 and HEADING.match(line):
             continue

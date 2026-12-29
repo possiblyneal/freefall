@@ -58,6 +58,8 @@ freefall-linux stop     stop the running client (see "Stop on any desktop")
 The Linux and Windows clients take `--text` and `--private` once per run; given
 twice, the run stops with an error instead of dropping the first one. For
 several tasks, put them in one `--text` as a numbered list, one task per line.
+Indent list entries under a task ending in a colon to keep them in its text.
+
 The client waits for the queued tasks to finish. A stopped item makes
 the run fail even when you ask it to keep going after a failure.
 The client prints a completed task’s final note as `answer` when it differs
