@@ -434,6 +434,8 @@ pub struct PortalSession {
     pub fd: Option<OwnedFd>,
 }
 
+pub(crate) const SHARING_REVOKED: &str = "The desktop stopped sharing or revoked permission";
+
 impl PortalSession {
     fn active(&self) -> Result<(), String> {
         let reply = crate::bus::with_timeout(
@@ -446,7 +448,7 @@ impl PortalSession {
                 &(SESSION, "version"),
             ),
         )
-        .map_err(|_| "The desktop stopped sharing or revoked permission")?;
+        .map_err(|_| SHARING_REVOKED)?;
         let version: OwnedValue = reply.body().deserialize().map_err(e)?;
         u32::try_from(version).map_err(e)?;
         Ok(())
@@ -643,7 +645,7 @@ impl Capture for PortalCapture {
         self.pending = None;
         self.hold = Some(UNKNOWN);
         if self.session.active().is_err() {
-            self.hold = Some("The desktop stopped sharing or revoked permission");
+            self.hold = Some(SHARING_REVOKED);
             self.before = None;
             return;
         }
@@ -1329,6 +1331,45 @@ mod tests {
         assert!(key(OWNER, OTHER, "freefall-talk", "Activated").is_none());
         assert!(key(":1.66", HERE, "freefall-talk", "Activated").is_none());
         assert!(key(OWNER, HERE, "freefall-open", "Deactivated").is_none());
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn both_talk_edges_reach_the_global_shortcut_subscription() {
+        let bus = crate::test_bus::TestBus::start();
+        let portal = bus.connect();
+        portal.request_name(DESTINATION).unwrap();
+        let session = OwnedObjectPath::try_from(HERE).unwrap();
+        let (messages, owner) = shortcut_signals(&bus.connect(), &session).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for msg in messages {
+                let Ok(msg) = msg else { break };
+                if let Some(key) = activation(&msg, &owner, &session) {
+                    tx.send(key).unwrap();
+                    if key == Shortcut::Talk(false) {
+                        break;
+                    }
+                }
+            }
+        });
+        for (edge, down) in [("Activated", true), ("Deactivated", false)] {
+            portal
+                .emit_signal(
+                    None::<&str>,
+                    OBJECT,
+                    GS,
+                    edge,
+                    &(
+                        ObjectPath::try_from(HERE).unwrap(),
+                        "freefall-talk",
+                        1u64,
+                        Options::new(),
+                    ),
+                )
+                .unwrap();
+            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap() == Shortcut::Talk(down));
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ Use one JSON object per line. Send `start` once with `mode` and a nullable `priv
 | `cancel` | Discard recording, stop work, release input and wait for a new user request. |
 | `stop` or EOF | Shut down the worker and release the session. |
 
-Wait for `ready` before enabling voice controls. It includes the disclosure message and verification state. Show `shortcuts`, `shortcut_error`, `microphone` (on, live, level), `microphone_warning`, `capture_hold`, `confirm`, `confirm_closed`, `inserted`, `cancelled`, `error` and `stopped` as local events. `open` requests the panel. Brain labels, tasks, replies and Live events keep their protocol envelopes. Confirmation messages hide typed values.
+Wait for `ready` before enabling voice controls. It includes the disclosure message and verification state. Show `shortcuts`, `shortcut_error`, `microphone` (on, live, level), `microphone_warning`, `capture_hold`, `confirm`, `confirm_closed`, `inserted`, `cancelled`, `error` and `stopped` as local events. `open` requests the panel. Brain labels, tasks, replies and Live events keep their protocol envelopes. Confirmation messages hide typed values. For task progress, `computer.commands` includes only recognized action verbs in `data.cmds[].line`.
 
 On `reconnecting`, dismiss prompts and clear recording indicators. After an established connection drops, the worker retries after 0.5, 1, 2, 4 and 8 seconds. It keeps the original capture grant and process binding. It checks recipients again before sharing and emits `reconnected` on success. A stopped session or failed capture cannot restart by reconnecting. Only new text submitted during reconnection can run afterward. Recordings, approvals, commands and requests from the failed session are discarded.
 

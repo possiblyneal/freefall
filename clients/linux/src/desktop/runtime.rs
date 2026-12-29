@@ -311,6 +311,10 @@ impl Runtime {
     }
 
     fn report_hold(&mut self, c: &mut Session) -> Result<(), String> {
+        if c.capture_hold() == Some(crate::portal_dbus::SHARING_REVOKED) {
+            self.cancel(c)?;
+            return Err(crate::portal_dbus::SHARING_REVOKED.into());
+        }
         if self.hold.as_deref() != c.capture_hold() {
             if self.hold.is_none() && self.ready.is_some() {
                 self.voice.discard(false);
@@ -429,9 +433,37 @@ impl Runtime {
 
     fn brain(&mut self, c: &mut Session, event: BrainEvent, mut raw: Value) -> Result<(), String> {
         match event {
-            BrainEvent::Commands(batch) if self.insert.as_deref() == Some("") => {
-                if let Some(cmd) = batch.cmds.iter().find(|v| v.line.starts_with("type ")) {
+            BrainEvent::Commands(batch) => {
+                if self.insert.as_deref() == Some("")
+                    && let Some(cmd) = batch.cmds.iter().find(|v| v.line.starts_with("type "))
+                {
                     self.insert = Some(cmd.cmd_id.clone());
+                }
+                // The panel's progress list needs verbs only. Never hand it
+                // typed values, shortcuts, app names or arbitrary input.
+                let steps: Vec<_> = batch
+                    .cmds
+                    .iter()
+                    .filter_map(|cmd| {
+                        let verb = cmd.line.split_whitespace().next()?;
+                        matches!(
+                            verb,
+                            "click"
+                                | "double"
+                                | "move"
+                                | "drag"
+                                | "scroll"
+                                | "type"
+                                | "press"
+                                | "hold"
+                                | "release"
+                                | "open"
+                        )
+                        .then(|| json!({"line":verb}))
+                    })
+                    .collect();
+                if !steps.is_empty() {
+                    emit(json!({"type":ev::COMMANDS,"data":{"cmds":steps}}));
                 }
             }
             BrainEvent::ConfirmRequest(r) => {
@@ -449,7 +481,7 @@ impl Runtime {
                 self.confirmation = Some(r.confirm_id.clone());
                 emit(json!({"type":"confirm","id":r.confirm_id,"message":r.summary,"countdown_s":r.countdown_s}))
             }
-            BrainEvent::SessionCreated(_) | BrainEvent::Commands(_) | BrainEvent::AxQuery(_) => {}
+            BrainEvent::SessionCreated(_) | BrainEvent::AxQuery(_) => {}
             _ => {
                 let Some(kind) = raw["type"].as_str() else {
                     return Ok(());

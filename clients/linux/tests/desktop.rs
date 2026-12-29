@@ -504,6 +504,8 @@ fn insert_is_one_safe_line_and_reports_the_command_result() {
         "computer.commands",
         json!({"cmds":[{"cmd_id":"type1","line":"type \"a b\"","seq":1}]}),
     );
+    // Progress names the action without exposing its arguments to the UI.
+    assert_eq!(d.event("computer.commands")["data"], json!({"cmds":[{"line":"type"}]}));
     let result = b.expect("computer.command.results");
     assert_eq!(result["results"][0]["cmd_id"], "type1");
     assert_eq!(d.event("inserted"), json!({"type":"inserted","ok":true,"dry_run":true}));
