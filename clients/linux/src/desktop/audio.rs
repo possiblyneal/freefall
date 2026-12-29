@@ -209,11 +209,12 @@ impl Chunker {
 }
 
 pub fn level(pcm: &[u8]) -> f64 {
-    let sum = pcm
-        .chunks_exact(2)
-        .map(|b| (f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.).powi(2))
+    let (samples, _) = pcm.as_chunks::<2>();
+    let sum = samples
+        .iter()
+        .map(|&b| (f64::from(i16::from_le_bytes(b)) / 32768.).powi(2))
         .sum::<f64>();
-    let power = sum / (pcm.len() / 2).max(1) as f64;
+    let power = sum / samples.len().max(1) as f64;
     ((10. * power.log10() + 50.) / 50.).clamp(0., 1.)
 }
 
