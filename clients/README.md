@@ -180,8 +180,10 @@ After the Wayland portal opens the stream, Freefall waits up to 5 seconds
 for the first usable PipeWire frame. If the portal omits the stream size
 or reports an empty size, Freefall uses the frame dimensions. A pause or
 an unreadable frame clears the previous image. A cached frame keeps the
-time Freefall dequeued its PipeWire buffer, so rereading it cannot verify
-a later action. A Background control read has its own timestamp. When
+presentation time when it falls within the minute before dequeue on the
+monotonic clock. For missing or incompatible timestamps, Freefall uses
+the dequeue time. Rereading that image cannot verify a later action.
+A Background control read has its own timestamp. When
 the image stays unchanged, a fresh change to the targeted control can
 still reach verification. Each refresh waits up to
 2 seconds for a usable frame. If that wait expires, the run ends and
@@ -304,6 +306,8 @@ client says another Freefall is running and to close it first, and exits 3.
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
 Linux: `x11rb` 0.13.2, `zbus` 5.13.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
-Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).
+Rust, all OSes), `pipewire` 0.10.1 and `rustix` 1.1.6 for optional Wayland
+capture (needs libpipewire-0.3 and clang). The PipeWire bindings expose
+buffer headers and rustix reads the monotonic clock for frame timing.
 Freefall uses two dependencies of `zbus` directly to time out D-Bus startup,
 `async-io` 2.6.0 and `futures-lite` 2.6.1.

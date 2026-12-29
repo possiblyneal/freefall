@@ -438,15 +438,40 @@ fn negotiate_buffers(stream: &pw::stream::Stream, dmabuf: bool) {
             },
         ],
     };
-    if let Ok((cursor, _)) = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(buf_obj),
-    ) {
-        let bytes = cursor.into_inner();
-        if let Some(pod) = Pod::from_bytes(&bytes) {
-            let _ = stream.update_params(&mut [pod]);
-        }
+    // Request a header so queued images can retain the producer's time.
+    let header = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_type,
+                spa::pod::Value::Id(spa::utils::Id(spa::sys::SPA_META_Header)),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_size,
+                spa::pod::Value::Int(std::mem::size_of::<spa::sys::spa_meta_header>() as i32),
+            ),
+        ],
+    };
+    let bytes = [buf_obj, header].map(|obj| {
+        spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
+            .ok()
+            .map(|v| v.0.into_inner())
+    });
+    let mut params: Vec<_> = bytes.iter().flatten().filter_map(|b| Pod::from_bytes(b)).collect();
+    let _ = stream.update_params(&mut params);
+}
+
+// Presentation timestamps are nanoseconds. Some producers omit them or
+// use a different epoch. Only use recent CLOCK_MONOTONIC values, within
+// a minute of dequeue, so a stream-relative time cannot freeze verification.
+fn frame_time(callback: Instant, now_ns: i64, pts: i64) -> Instant {
+    if pts > 0 && pts <= now_ns && now_ns - pts <= 60_000_000_000 {
+        return callback
+            .checked_sub(Duration::from_nanos((now_ns - pts) as u64))
+            .unwrap_or(callback);
     }
+    callback
 }
 
 /// The `SPA_PARAM_BUFFERS_dataType` flags: memory the CPU reads directly,
@@ -691,6 +716,16 @@ impl PipeWireFrames {
                             proc_slot.skip(Skip::NoFormat);
                             return;
                         };
+                        let captured = buffer
+                            .find_meta::<spa::buffer::meta::MetaHeader>()
+                            .map_or(captured, |header| {
+                                let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+                                frame_time(
+                                    captured,
+                                    now.tv_sec * 1_000_000_000 + i64::from(now.tv_nsec as u32),
+                                    header.pts(),
+                                )
+                            });
                         let datas = buffer.datas_mut();
                         let Some(d) = datas.first_mut() else {
                             proc_slot.skip(Skip::ShortBuffer);
@@ -881,6 +916,18 @@ mod tests {
     use spa::param::format::FormatProperties;
     use spa::pod::deserialize::PodDeserializer;
     use spa::pod::{Property, PropertyFlags, Value};
+
+    #[test]
+    fn buffer_queued_before_click_keeps_its_presentation_time() {
+        let callback = Instant::now();
+        let click = callback - Duration::from_millis(100);
+        let now = 120_000_000_000;
+        assert!(frame_time(callback, now, now - 400_000_000) < click);
+        assert!(frame_time(callback, now, now - 25_000_000) > click);
+        for invalid in [i64::MIN, 0, now + 1, 1] {
+            assert_eq!(frame_time(callback, now, invalid), callback);
+        }
+    }
 
     #[test]
     fn copies_fd_ranges_safely_without_closing_descriptor() {
