@@ -136,3 +136,8 @@ def test_selected_model_reply_counts_with_an_equivalent_alias(doctor):
     calls, output = doctor("--ping", "--ping-spec", "google:selected")
     assert calls == ["selected"]
     assert "All good" in output
+
+
+def test_same_model_on_another_server_does_not_verify_selection(doctor):
+    _, output = doctor("--ping", "--ping-spec", "lmstudio:local", provider="ollama:local")
+    assert "ollama:local was not pinged" in output and "All good" not in output

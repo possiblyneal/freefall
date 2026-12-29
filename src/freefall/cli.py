@@ -300,7 +300,9 @@ def _ping_target(spec: str) -> tuple[str, str]:
     from .providers import VENDORS
 
     vendor, model = split_spec(spec)
-    return VENDORS.get(vendor, vendor), model
+    adapter = VENDORS.get(vendor, vendor)
+    # Compatible servers share an adapter but each vendor selects its own endpoint.
+    return (vendor if adapter == "openai_compatible" else adapter), model
 
 
 def _ping_specs(cfg: Config) -> list[str]:
