@@ -110,3 +110,29 @@ def test_only_selected_adapter_replaces_its_default(monkeypatch):
     assert cli._ping_specs(cfg) == ["claude:chosen", cli.DEFAULT_PING_MODELS["gemini"]]
     monkeypatch.delenv("TEST_A")
     assert cli._ping_specs(cfg) == [cli.DEFAULT_PING_MODELS["gemini"]]
+
+
+def test_ping_spec_requires_explicit_opt_in(doctor):
+    calls, output = doctor("--ping-spec", "gemini:selected")
+    assert calls == []
+    assert "--ping-spec requires --ping" in output and "All good" not in output
+
+
+def test_no_eligible_models_reports_a_skipped_ping(doctor, monkeypatch):
+    monkeypatch.delenv("TEST_GEMINI_KEY")
+    calls, output = doctor("--ping")
+    assert calls == []
+    assert "No eligible" in output and "All good" not in output
+
+
+def test_a_different_model_reply_does_not_verify_the_selected_model(doctor):
+    calls, output = doctor("--ping", "--ping-spec", "gemini:other")
+    assert calls == ["other"]
+    assert "gemini:other" in output and "ok  first token" in output
+    assert "gemini:selected was not pinged" in output and "All good" not in output
+
+
+def test_selected_model_reply_counts_with_an_equivalent_alias(doctor):
+    calls, output = doctor("--ping", "--ping-spec", "google:selected")
+    assert calls == ["selected"]
+    assert "All good" in output

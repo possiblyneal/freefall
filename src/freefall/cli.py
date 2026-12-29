@@ -296,6 +296,13 @@ def _perm_checks() -> list[tuple[str, str, str]]:
     return _perm_checks_macos()
 
 
+def _ping_target(spec: str) -> tuple[str, str]:
+    from .providers import VENDORS
+
+    vendor, model = split_spec(spec)
+    return VENDORS.get(vendor, vendor), model
+
+
 def _ping_specs(cfg: Config) -> list[str]:
     from .providers import VENDORS
 
@@ -1009,9 +1016,16 @@ def cmd_doctor(args) -> int:
         status += f" ({how})"
     print_report(f"Brain on 127.0.0.1:{args.port}: {status}", rest="  ")
     failed_pings = []
+    skipped_ping = None
+    if args.ping_spec and not args.ping:
+        skipped_ping = "--ping-spec requires --ping because text requests may incur charges. No request was sent."
     if args.ping:
         print("\nPing (tiny text requests, provider charges may apply):")
         specs = args.ping_spec or _ping_specs(cfg)
+        if not specs:
+            skipped_ping = "No eligible automatic ping targets. Use --ping --ping-spec with a provider and model."
+        elif _ping_target(cfg.provider) not in map(_ping_target, specs):
+            skipped_ping = f"Selected model {cfg.provider} was not pinged. Use --ping --ping-spec {cfg.provider}."
         for spec in specs:
             ok, message = asyncio.run(_ping(spec, cfg))
             print(f"  {spec:<40} {message}")
@@ -1035,6 +1049,8 @@ def cmd_doctor(args) -> int:
         # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.
         for fix in terminal_permission_fixes(perms, _host_app()):
             print(f"\nNote (only for freefall run in this terminal, Freefall.app does not need it): {fix}")
+    if skipped_ping:
+        fixes.append(skipped_ping)
     if failed_pings:
         fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model name and access.")
     if dict(local).get("ollama", "").endswith(OLLAMA_MODEL_NOT_LISTED):
@@ -1843,7 +1859,7 @@ def build_parser() -> argparse.ArgumentParser:
     common(d)
     d.add_argument("--port", type=int, default=8765, help="loopback brain port to check")
     d.add_argument("--ping", action="store_true", help="send a tiny request to each provider with a key")
-    d.add_argument("--ping-spec", action="append", help="provider spec to ping (repeatable)")
+    d.add_argument("--ping-spec", action="append", help="provider spec to ping (repeatable, requires --ping)")
     d.add_argument("--stt", help="check this speech-to-text spec instead of the configured one (e.g. whisper-local)")
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
