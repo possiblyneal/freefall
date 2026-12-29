@@ -2027,8 +2027,9 @@ class Session:
         self.tasks.done(t.id)
         self.current = None
         with suppress(Exception):  # a disconnected client must not mask cancellation
-            await self.label("Listening")
-            await self.publish_tasks()
+            async with asyncio.timeout(self.cfg.max_seconds):
+                await self.label("Listening")
+                await self.publish_tasks()
 
     def _log_task_start(self, task_id: int, **fields: str) -> None:
         # Write inside the job so a full disk stops the task through its
@@ -2140,13 +2141,13 @@ class Session:
             log(f"task {t.id} refused: {code}")
             await self.emit("error", code=code, message=str(exc))
         except Exception as exc:
-            await self.task_crashed(t, exc)
+            await self.emit("error", code="task", message=self.record_crash(t, exc))
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
 
-    async def task_crashed(self, t, exc: Exception) -> None:
+    def record_crash(self, t, exc: Exception) -> str:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
         message = f"Task failed: {error_text(exc)}"[:300]
         if timed_out(type(exc).__name__):  # httpx ReadTimeout, ConnectTimeout... (public #1225)
@@ -2154,7 +2155,7 @@ class Session:
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
         log(f"task {t.id} failed: {message}")
-        await self.emit("error", code="task", message=message)
+        return message
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
@@ -2657,14 +2658,14 @@ class Session:
                     else "."
                 )
                 self.tasks.note(why, t.id)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” is not done: {why}"[:300])
+                failure = ("instant", f"“{t.title[:80]}” is not done: {why}"[:300])
             elif ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
                 why = (self.TYPE_NOT_SEEN if unverified else self.SCROLL_NOT_SEEN)[status]
                 self.tasks.note(why, t.id)
                 log(f"task {t.id} stopped: {why}")
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+                failure = ("instant", f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:
                 self.stopped.add(t.id)
                 why = (
@@ -2692,7 +2693,7 @@ class Session:
                         else self.open_not_found_hint(intent)
                     )
                 why = hint or self.INSTANT_ERRORS.get(code, why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                failure = ("instant", f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
         except AgentActing as exc:
@@ -2715,7 +2716,7 @@ class Session:
             raise
         except Exception as exc:
             status = "error"
-            await self.task_crashed(t, exc)
+            failure = ("task", self.record_crash(t, exc))
         finally:
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
