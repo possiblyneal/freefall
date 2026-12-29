@@ -2,6 +2,7 @@ import asyncio
 from unittest.mock import patch
 
 import pytest
+from brain_host import as_brain_host
 
 from freefall.act.ax import AXElement
 from freefall.act.executor import Executor
@@ -847,3 +848,27 @@ def test_window_query_asks_for_windows_only_with_a_short_timeout():
     assert reply["covers"] == [TARGET_WINDOW] and s.ax_windows == [TARGET_WINDOW] and s.ax_frame == [1280, 831]
     kind, timeout, data = sent[0]
     assert kind == "ax.query" and data["windows_only"] is True and timeout <= 0.5
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "dd bs=1 count=4 if=/dev/zero of=proof.txt conv=notrunc",
+        "dd of=proof.txt if=/dev/zero",
+        "dd status=none of=/dev/sda",
+        "mke2fs -t ext4 disk.img",
+        "mkdosfs disk.img",
+        "mkfs.ext4 disk.img",
+        "mkntfs disk.img",
+        "mkswap disk.img",
+        "/usr/sbin/wipefs -a disk.img",
+        "blkdiscard disk.img",
+    ],
+)
+def test_linux_disk_commands_never_reach_input_with_confirmations_off(monkeypatch, text):
+    as_brain_host(monkeypatch, "linux")
+    brain, _, backend, _ = make([f'type "{text}"\npress return\n', 'done "ok"\n'], platform="linux")
+    brain.gate.confirmations = False
+    result = asyncio.run(brain.run("test"))
+    assert result.timings[0].extra["verdict"] == "deny"
+    assert not backend.posted

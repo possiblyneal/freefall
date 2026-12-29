@@ -22,7 +22,7 @@ def doctor(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_config_from_args", lambda args: cfg)
     monkeypatch.setattr(cli, "_perm_checks", lambda: [])
     monkeypatch.setattr(cli, "_local_servers", AsyncMock(return_value=[]))
-    monkeypatch.setattr(cli, "_port_open", lambda *args: True)
+    monkeypatch.setattr(cli, "brain_status", AsyncMock(return_value="running"))
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
     for check in ("pointer_check", "voice_check", "chatgpt_plan_check"):
         monkeypatch.setattr(cli, check, lambda cfg: ("ok", None))
@@ -110,3 +110,37 @@ def test_only_selected_adapter_replaces_its_default(monkeypatch):
     assert cli._ping_specs(cfg) == ["claude:chosen", cli.DEFAULT_PING_MODELS["gemini"]]
     monkeypatch.delenv("TEST_A")
     assert cli._ping_specs(cfg) == [cli.DEFAULT_PING_MODELS["gemini"]]
+
+
+def test_ping_spec_requires_explicit_opt_in(doctor):
+    calls, output = doctor("--ping-spec", "gemini:selected")
+    assert calls == []
+    assert "--ping-spec requires --ping" in output and "All good" not in output
+
+
+def test_no_eligible_models_reports_a_skipped_ping(doctor, monkeypatch):
+    monkeypatch.delenv("TEST_GEMINI_KEY")
+    calls, output = doctor("--ping")
+    assert calls == []
+    assert "No eligible" in output and "All good" not in output
+
+
+def test_a_different_model_reply_does_not_verify_the_selected_model(doctor):
+    calls, output = doctor("--ping", "--ping-spec", "gemini:other")
+    assert calls == ["other"]
+    assert "gemini:other" in output and "ok  first token" in output
+    assert "gemini:selected was not pinged" in output and "All good" not in output
+
+
+def test_selected_model_reply_counts_with_an_equivalent_alias(doctor):
+    calls, output = doctor("--ping", "--ping-spec", "google:selected")
+    assert calls == ["selected"]
+    assert "All good" in output
+
+
+def test_same_model_on_another_server_does_not_verify_selection(doctor, monkeypatch):
+    ping = AsyncMock(return_value=(True, "ok  first token"))
+    monkeypatch.setattr(cli, "_ping", ping)
+    _, output = doctor("--ping", "--ping-spec", "lmstudio:local", provider="ollama:local")
+    assert ping.await_args.args[0] == "lmstudio:local"
+    assert "ollama:local was not pinged" in output and "All good" not in output
