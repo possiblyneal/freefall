@@ -281,11 +281,15 @@ _FIND_DELETE = (
     r"""\bfind\s++(?:-[hlp]\s++)*+['"]?(?:/|~/?|\$\{?HOME\}?/?|/users/?|/home/?)['"]?(?=\s)"""
     r"(?:(?!\bfind\b)[^;&|\r\n])*?\s-(?:delete\b|exec(?:dir)?\s++(?:[^\s;&|]*/)?rm\b)"
 )
-# Scan to the next operand without crossing a command separator. Skip
-# quoted values, escapes and descriptor redirections as single units.
+# Keep both readings. The original scan protects existing denials even
+# when the shell fragment starts inside a quote. The second consumes a
+# closing quote on the executable, then skips quoted values, escapes
+# and redirections without treating their punctuation as separators.
 _DD_OPERAND = (
-    r"""\bdd\b(?:(?!\bdd\b)(?>'[^'\r\n]*+'|"(?:\\.|[^"\\\r\n])*+"|\\.|[<>]&|&>|[^;&|\r\n]))*?"""
-    r"""\s['"]?"""
+    r"""\bdd\b(?:"""
+    r"""(?:(?!\bdd\b)[^;&|\r\n])*?"""
+    r"""|['"]?+(?:(?!\bdd\b)(?>'[^'\r\n]*+'|"(?:\\.|[^"\\\r\n])*+"|\\.|[<>]&|&>|[^;&|\r\n]))*?"""
+    r""")\s['"]?"""
 )
 # Keep the original first-operand rule, including whitespace across lines.
 _DD_INPUT = rf"\bdd\s+if=|{_DD_OPERAND}if="
