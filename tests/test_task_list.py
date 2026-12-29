@@ -1009,3 +1009,9 @@ def test_checked_note_content_stays_checked():
 
 def test_nested_colon_keeps_the_following_task_separate():
     assert queue.from_texts(["1. note:\n  - milk:\n2. calendar"]).items == ["note:\n  - milk:", "calendar"]
+
+
+def test_checked_note_without_children_stays_checked():
+    listed = queue.from_texts(["- [x] note:\n- [x] calendar"])
+    assert listed.items == []
+    assert listed.checked == ["note:", "calendar"]

@@ -168,8 +168,8 @@ def split(text: str) -> TaskList | None:
             box = BOX.match(m["text"])
             destination = checked if box and box["mark"] != " " else items
             destination.append(box["text"] if box else m["text"])
-            awaiting_content = destination[-1].endswith((":", "："))
-            parent = destination if awaiting_content else None
+            parent = destination if destination[-1].endswith((":", "：")) else None
+            awaiting_content = parent is items
         elif KEEP_GOING.match(line):
             parent = None
             keep_going = True
