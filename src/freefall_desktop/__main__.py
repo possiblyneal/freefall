@@ -56,6 +56,7 @@ class Desktop:
     def initial(self, result):
         if result:
             (self.p.saved, self.p.accounts, spec), self.p.devices = result
+            self.settings.refresh_accounts()
             if not self.p.store.contains("provider"):
                 self.p.select(*spec.split(":", 1))
         if not self.p["chosen"] and not self.p["drive_step"] and not self.p["drive_consent"] and ConfirmPill:

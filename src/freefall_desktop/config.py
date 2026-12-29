@@ -8,7 +8,7 @@ from socket import SHUT_RDWR
 from threading import Timer
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QThread
+from PySide6.QtCore import QObject, QSettings, QThread, Signal
 from time import monotonic
 
 from freefall import accounts, first_model
@@ -168,8 +168,11 @@ def applications():
     return sorted(names, key=str.casefold)
 
 
-class Preferences:
+class Preferences(QObject):
+    selection_changed = Signal()
+
     def __init__(self, store=None):
+        super().__init__()
         self.store = store or QSettings("Freefall", "Freefall")
         self.saved = set()
         self.accounts = {}
@@ -217,6 +220,7 @@ class Preferences:
         self.set("provider", vendor)
         if model is not None:
             self.store.setValue("models/" + vendor, model.strip())
+        self.selection_changed.emit()
 
     @property
     def mode(self):

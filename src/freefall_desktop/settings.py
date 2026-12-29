@@ -148,6 +148,7 @@ class Settings(QWidget):
         self.wallet_busy = False
         self.wallet_failed = False
         self.sidebar.setCurrentRow(0)
+        self.p.selection_changed.connect(self.refresh_selection)
 
     def open_page(self, page="General"):
         self.sidebar.setCurrentRow(list(self.pages).index(page))
@@ -158,6 +159,7 @@ class Settings(QWidget):
 
     def render(self, *_):
         self.wallet_ui = None
+        self.provider_box = None
         page = self.sidebar.currentItem().text()
         body = QWidget()
         self.column = QVBoxLayout(body)
@@ -329,7 +331,17 @@ class Settings(QWidget):
     def provider(self, vendor):
         self.p.select(vendor)
         self.changed()
-        QTimer.singleShot(0, self.render)
+
+    def refresh_selection(self):
+        # Discovery, the command box and saving the first key can all change
+        # the provider while this page is open. Leave the key editor intact.
+        if self.provider_box is None:
+            return
+        vendor = self.p["provider"]
+        self.provider_box.setCurrentIndex(self.provider_box.findData(vendor))
+        self.model_edit.setText(self.p.model)
+        self.unsafe_model.setVisible(first_model.unsafe(self.p.model))
+        self.plan.setChecked(vendor == "chatgpt")
 
     def brain(self):
         f = self.group("Brain")
@@ -353,50 +365,51 @@ class Settings(QWidget):
                 "Only local connections are supported. Automatic startup uses a free port and verifies ownership. A separately started brain manages its own model and keys."
             )
         )
-        vendor = self.p["provider"]
-        model = QLineEdit(self.p.model)
+        self.provider_box = picker(PROVIDERS, self.p["provider"], self.provider)
+        self.model_edit = QLineEdit()
 
         def commit():
-            if self.p["provider"] == vendor and model.text().strip() != self.p.model:
-                self.p.select(vendor, model.text())
+            if self.model_edit.text().strip() != self.p.model:
+                self.p.select(self.p["provider"], self.model_edit.text())
                 self.changed()
-                QTimer.singleShot(0, self.render)
 
-        model.editingFinished.connect(commit)
-        f.addRow("Provider and model", row(picker(PROVIDERS, vendor, self.provider), model))
-        if first_model.unsafe(self.p.model):
-            f.addRow(label("This model failed a safety check in the benchmark."))
-        plan = QCheckBox("Use my ChatGPT plan")
-        plan.setChecked(vendor == "chatgpt")
-        before = self.p["before_plan"]
-        plan.clicked.connect(
-            lambda on: self.provider(
-                "chatgpt" if on else before if before in KEYS or before == "ollama" else "openrouter"
-            )
-        )
-        f.addRow(plan)
+        def toggle_plan(on):
+            before = self.p["before_plan"]
+            self.provider("chatgpt" if on else before if before in KEYS or before == "ollama" else "openrouter")
+
+        self.model_edit.editingFinished.connect(commit)
+        f.addRow("Provider and model", row(self.provider_box, self.model_edit))
+        self.unsafe_model = label("This model failed a safety check in the benchmark.")
+        f.addRow(self.unsafe_model)
+        self.plan = QCheckBox("Use my ChatGPT plan")
+        self.plan.clicked.connect(toggle_plan)
+        f.addRow(self.plan)
+        self.refresh_selection()
         f.addRow(
             label(
                 "Plans with your ChatGPT plan through the Codex CLI you signed in with. Freefall only runs the CLI and never reads your Codex sign-in."
             )
         )
-        f.addRow(
-            label("\n".join(accounts.summary(self.p.accounts)) if self.p.accounts else "Checking for the Codex CLI")
-        )
-        f.addRow(
-            row(
-                button("Cancel" if self.login else "Sign in to ChatGPT", self.sign_in),
-                button("Check again", self.check_accounts),
-            )
+        self.account_status = label()
+        self.login_button = button("", self.sign_in)
+        f.addRow(self.account_status)
+        f.addRow(row(self.login_button, button("Check again", self.check_accounts)))
+        self.refresh_accounts()
+
+    def refresh_accounts(self):
+        if self.provider_box is None:
+            return
+        self.login_button.setText("Cancel" if self.login else "Sign in to ChatGPT")
+        self.account_status.setText(
+            "\n".join(accounts.summary(self.p.accounts)) if self.p.accounts else "Checking for the Codex CLI"
         )
 
     def check_accounts(self, signed_in=False):
         def done(states):
             self.p.accounts = states or {}
+            self.refresh_accounts()
             if signed_in and self.p.accounts.get("codex") == accounts.SIGNED_IN:
                 self.provider("chatgpt")
-                return
-            self.render()
 
         Job(self, lambda: accounts.detect(env=clean_env()), done).start()
 
@@ -441,7 +454,7 @@ class Settings(QWidget):
             proc.errorOccurred.connect(ended)
             proc.start(path, ["login"])
             QTimer.singleShot(180000, lambda: proc.kill() if self.login is proc else None)
-            self.render()
+            self.refresh_accounts()
 
         Job(self, lambda: accounts.find(accounts.CLIS[0]), start).start()
 

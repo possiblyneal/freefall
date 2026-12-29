@@ -111,7 +111,7 @@ def test_settings_pages(prefs):
 
 
 def test_wallet_controls(prefs, monkeypatch):
-    from PySide6.QtWidgets import QPushButton, QLineEdit, QMessageBox
+    from PySide6.QtWidgets import QComboBox, QPushButton, QLineEdit, QMessageBox
     from PySide6.QtTest import QTest
     from freefall_desktop import settings
 
@@ -149,6 +149,9 @@ def test_wallet_controls(prefs, monkeypatch):
         click("Save")
         wait(n)
         assert wallet["OPENAI_API_KEY"] == "synthetic" + str(n)
+        provider = next(w for w in view.findChildren(QComboBox) if w.findData("fake") >= 0)
+        assert provider.currentData() == "openai"
+        assert any(w.text() == prefs.model for w in view.findChildren(QLineEdit))
     click("Remove")
     wait(3)
     assert wallet == {}
@@ -156,6 +159,33 @@ def test_wallet_controls(prefs, monkeypatch):
     assert b"synthetic" not in open(prefs.store.fileName(), "rb").read()
     view.close()
     app.processEvents()
+
+
+def test_model_selection_updates_the_editor_without_losing_a_key_draft(prefs, monkeypatch):
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QLineEdit
+    from freefall_desktop import settings
+
+    app = QApplication.instance() or QApplication([])
+    view = Settings(prefs, lambda: None, lambda: None)
+    view.open_page("Models")
+    draft = next(w for w in view.findChildren(QLineEdit) if w.echoMode() == QLineEdit.Password)
+    draft.setText("synthetic")
+    monkeypatch.setattr(settings.Job, "start", lambda job: job.run())
+    monkeypatch.setattr(settings.accounts, "detect", lambda **kw: {"codex": settings.accounts.SIGNED_IN})
+    view.check_accounts(signed_in=True)
+    assert any("(codex): signed in" in w.text() for w in view.findChildren(QLabel))
+    plan = next(w for w in view.findChildren(QCheckBox) if "ChatGPT" in w.text())
+    assert plan.isChecked()
+    prefs.select("ollama", "local-model")
+    assert not plan.isChecked()
+    assert any(w.currentData() == "ollama" for w in view.findChildren(QComboBox))
+    editor = next(w for w in view.findChildren(QLineEdit) if w.text() == "local-model")
+    editor.setText("new-model")
+    editor.editingFinished.emit()
+    app.processEvents()
+    assert prefs.model == "new-model"
+    assert draft.isVisible() and draft.text() == "synthetic"
+    view.close()
 
 
 def test_local_speech_is_private(prefs, monkeypatch):
