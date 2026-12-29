@@ -1,7 +1,10 @@
 // Read-only KWin 6.3 bridge. Never accepts input requests, reads typed
-// characters, exports key codes, or changes the compositor's event flow.
+// characters, exports keystrokes, or changes the compositor's event flow.
+#include "echo.h"
 #include <plugin.h>
 #include <core/output.h>
+#include <core/renderloop.h>
+#include <pointer_input.h>
 #include <input_event.h>
 #include <input_event_spy.h>
 #include <wayland/seat.h>
@@ -24,6 +27,20 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
     quint64 activity = 0;
     quint64 stop = 0;
     quint64 generation = 0;
+    quint64 scene = 0;
+    void changed() { ++scene; }
+    void observe(Window* w)
+    {
+        changed();
+        connect(w, &Window::frameGeometryChanged, this, &Guard::changed);
+        connect(w, &Window::windowClassChanged, this, &Guard::changed);
+        connect(w, &Window::desktopFileNameChanged, this, &Guard::changed);
+        connect(w, &Window::hiddenChanged, this, &Guard::changed);
+        connect(w, &Window::minimizedChanged, this, &Guard::changed);
+        connect(w, &Window::desktopsChanged, this, &Guard::changed);
+        connect(w, &Window::activitiesChanged, this, &Guard::changed);
+        connect(w, &Window::opacityChanged, this, &Guard::changed);
+    }
     std::chrono::microseconds escape { 0 };
     bool armed = false;
     quint64 escapeCount = 0;
@@ -45,25 +62,39 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
             && QFileInfo(QString("/proc/%1/exe").arg(pid.value())).symLinkTarget() == FREEFALL_CLIENT;
     }
 
-    static bool physical(InputDevice* device)
+    ExpectedInput expected;
+    QString controller;
+    void observeInput(InputDevice* device, uint kind, double a, double b)
     {
-        // Only the compositor's virtual portal device is exempt. Unknown
-        // origins (including a null device) always interrupt.
-        return !device || !device->inherits("KWin::FakeInputDevice");
+        const bool synthetic = device && device->inherits("KWin::FakeInputDevice");
+        if (!expected.consume(synthetic, kind, a, b, activity, std::chrono::steady_clock::now()))
+            ++activity;
     }
 
 public:
     Guard()
     {
         connect(workspace(), &Workspace::windowActivated, this, [this] { ++generation; });
+        // Remember transient changes too. An endpoint comparison alone
+        // misses a vault that moved and returned while a frame was queued.
+        connect(workspace(), &Workspace::windowAdded, this, &Guard::observe);
+        connect(workspace(), &Workspace::windowRemoved, this, &Guard::changed);
+        connect(workspace(), &Workspace::currentDesktopChanged, this, &Guard::changed);
+        connect(workspace(), &Workspace::currentActivityChanged, this, &Guard::changed);
+        connect(workspace(), &Workspace::stackingOrderChanged, this, &Guard::changed);
+        for (auto* w : workspace()->stackingOrder())
+            observe(w);
         input()->installInputEventSpy(this);
         QDBusConnection::sessionBus().registerObject(
             "/FreefallGuard", this, QDBusConnection::ExportScriptableSlots);
     }
-    void pointerMotion(PointerMotionEvent* e) override { activity += physical(e->device); }
+    void pointerMotion(PointerMotionEvent* e) override
+    {
+        observeInput(e->device, 1, e->position.x(), e->position.y());
+    }
     void pointerButton(PointerButtonEvent* e) override
     {
-        activity += physical(e->device);
+        observeInput(e->device, 2, e->nativeButton, e->state == PointerButtonState::Pressed);
         released = 0;
         auto* w = input()->findToplevel(e->position);
         if (!genuine(e->device) || e->button != Qt::LeftButton || !controls(w)) {
@@ -80,7 +111,10 @@ public:
             pressed = 0;
         }
     }
-    void pointerAxis(PointerAxisEvent* e) override { activity += physical(e->device); }
+    void pointerAxis(PointerAxisEvent* e) override
+    {
+        observeInput(e->device, 3, e->orientation == Qt::Horizontal, e->delta);
+    }
     void touchDown(qint32, const QPointF&, std::chrono::microseconds) override { ++activity; }
     void touchMotion(qint32, const QPointF&, std::chrono::microseconds) override { ++activity; }
     void tabletToolAxisEvent(TabletEvent*) override { ++activity; }
@@ -88,9 +122,10 @@ public:
     void keyboardKey(KeyboardKeyEvent* e) override
     {
         pressed = released = 0;
-        if (!physical(e->device))
+        const auto last = activity;
+        observeInput(e->device, 4, e->nativeScanCode, e->state == KeyboardKeyState::Pressed);
+        if (activity == last)
             return;
-        ++activity;
         if (e->key != Qt::Key_Escape || e->state != KeyboardKeyState::Pressed)
             return;
         ++escapeCount;
@@ -104,6 +139,22 @@ public:
     }
 
 public Q_SLOTS:
+    Q_SCRIPTABLE QStringList expect(uint kind, double a, double b, qulonglong baseline)
+    {
+        if (!authorized() || baseline != activity
+            || !expected.arm(kind, a, b, activity, std::chrono::steady_clock::now()))
+            return {};
+        controller = message().service();
+        return { QStringLiteral("1") };
+    }
+
+    Q_SCRIPTABLE QStringList delivered()
+    {
+        if (!authorized() || controller != message().service())
+            return {};
+        return { QString::number(expected.delivered(activity)) };
+    }
+
     Q_SCRIPTABLE QStringList counters(uint parent)
     {
         if (!authorized())
@@ -170,7 +221,13 @@ public Q_SLOTS:
         auto* hit = input()->findToplevel(usePoint ? QPointF(x, y) : input()->globalPointer());
         if (!usePoint && hit && seat->focusedPointerSurface() != hit->surface())
             hit = nullptr;
-        QStringList result { QString::number(activity), QString::number(stop),
+        auto* output = workspace()->activeOutput();
+        if (!output || !output->isEnabled() || !output->renderLoop())
+            return {};
+        // KWin's OutputScreenCastSource uses this clock for SPA_META_Header.
+        const auto presented = output->renderLoop()->lastPresentationTimestamp().count();
+        QStringList result { QString::number(scene), QString::number(presented),
+            QString::number(int(input()->pointer()->buttons())), QString::number(activity), QString::number(stop),
             front->internalId().toString() + QString::number(generation),
             hit && hit->surface() ? hit->internalId().toString() + QString::number(generation) : QString(),
             QString::number(int(input()->keyboardModifiers())) };

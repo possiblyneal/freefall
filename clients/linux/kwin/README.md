@@ -20,6 +20,7 @@ cmake -S clients/linux/kwin -B tmp/kwin -DCMAKE_INSTALL_PREFIX=/usr \
     -DKWIN_SOURCE_DIR="$PWD/tmp/kwin-6.3.6" \
     -DKDE_INSTALL_PLUGINDIR=lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/qt6/plugins
 cmake --build tmp/kwin
+ctest --test-dir tmp/kwin
 DESTDIR="$PWD/tmp/stage" cmake --install tmp/kwin
 ```
 
@@ -44,7 +45,8 @@ tree by process and AT-SPI bus owner, without reading names, field values
 or text. It masks password fields independently of the setting for password
 manager windows. KWin supplies window bounds, class and process IDs, a
 focus generation and activity counters over the local session bus. These
-stay local. The plugin does not intercept input or export key codes.
+stay local. The authorized client receives the keyboard layout and its
+key codes. The plugin never exports individual keystrokes.
 
 The Qt launcher must start the client directly. Its nonactivating Stop
 surface must have the title “Freefall Controls”. It must remain visible
@@ -57,7 +59,11 @@ The command-line runner still refuses Drive.
 
 Drive uses a fresh RemoteDesktop grant and the shortcut reported by
 GlobalShortcuts. Esc twice, the stop file and SIGUSR1 remain available.
-Only KWin portal events are exempt from takeover. Unknown devices interrupt.
+The plugin allows one expected virtual event at a time. It compares the
+event type and coordinates, button, scroll or key code with the client's
+request. Unknown or unexpected input interrupts Drive. KDE can multiplex
+remote sessions on one device. An identical simultaneous event cannot
+be attributed to a particular remote session. Any extra event interrupts.
 Approval needs a physical click on the controls and the same focused
 target. If verification fails, Freefall releases held input and refuses
 the operation. A failed release or ambiguous delivery ends the grant.

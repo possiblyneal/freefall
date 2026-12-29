@@ -2,9 +2,8 @@
 //! (frames from PipeWire), RemoteDesktop input for drive mode, and the
 //! GlobalShortcuts stop shortcut.
 //!
-//! Never run on real Linux by its author: cross-checked from macOS. Needs a
-//! portal backend (GNOME, KDE, wlroots, Hyprland) and, for frames, the
-//! `pipewire` feature.
+//! Requires KWin guard evidence, a KDE portal and the `pipewire` feature.
+//! Exercised only with isolated fixtures.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -157,9 +156,8 @@ impl Portal {
 
     /// Start a screencast (and, for drive mode, remote input in the same
     /// session). `private` is the `--private` name in Private mode (a window
-    /// source), None for full screen. Shows the compositor's picker unless a
-    /// saved restore token for this kind of session still works (public
-    /// #2608, `restore`).
+    /// source), None for full screen. Only screen-only grants may reuse
+    /// a saved token (public #2608, `restore`).
     pub fn start(self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
         let key = restore::Key::new(remote, private);
         // Drive always goes through a new compositor consent dialog.
@@ -496,7 +494,7 @@ pub use crate::frames::RawFrame;
 /// without waiting: in Private mode the source holds only drawn frames, and
 /// [`FrameSource::wait_frame`] is the one way pixels come out.
 pub trait FrameSource {
-    fn take_frame(&self, timeout: Duration) -> Result<Option<RawFrame>, String>;
+    fn take_frame(&self, timeout: Duration) -> Result<Option<(RawFrame, i64)>, String>;
     fn discard_cached(&self);
     fn latest_size(&self) -> Result<Option<[u32; 2]>, String>;
     fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String>;
@@ -518,7 +516,7 @@ pub struct PortalCapture {
     last_size: [u32; 2],
     /// Frame snapshot captured by [`Capture::refresh`] so `display_bounds`,
     /// `windows`, and `grab` all observe the same frame dimensions in one cycle.
-    pending: Option<Result<RawFrame, String>>,
+    pending: Option<Result<(RawFrame, i64), String>>,
 }
 
 impl PortalCapture {
@@ -553,7 +551,7 @@ impl PortalCapture {
     }
 
     fn frame_size(&self) -> [u32; 2] {
-        if let Some(Ok(ref f)) = self.pending {
+        if let Some(Ok((ref f, _))) = self.pending {
             return [f.width, f.height];
         }
         self.frames.latest_size().ok().flatten().unwrap_or(self.last_size)
@@ -581,8 +579,16 @@ fn mask(
     before: &Evidence,
     after: &Evidence,
     previous: Option<&Evidence>,
+    presented: i64,
 ) -> Result<(), &'static str> {
-    if before.focus != after.focus
+    if before.scene != after.scene
+        || before.presented <= 0
+        || presented <= before.presented
+        || presented > after.presented
+        || before.managers != after.managers
+        || before.own != after.own
+        || before.fields != after.fields
+        || before.focus != after.focus
         || before.secure != after.secure
         || (after.secure && (before.fields.is_empty() || after.fields.is_empty()))
     {
@@ -654,7 +660,7 @@ impl Capture for PortalCapture {
         }
         match self.frames.take_frame(Duration::from_millis(180)) {
             Ok(Some(frame)) => {
-                self.last_size = [frame.width, frame.height];
+                self.last_size = [frame.0.width, frame.0.height];
                 self.pending = Some(Ok(frame));
             }
             Ok(None) => {
@@ -662,7 +668,11 @@ impl Capture for PortalCapture {
                     self.hold = None;
                 } else {
                     self.hold = Some("Screen paused. Waiting for a fresh frame from the compositor.");
-                    self.before = None;
+                    // Retain the lower bound. A one-off frame may arrive
+                    // between refreshes while the display is otherwise idle.
+                    if was_ready {
+                        self.before = self.guard.probe().ok();
+                    }
                 }
             }
             Err(err) => self.pending = Some(Err(err)),
@@ -698,9 +708,13 @@ impl Capture for PortalCapture {
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let before = self.before.take().ok_or(UNKNOWN)?;
         self.hold = None;
-        let f = match self.pending.take() {
+        let (f, presented) = match self.pending.take() {
             Some(res) => res?,
-            None => self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT)?,
+            None => {
+                self.hold = Some("Screen paused. Waiting for a fresh frame from the compositor.");
+                self.before = Some(before);
+                return Err(UNKNOWN.into());
+            }
         };
         // Private mode, second check after the frame source's own: never send
         // the picked window while it is undrawn (all black).
@@ -741,7 +755,9 @@ impl Capture for PortalCapture {
             &before,
             &after,
             self.guard.frame.borrow().as_ref(),
-        )?;
+            presented,
+        )
+        .inspect_err(|_| self.before = Some(after.clone()))?;
         self.before = Some(after.clone());
         self.guard.frame.replace(Some(after));
         self.hold = None;
@@ -820,6 +836,12 @@ impl Keyboard {
     }
 }
 
+// A poll can advance the guard baseline before the takeover handler
+// runs. Compare against the activity at the beginning of this drag.
+fn may_return_pointer(held_since: u64, activity: u64) -> bool {
+    held_since == activity && !freefall_client_core::session::input_interrupted()
+}
+
 /// RemoteDesktop portal input for drive mode (the user allowed it in the
 /// compositor's dialog). Tracks what the agent holds and lets go of it on a
 /// stop.
@@ -828,6 +850,7 @@ pub struct RemoteInput {
     session: Rc<PortalSession>,
     guard: Rc<Guard>,
     held: Held,
+    held_since: u64,
 }
 
 impl RemoteInput {
@@ -837,7 +860,17 @@ impl RemoteInput {
             session,
             guard,
             held: Held::default(),
+            held_since: 0,
         })
+    }
+
+    /// The launcher has no HID event on which to run the usual preflight.
+    pub fn verify_drive(&self) -> Result<(), String> {
+        if !self.held.is_empty() {
+            return Err("bad_command: release input before opening an application".into());
+        }
+        self.session.active()?;
+        self.guard.verify_drive().map_err(String::from)
     }
 
     fn release_with(&mut self, events_for: fn(&Held) -> Vec<PlannedEvent>) -> Result<Vec<String>, String> {
@@ -845,15 +878,54 @@ impl RemoteInput {
             for op in input::ops(std::slice::from_ref(event))? {
                 // Drag rollback is itself input. Never move a physical user's
                 // pointer, or aim at an unverified surface during cleanup.
-                if matches!(op, Op::Motion { .. }) && self.guard.before(&op, &Held::default()).is_err() {
-                    continue;
+                if matches!(op, Op::Motion { .. }) {
+                    if !may_return_pointer(self.held_since, self.guard.activity())
+                        || self.guard.before(&op, &Held::default()).is_err()
+                    {
+                        continue;
+                    }
+                    post_checked(&self.session, &self.keyboard, &self.guard, op)?;
+                } else {
+                    notify_op(&self.session, &self.keyboard, op)?;
                 }
-                notify_op(&self.session, &self.keyboard, op)?;
             }
             Ok(())
         })
         .inspect_err(|_| self.session.abort())
     }
+}
+
+fn scroll_args(x_button: u8, count: u32) -> (u32, i32) {
+    let steps = if matches!(x_button, 4 | 6) {
+        -(count as i32)
+    } else {
+        count as i32
+    };
+    (u32::from(x_button >= 6), steps)
+}
+
+// The portal's virtual device can be shared with other clients. Expect
+// exactly one event and wait for KWin's acknowledgement before continuing.
+fn post_checked(session: &PortalSession, keyboard: &Keyboard, guard: &Guard, op: Op) -> Result<(), String> {
+    let (kind, a, b) = match op {
+        Op::Motion { x, y } => (1, x, y),
+        Op::Button { button, press } => (2, f64::from(keysyms::evdev_button(button)), f64::from(press)),
+        Op::Scroll { x_button, count } => {
+            let (axis, steps) = scroll_args(x_button, count);
+            (3, f64::from(axis), f64::from(steps))
+        }
+        Op::Key { keysym, press } => (4, f64::from(keyboard.key(keysym)?.0), f64::from(press)),
+        Op::Sleep { .. } => return notify_op(session, keyboard, op),
+    };
+    if let Err(err) = guard.expect(kind, a, b) {
+        // Key/button up must still be attempted after a mid-gesture stop.
+        if matches!(op, Op::Key { press: false, .. } | Op::Button { press: false, .. }) {
+            let _ = notify_op(session, keyboard, op);
+        }
+        return Err(err);
+    }
+    notify_op(session, keyboard, op)?;
+    guard.delivered()
 }
 
 fn notify_op(s: &PortalSession, keyboard: &Keyboard, op: Op) -> Result<(), String> {
@@ -869,12 +941,7 @@ fn notify_op(s: &PortalSession, keyboard: &Keyboard, op: Op) -> Result<(), Strin
             &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
         )?,
         Op::Scroll { x_button, count } => {
-            let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-            let steps = if x_button == 4 || x_button == 6 {
-                -(count as i32)
-            } else {
-                count as i32
-            };
+            let (axis, steps) = scroll_args(x_button, count);
             s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
         }
         Op::Key { keysym, press } => s.notify(
@@ -939,6 +1006,9 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
+        if self.held.is_empty() {
+            self.held_since = self.guard.activity();
+        }
         let mut failed = false;
         let session = &self.session;
         let result = self.keyboard.prepare(events, &self.held).and_then(|prepared| {
@@ -955,7 +1025,7 @@ impl Input for RemoteInput {
                     }
                     self.guard.before(op, held).map_err(String::from)
                 },
-                |op| notify_op(session, &self.keyboard, op).inspect_err(|_| failed = true),
+                |op| post_checked(session, &self.keyboard, &self.guard, op).inspect_err(|_| failed = true),
             )
         });
         if let Err(err) = result {
@@ -1421,6 +1491,8 @@ mod guarded_tests {
             rgb: vec![255; 200 * 100 * 3],
         };
         let before = Evidence {
+            scene: 7,
+            presented: 12,
             focus: "only local".into(),
             secure: true,
             fields: vec![[15., 5., 10., 10.]],
@@ -1428,7 +1500,7 @@ mod guarded_tests {
             own: vec![[45., 5., 10., 10.]],
         };
         let mut after = before.clone();
-        after.managers[0][0] = 35.;
+        after.presented = 15;
         let plan = CapturePlan {
             region: [10., 0., 100., 50.],
             keep: None,
@@ -1437,7 +1509,20 @@ mod guarded_tests {
             target_pid: None,
             hide_password_managers: true,
         };
-        mask(&mut pixels, &plan, false, &before, &after, None).unwrap();
+        // A queued image can show the vault between the sampled positions.
+        // Neither endpoint alone covers those pixels.
+        after.managers[0][0] = 65.;
+        assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
+        after.managers = before.managers.clone();
+        let mut previous = before.clone();
+        previous.managers[0][0] = 35.;
+        for stale in [0, 11, 12, 16] {
+            assert!(mask(&mut pixels, &plan, false, &before, &after, None, stale).is_err());
+        }
+        after.scene += 1;
+        assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
+        after.scene = before.scene;
+        mask(&mut pixels, &plan, false, &before, &after, Some(&previous), 14).unwrap();
         for x in [12, 32, 52, 72] {
             assert_eq!(pixels.rgb[(200 * 12 + x) * 3], 0);
         }
@@ -1445,10 +1530,11 @@ mod guarded_tests {
         let jpeg = pixels.jpeg(pixels::JPEG_QUALITY).unwrap();
         assert!(!jpeg.windows(10).any(|s| s == b"only local"));
         after.focus = "new".into();
-        assert!(mask(&mut pixels, &plan, true, &before, &after, None).is_err());
+        assert!(mask(&mut pixels, &plan, true, &before, &after, None, 14).is_err());
         after = before.clone();
+        after.presented = 15;
         after.fields.clear();
-        assert!(mask(&mut pixels, &plan, true, &before, &after, None).is_err());
+        assert!(mask(&mut pixels, &plan, true, &before, &after, None, 14).is_err());
     }
 }
 
@@ -1543,6 +1629,12 @@ mod drive_tests {
         service.object_server().remove::<Grant, _>("/grant").unwrap();
         assert!(guarded_post(&mut held, &events, |_, _| s.active(), |op| notify_op(&s, &keyboard, op)).is_err());
         assert_eq!(*posted.lock().unwrap(), actual);
+    }
+
+    #[test]
+    fn drag_cleanup_never_moves_after_takeover_even_after_poll() {
+        assert!(may_return_pointer(7, 7));
+        assert!(!may_return_pointer(7, 8));
     }
 
     #[test]

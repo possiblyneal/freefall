@@ -148,6 +148,7 @@ pub fn gpu_frame(plane: &DmaBufPlane, gpu: Option<&mut dyn GpuReadback>) -> Resu
 #[derive(Default)]
 struct State {
     frame: Option<RawFrame>,
+    presented: i64,
     skipped: Option<Skip>,
     error: Option<String>,
 }
@@ -188,6 +189,10 @@ impl FrameSlot {
     /// failed. A private slot drops a frame that is not drawn instead, and
     /// forgets the frame it kept, so a waiter waits for a drawn one.
     pub fn put(&self, frame: RawFrame) {
+        self.put_timed(frame, 0);
+    }
+
+    pub fn put_timed(&self, frame: RawFrame, presented: i64) {
         let drawn = !self.require_drawn || pixels::is_drawn(&frame.data, frame.width, frame.height, frame.stride);
         if let Ok(mut s) = self.state.lock() {
             if s.error.is_some() {
@@ -198,6 +203,7 @@ impl FrameSlot {
                 s.skipped = Some(Skip::Undrawn);
                 return;
             }
+            s.presented = presented;
             s.frame = Some(frame);
             s.skipped = None;
         }
@@ -255,7 +261,7 @@ impl FrameSlot {
 
     /// Consume a frame once. Damage-only streams can be quiet after a
     /// single change. An unreadable buffer never counts as quiet.
-    pub fn take_frame(&self, timeout: Duration) -> Result<Option<RawFrame>, String> {
+    pub fn take_frame(&self, timeout: Duration) -> Result<Option<(RawFrame, i64)>, String> {
         let state = self.state.lock().map_err(|_| "frame slot poisoned")?;
         let (mut s, _) = self
             .changed
@@ -267,7 +273,7 @@ impl FrameSlot {
         if let Some(skipped) = s.skipped {
             return Err(skipped.explain().into());
         }
-        Ok(s.frame.take())
+        Ok(s.frame.take().map(|f| (f, s.presented)))
     }
 
     /// Wait until a valid frame is available or the stream fails, for at most `timeout`.
@@ -558,8 +564,9 @@ mod tests {
     #[test]
     fn a_single_damage_frame_survives_until_consumed_once() {
         let slot = FrameSlot::new();
-        slot.put(sample_frame(2, 2));
-        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), Some(sample_frame(2, 2)));
+        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), None);
+        slot.put_timed(sample_frame(2, 2), 12);
+        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), Some((sample_frame(2, 2), 12)));
         assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), None);
         slot.skip(Skip::Undrawn);
         assert!(slot.take_frame(Duration::ZERO).is_err());

@@ -55,6 +55,9 @@ fn manager(name: &str) -> bool {
 
 #[derive(Debug, PartialEq)]
 struct Desktop {
+    scene: u64,
+    presented: i64,
+    buttons: u32,
     activity: u64,
     stop: u64,
     front: String,
@@ -65,7 +68,18 @@ struct Desktop {
 
 impl Desktop {
     fn parse(data: &[String], parent: u32) -> Option<Self> {
-        let [activity, stop, front, hit, modifiers, rows @ ..] = data else {
+        let [
+            scene,
+            presented,
+            buttons,
+            activity,
+            stop,
+            front,
+            hit,
+            modifiers,
+            rows @ ..,
+        ] = data
+        else {
             return None;
         };
         if front.is_empty() || rows.len() % 9 != 0 {
@@ -104,6 +118,9 @@ impl Desktop {
             });
         }
         Some(Self {
+            scene: scene.parse().ok()?,
+            presented: presented.parse().ok()?,
+            buttons: buttons.parse().ok()?,
             activity: activity.parse().ok()?,
             stop: stop.parse().ok()?,
             front: front.clone(),
@@ -117,7 +134,7 @@ impl Desktop {
         self.windows.iter().find(|w| w.id == self.front).ok_or(UNKNOWN)
     }
 
-    fn check(&self, baseline: [u64; 5], op: &Op, modifiers: u32) -> Result<(), &'static str> {
+    fn check_action(&self, baseline: [u64; 5], modifiers: u32) -> Result<(), &'static str> {
         if self.activity != baseline[0] || self.stop != baseline[1] || input_interrupted() {
             return Err(INTERRUPT);
         }
@@ -125,6 +142,12 @@ impl Desktop {
         if front.own || front.vault || !self.windows.iter().any(|w| w.indicator) || self.modifiers != modifiers {
             return Err(OFF_TARGET);
         }
+        Ok(())
+    }
+
+    fn check(&self, baseline: [u64; 5], op: &Op, modifiers: u32) -> Result<(), &'static str> {
+        self.check_action(baseline, modifiers)?;
+        let front = self.front()?;
         // Adapted from upstream #1347. A pointer must still hit the
         // intended window, even if a new surface appeared after motion.
         if matches!(op, Op::Motion { .. } | Op::Button { .. } | Op::Scroll { .. }) && self.hit != front.id {
@@ -136,6 +159,8 @@ impl Desktop {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evidence {
+    pub scene: u64,
+    pub presented: i64,
     pub focus: String,
     pub secure: bool,
     pub fields: Vec<Rect>,
@@ -263,6 +288,28 @@ impl Guard {
         bind_display(stream, &self.display)
     }
 
+    pub fn activity(&self) -> u64 {
+        self.last.get()[0]
+    }
+
+    pub fn expect(&self, kind: u32, a: f64, b: f64) -> Result<(), String> {
+        if input_interrupted() || self.read("expect", &(kind, a, b, self.activity()))? != ["1"] || input_interrupted() {
+            return Err(INTERRUPT.into());
+        }
+        Ok(())
+    }
+
+    pub fn delivered(&self) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        while !input_interrupted() && std::time::Instant::now() < deadline {
+            if self.read("delivered", &())? == ["1"] {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        Err("bad_command: cannot verify portal input delivery".into())
+    }
+
     pub fn counters(&self) -> Result<[u64; 5], &'static str> {
         let data = self.read("counters", &(self.parent,))?;
         let mut values = [0; 5];
@@ -318,12 +365,23 @@ impl Guard {
     fn inspect(&self, desk: &Desktop) -> Result<Evidence, &'static str> {
         let front = desk.front()?;
         let started = proc::ProcProbe.start_time(front.pid).ok_or(UNKNOWN)?;
-        let (field, secure, fields) = self.bus.borrow_mut().password_fields(front.pid, front.rect)?;
+        let siblings: Vec<_> = desk
+            .windows
+            .iter()
+            .filter(|w| w.pid == front.pid && w.id != front.id)
+            .map(|w| w.rect)
+            .collect();
+        let (field, secure, fields) = self
+            .bus
+            .borrow_mut()
+            .password_fields(front.pid, front.rect, &siblings)?;
         if proc::ProcProbe.start_time(front.pid) != Some(started) {
             return Err(UNKNOWN);
         }
         Ok(Evidence {
-            focus: format!("{}:{started}:{field}", front.id),
+            scene: desk.scene,
+            presented: desk.presented,
+            focus: format!("{}:{started}:{field}:{:?}", front.id, front.rect),
             secure,
             fields,
             managers: desk.windows.iter().filter(|w| w.vault).map(|w| w.rect).collect(),
@@ -335,11 +393,12 @@ impl Guard {
     // generation and window bounds after the walk, immediately before use.
     fn checked_probe(&self, op: Option<&Op>) -> Result<(Evidence, Desktop), &'static str> {
         let before = self.desktop(None)?;
-        let evidence = self.inspect(&before)?;
+        let mut evidence = self.inspect(&before)?;
         let after = self.desktop(op)?;
-        if before.front != after.front || before.windows != after.windows {
+        if before.scene != after.scene || before.front != after.front || before.windows != after.windows {
             return Err(UNKNOWN);
         }
+        evidence.presented = after.presented;
         Ok((evidence, after))
     }
 
@@ -362,6 +421,14 @@ impl Guard {
 
     pub fn verify(&self) -> Result<String, &'static str> {
         self.verified(None).map(|(focus, _)| focus)
+    }
+
+    pub fn verify_drive(&self) -> Result<(), &'static str> {
+        let (_, desk) = self.verified(None)?;
+        if desk.buttons != 0 {
+            return Err(INTERRUPT);
+        }
+        desk.check_action(self.last.get(), 0)
     }
 
     pub fn before(&self, op: &Op, held: &freefall_client_core::plan::Held) -> Result<(), &'static str> {
@@ -411,7 +478,8 @@ mod tests {
     fn takeover_overlay_and_hit_are_required_even_with_the_right_focus() {
         let pid = std::process::id().to_string();
         let mut raw = [
-            "3", "0", "front", "front", "0", "front", &pid, "editor", "editor", "0", "0", "40", "40", "0",
+            "7", "12", "0", "3", "0", "front", "front", "0", "front", &pid, "editor", "editor", "0", "0", "40", "40",
+            "0",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -419,7 +487,10 @@ mod tests {
         let op = Op::Motion { x: 20., y: 20. };
         desk.windows[0].own = false;
         assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_err());
+        assert!(desk.check_action([3, 0, 0, 0, 0], 0).is_err());
         desk.windows[0].indicator = true;
+        assert!(desk.check_action([3, 0, 0, 0, 0], 0).is_ok());
+        assert!(desk.check_action([2, 0, 0, 0, 0], 0).is_err());
         assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_ok());
         assert_eq!(desk.check([2, 0, 0, 0, 0], &op, 0), Err(INTERRUPT));
         desk.hit = "overlay".into();

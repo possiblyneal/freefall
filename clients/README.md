@@ -134,17 +134,17 @@ requests persistence or supplies a saved token. Cancellation ends the
 request. See the [KDE safety checks](linux/kwin/README.md) for session
 requirements and limitations.
 
-In drive mode both input backends track the keys and buttons the agent
-holds and let go of them on Esc twice, a takeover, a failed post and exit (a
-drag rolls back only while the original target can still be verified); `computer.input.nack`
-names what was released, and a hold counts as busy for takeover. With `--private NAME` on X11 the session starts on the monitor
-that shows most of the app's top window, as on Windows.
-After the Wayland portal opens the stream, Freefall waits up to 5 seconds
-for the first usable PipeWire frame. If the portal omits the stream size
-or reports an empty size, Freefall uses the frame dimensions. A pause or
-an unreadable frame clears the previous image. Each refresh waits up to
-2 seconds for a usable frame. If that wait expires, the run ends and
-you need to restart it.
+In Drive both backends release held keys and buttons on Esc twice, takeover,
+a failed post and exit. X11 moves a drag back to the press coordinates.
+Wayland skips that move after user activity or when it cannot verify the
+target. The client reports released input in `computer.input.nack`.
+With `--private NAME` on X11 the session starts on the monitor that
+shows most of the app's top window, as on Windows.
+
+Wayland requires the stream's logical size to match one output. Freefall
+waits up to 5 seconds for the first usable PipeWire frame. It checks
+the presentation time and window changes before encoding. If the
+screen is idle it waits for new damage. It withholds uncertain frames.
 The capture links only to the portal's own stream: by its `pipewire-serial`
 (ScreenCast v6), or, from an older portal, by the node id that session
 returned, and only when the portal's PipeWire remote lists that node. If it
