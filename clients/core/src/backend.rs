@@ -19,6 +19,31 @@ pub struct Frame {
 }
 
 pub trait Capture {
+    fn set_see_freefall(&mut self, _see: bool) {}
+    /// A capture privacy check failed. Send no frame, table or input until recovery.
+    fn privacy_hold(&self) -> Option<&'static str> {
+        None
+    }
+    /// A verified static stream has no new buffer to encode.
+    fn unchanged(&self) -> bool {
+        false
+    }
+    /// Local-only focus identity associated with the last masked frame.
+    fn frame_focus_identity(&self) -> Option<String> {
+        None
+    }
+    fn focus_identity(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn focused_password(&self) -> Option<bool> {
+        None
+    }
+    fn user_press(&self) -> Option<u64> {
+        None
+    }
+    fn user_events(&self, _t: f64) -> Vec<crate::safety::UserEvent> {
+        Vec::new()
+    }
     /// Re-read the display layout before bounds are used for a frame
     /// (#748). Default: no-op for backends that already read live
     /// coordinates (X11) or cannot change (portal snapshots). The session

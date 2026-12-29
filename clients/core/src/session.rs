@@ -21,7 +21,7 @@ use crate::protocol::brain::AxFocus;
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport, deadline_after};
-use crate::typed::without_typed_text;
+use crate::typed::{confirmation_summary, without_typed_text};
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -274,7 +274,35 @@ fn unique_target<'a>(
     Some(current)
 }
 
+// One desktop session per client process. The stdin reader can stop a
+// synchronous post even when the main session loop cannot pump yet.
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn interrupt_input() {
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn input_interrupted() -> bool {
+    INTERRUPTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+struct Question {
+    id: String,
+    start: Instant,
+    command: Option<String>,
+    focus: Option<String>,
+    press: Option<u64>,
+}
+
 pub struct Client<T: Transport> {
+    interactive: bool,
+    takeover_pending: bool,
+    requires_decision: std::collections::HashSet<String>,
+    dispatched: std::collections::HashSet<String>,
+    pending: Option<Question>,
+    approved: Option<(String, String)>,
+    frame_focus: VecDeque<(u32, String)>,
+    asked: std::collections::HashSet<String>,
     pub cfg: ClientConfig,
     t: T,
     b: Backends,
@@ -348,6 +376,14 @@ impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
         Client {
+            interactive: false,
+            takeover_pending: false,
+            requires_decision: Default::default(),
+            dispatched: Default::default(),
+            pending: None,
+            approved: None,
+            frame_focus: VecDeque::new(),
+            asked: Default::default(),
             cfg,
             t,
             b,
@@ -539,6 +575,9 @@ impl<T: Transport> Client<T> {
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
+        if self.b.capture.unchanged() {
+            return Ok(false);
+        }
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let windows = self.b.capture.windows();
@@ -568,12 +607,28 @@ impl<T: Transport> Client<T> {
         }
         // Buffered pixels may predate the last action, even across multiple grabs.
         let grab_started = Instant::now();
-        let frame = self.b.capture.grab(display, &plan)?;
+        let grab = self.b.capture.grab(display, &plan);
+        if let Some(reason) = self.b.capture.privacy_hold() {
+            self.release_input();
+            self.frames.clear();
+            self.frame_focus.clear();
+            self.tables.clear();
+            self.reported_focus = None;
+            self.last_table_context = None;
+            self.cancel_confirmation()?;
+            if self.frames_held.as_ref().map(|(why, _)| why.as_str()) != Some(reason) {
+                self.frames_held = Some((reason.into(), self.now()));
+                self.send_state(self.b.input.held(), Point { x: 0.0, y: 0.0 }, None)?;
+            }
+            return Ok(false);
+        }
+        let frame = grab?;
         let captured = frame
             .captured
             .unwrap_or(grab_started)
             .saturating_duration_since(self.started)
             .as_secs_f64();
+        let focus = self.b.capture.frame_focus_identity();
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -587,6 +642,12 @@ impl<T: Transport> Client<T> {
         }
         self.seq += 1;
         let seq = self.seq;
+        if let Some(focus) = focus {
+            self.frame_focus.push_back((seq, focus));
+            if self.frame_focus.len() > KEEP_FRAMES {
+                self.frame_focus.pop_front();
+            }
+        }
         let size = [frame.width, frame.height];
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
@@ -687,6 +748,23 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.pump_once(timeout).inspect_err(|_| {
+            self.approved = None;
+            self.pending = None;
+            self.queue.clear();
+            self.wake = None;
+            self.release_input();
+        })
+    }
+
+    fn pump_once(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|q| q.start.elapsed() >= Duration::from_secs(60))
+        {
+            self.cancel_confirmation()?;
+        }
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let incoming = match self.unread.pop_front() {
@@ -700,9 +778,83 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
-        let event = BrainEvent::parse(&text)?;
+        let mut event = BrainEvent::parse(&text)?;
         self.handle(&event)?;
+        if self.interactive
+            && let BrainEvent::ConfirmRequest(request) = &mut event
+        {
+            if self.pending.is_none() {
+                return Ok(None);
+            }
+            request.summary = confirmation_summary(&request.summary);
+        }
         Ok(Some(event))
+    }
+
+    pub fn interrupt_input() {
+        interrupt_input();
+    }
+
+    pub fn reset_input_interrupt() {
+        INTERRUPTED.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn pending_confirmation_id(&self) -> Option<&str> {
+        self.pending.as_ref().map(|q| q.id.as_str())
+    }
+
+    pub fn capture_hold(&self) -> Option<&str> {
+        self.frames_held.as_ref().map(|(reason, _)| reason.as_str())
+    }
+
+    pub fn enable_interactive_confirmations(&mut self) {
+        self.interactive = true;
+    }
+
+    pub fn cancel_confirmation(&mut self) -> Result<(), String> {
+        self.approved = None;
+        if let Some(Question { id: confirm_id, .. }) = self.pending.take() {
+            self.send(
+                ev::CONFIRM_REPLY,
+                &ConfirmReply {
+                    confirm_id,
+                    approved: false,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn answer_confirmation(&mut self, id: &str, allow: bool) -> Result<(), String> {
+        self.poll_user()?;
+        let Some(q) = &self.pending else { return Ok(()) };
+        if q.id != id {
+            return Ok(());
+        }
+        let age = q.start.elapsed();
+        if allow && age < Duration::from_secs(1) {
+            return Ok(());
+        }
+        let mut approved =
+            allow && !self.takeover_pending && !self.stopped && !input_interrupted() && age < Duration::from_secs(60);
+        // Bind an approval to both the window and the command. Never
+        // reactivate a window on the user's behalf (upstream #2850).
+        if approved && let Some(focus) = &q.focus {
+            approved = self.b.capture.focus_identity().ok().flatten().as_ref() == Some(focus)
+                && q.press.zip(self.b.capture.user_press()).is_some_and(|(a, b)| b > a)
+                && !input_interrupted();
+            if approved {
+                self.approved = q.command.clone().map(|cmd| (cmd, focus.clone()));
+            }
+        }
+        self.pending = None;
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: id.to_owned(),
+                approved,
+            },
+        )
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -712,25 +864,67 @@ impl<T: Transport> Client<T> {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
+                    self.takeover_pending = false;
+                    self.approved = None;
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
                 }
+                if self.pending.is_some() && !matches!(l.label.as_str(), "Waiting" | "Waiting for you") {
+                    self.cancel_confirmation()?;
+                }
                 self.labels.push(l.label.clone());
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self
-                .log
-                .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message))),
+            BrainEvent::Error(e) => {
+                self.release_input();
+                self.queue.clear();
+                self.wake = None;
+                self.cancel_confirmation()?;
+                self.log
+                    .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message)));
+            }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                if self.interactive {
+                    let held = !self.b.input.held().is_empty();
+                    if held {
+                        self.release_input();
+                    }
+                    self.cancel_confirmation()?;
+                    if let Some(cmd) = &r.cmd_id {
+                        self.requires_decision.insert(cmd.clone());
+                    }
+                    if !held
+                        && !self.takeover_pending
+                        && !self.stopped
+                        && !input_interrupted()
+                        && !r.confirm_id.is_empty()
+                        && self.asked.insert(r.confirm_id.clone())
+                        && let Ok(focus) = self.b.capture.focus_identity()
+                        && (self.cfg.mode != Mode::Drive || (self.cfg.drive_consent && focus.is_some()))
+                        && (focus.is_none()
+                            || r.cmd_id
+                                .as_ref()
+                                .is_some_and(|id| !id.is_empty() && !self.dispatched.contains(id)))
+                    {
+                        self.pending = Some(Question {
+                            id: r.confirm_id.clone(),
+                            start: Instant::now(),
+                            command: r.cmd_id.clone(),
+                            focus,
+                            press: self.b.capture.user_press(),
+                        });
+                        return Ok(());
+                    }
+                }
+                let approved = !self.interactive && self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
-                    .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
+                    .push(format!("confirm {:?}: {}", approved, confirmation_summary(&r.summary)));
                 self.send(
                     ev::CONFIRM_REPLY,
                     &ConfirmReply {
@@ -792,6 +986,10 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            if !result.ok && self.interactive && self.cfg.mode == Mode::Drive {
+                self.release_input();
+                self.approved = None;
+            }
             if self.previews_enabled() {
                 self.previews.push((result.ok, lines::preview(parsed)));
             }
@@ -848,6 +1046,32 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        if !matches!(&line, Line::Release { key } if key == "all")
+            && (self.pending.is_some()
+                || self.b.capture.privacy_hold().is_some()
+                || (self.interactive && (self.takeover_pending || input_interrupted())))
+        {
+            return Err("bad_command: input paused".into());
+        }
+        if self.cfg.mode == Mode::Drive && !matches!(&line, Line::Release { key } if key == "all") {
+            let approval = self.approved.take();
+            let focus = self.b.capture.focus_identity()?;
+            if self.interactive && (focus.is_none() || c.cmd_id.is_empty() || !self.dispatched.insert(c.cmd_id.clone()))
+            {
+                return Err("stale_target".into());
+            }
+            if let Some(focus) = focus {
+                let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
+                if !self.frame_focus.iter().any(|(s, f)| *s == seq && *f == focus) {
+                    return Err("stale_target".into());
+                }
+                if (approval.is_some() || self.requires_decision.contains(&c.cmd_id) || c.confirmed == Some(true))
+                    && approval != Some((c.cmd_id.clone(), focus))
+                {
+                    return Err("off_target_window".into());
+                }
+            }
+        }
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -962,6 +1186,9 @@ impl<T: Transport> Client<T> {
     /// is read (no other app's tree): Background needs a target, and this
     /// client refuses Drive, so it counts as one too.
     fn types_into_secure(&mut self) -> bool {
+        if let Some(secure) = self.b.capture.focused_password() {
+            return secure;
+        }
         if self.secure_focus {
             return true;
         }
@@ -1019,10 +1246,10 @@ impl<T: Transport> Client<T> {
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
-        let events = match self.monitor.as_mut() {
-            Some(m) => m(),
-            None => return Ok(Decision::Ignore),
-        };
+        let mut events = self.b.capture.user_events(self.now());
+        if let Some(m) = self.monitor.as_mut() {
+            events.extend(m());
+        }
         let mut strongest = Decision::Ignore;
         for e in events {
             match self.on_user_event(e)? {
@@ -1163,17 +1390,36 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let awaiting = self.pending.is_some();
+        if awaiting && e.tag != safety::EVENT_TAG && matches!(e.kind, safety::UserEventKind::KeyDown { escape: true }) {
+            self.cancel_confirmation()?;
+        }
+        let busy = interrupts
+            && !self.takeover_pending
+            && !self.stopped
+            && !awaiting
+            && (self.approved.is_some()
+                || !self.queue.is_empty()
+                || !self.b.input.held().is_empty()
+                || (self.interactive
+                    && self
+                        .labels
+                        .last()
+                        .is_some_and(|l| matches!(l.as_str(), "Thinking" | "Working"))));
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
+            Decision::Interrupt => {
+                self.takeover_pending = self.interactive;
+                NackScope::UserInput
+            }
             Decision::KillAll => {
                 self.stopped = true;
                 NackScope::Escape
             }
         };
         let released = self.release_input();
+        self.cancel_confirmation()?;
         self.wake = None;
         if self.previews_enabled() {
             self.previews.extend(

@@ -30,7 +30,7 @@ use std::os::fd::{BorrowedFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pipewire as pw;
 use pw::properties::properties;
@@ -76,12 +76,18 @@ pub struct PipeWireFrames {
 }
 
 impl FrameSource for PipeWireFrames {
+    fn take_frame(&self, timeout: Duration) -> Result<Option<(RawFrame, i64)>, String> {
+        self.slot.take_frame(timeout)
+    }
+    fn discard_cached(&self) {
+        self.slot.clear_frame();
+    }
     fn latest_size(&self) -> Result<Option<[u32; 2]>, String> {
         self.slot.latest_size()
     }
 
-    fn wait_frame(&self, timeout: Duration) -> Result<(RawFrame, Instant), String> {
-        self.slot.wait_capture(timeout)
+    fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String> {
+        self.slot.wait_frame(timeout)
     }
 }
 
@@ -462,18 +468,6 @@ fn negotiate_buffers(stream: &pw::stream::Stream, dmabuf: bool) {
     let _ = stream.update_params(&mut params);
 }
 
-// Presentation timestamps are nanoseconds. Some producers omit them or
-// use a different epoch. Only use recent CLOCK_MONOTONIC values, within
-// a minute of dequeue, so a stream-relative time cannot freeze verification.
-fn frame_time(callback: Instant, now_ns: i64, pts: i64) -> Instant {
-    if pts > 0 && pts <= now_ns && now_ns - pts <= 60_000_000_000 {
-        return callback
-            .checked_sub(Duration::from_nanos((now_ns - pts) as u64))
-            .unwrap_or(callback);
-    }
-    callback
-}
-
 /// The `SPA_PARAM_BUFFERS_dataType` flags: memory the CPU reads directly,
 /// plus DMA-BUF under a format with a modifier.
 fn buffer_types(dmabuf: bool) -> i32 {
@@ -708,7 +702,6 @@ impl PipeWireFrames {
                     })
                     .process(move |stream, n| {
                         // Always dequeue first: leaving a buffer queued can stall the stream.
-                        let captured = Instant::now();
                         let Some(mut buffer) = stream.dequeue_buffer() else {
                             return;
                         };
@@ -716,19 +709,22 @@ impl PipeWireFrames {
                             proc_slot.skip(Skip::NoFormat);
                             return;
                         };
-                        let captured = buffer
-                            .find_meta::<spa::buffer::meta::MetaHeader>()
-                            .map_or(captured, |header| {
-                                let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-                                frame_time(
-                                    captured,
-                                    now.tv_sec * 1_000_000_000 + i64::from(now.tv_nsec as u32),
-                                    header.pts(),
-                                )
-                            });
-                        let datas = buffer.datas_mut();
-                        let Some(d) = datas.first_mut() else {
-                            proc_slot.skip(Skip::ShortBuffer);
+                        use spa::buffer::meta::{MetaHeader, MetaHeaderFlags};
+                        let Some(header) = buffer.find_meta::<MetaHeader>() else {
+                            proc_slot.skip(Skip::Corrupted);
+                            return;
+                        };
+                        let presented = header.pts();
+                        if presented <= 0
+                            || header
+                                .flags()
+                                .intersects(MetaHeaderFlags::CORRUPTED | MetaHeaderFlags::GAP)
+                        {
+                            proc_slot.skip(Skip::Corrupted);
+                            return;
+                        }
+                        let Some(d) = buffer.datas_mut().first_mut() else {
+                            proc_slot.skip(Skip::Corrupted);
                             return;
                         };
                         let c = d.chunk();
@@ -765,7 +761,7 @@ impl PipeWireFrames {
                             let mut state = proc_gpu.borrow_mut();
                             let reader = state.get().map(|g| g as &mut dyn GpuReadback);
                             match gpu_frame(&plane, reader) {
-                                Ok(frame) => proc_slot.put_at(frame, captured),
+                                Ok(frame) => proc_slot.put_timed(frame, presented),
                                 Err(why) => proc_slot.skip(why),
                             }
                             return;
@@ -779,7 +775,7 @@ impl PipeWireFrames {
                             return;
                         }
                         match read_buffer(d, offset, need, n.linear) {
-                            Ok(data) => proc_slot.put_at(
+                            Ok(data) => proc_slot.put_timed(
                                 RawFrame {
                                     width: w,
                                     height: h,
@@ -787,7 +783,7 @@ impl PipeWireFrames {
                                     format,
                                     data,
                                 },
-                                captured,
+                                presented,
                             ),
                             Err(why) => proc_slot.skip(why),
                         }
@@ -916,18 +912,6 @@ mod tests {
     use spa::param::format::FormatProperties;
     use spa::pod::deserialize::PodDeserializer;
     use spa::pod::{Property, PropertyFlags, Value};
-
-    #[test]
-    fn buffer_queued_before_click_keeps_its_presentation_time() {
-        let callback = Instant::now();
-        let click = callback - Duration::from_millis(100);
-        let now = 120_000_000_000;
-        assert!(frame_time(callback, now, now - 400_000_000) < click);
-        assert!(frame_time(callback, now, now - 25_000_000) > click);
-        for invalid in [i64::MIN, 0, now + 1, 1] {
-            assert_eq!(frame_time(callback, now, invalid), callback);
-        }
-    }
 
     #[test]
     fn copies_fd_ranges_safely_without_closing_descriptor() {

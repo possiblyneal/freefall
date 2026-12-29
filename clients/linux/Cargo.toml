@@ -15,7 +15,7 @@ path = "src/main.rs"
 # Wayland capture through PipeWire. Needs libpipewire-0.3 and clang at build
 # time, so it is off for plain builds (and for the cross check on macOS); the
 # Linux CI job and the AppImage turn it on.
-pipewire = ["dep:pipewire", "dep:rustix"]
+pipewire = ["dep:pipewire"]
 
 [dependencies]
 freefall-client-core.workspace = true
@@ -32,7 +32,7 @@ zbus = { version = "=5.19.2", default-features = false, features = ["blocking-ap
 async-io = "=2.6.0"
 futures-lite = "=2.6.1"
 pipewire = { version = "=0.10.1", optional = true }
-rustix = { version = "=1.1.6", optional = true, features = ["time"] }
+rustix = { version = "=1.1.6", features = ["time"] }
 serde.workspace = true
 
 [dev-dependencies]
