@@ -148,9 +148,11 @@ class Desktop:
                 if not proc.waitForFinished(1000):
                     proc.kill()
                     proc.waitForFinished(1000)
-        for parent in (self.runtime, self.settings):
-            for job in parent.findChildren(Job):
-                job.wait()
+        jobs = self.runtime.findChildren(Job) + self.settings.findChildren(Job)
+        for job in jobs:
+            job.requestInterruption()
+        for job in jobs:
+            job.wait()
         self.tray.hide()
 
 

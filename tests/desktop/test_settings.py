@@ -20,17 +20,27 @@ def prefs(tmp_path):
 def test_secret_service_replacement_removal_and_locked(monkeypatch, capsys):
     wallet = {}
 
-    def run(argv, *, input, **kwargs):
+    from unittest.mock import MagicMock
+
+    def start(argv, **kwargs):
         assert "synthetic" not in str(argv)
         assert "synthetic" not in str(kwargs["env"])
         assert kwargs["stderr"] == subprocess.DEVNULL
-        if argv[1] == "store":
-            wallet[argv[-1]] = input
-        if argv[1] == "clear":
-            del wallet[argv[-1]]
-        return subprocess.CompletedProcess(argv, 0, stdout=wallet.get(argv[-1], b""))
 
-    monkeypatch.setattr(subprocess, "run", run)
+        def communicate(*, input, timeout):
+            if argv[1] == "store":
+                wallet[argv[-1]] = input
+            if argv[1] == "clear":
+                del wallet[argv[-1]]
+            return wallet.get(argv[-1], b""), None
+
+        handle = MagicMock()
+        handle.__enter__.return_value = handle
+        handle.communicate.side_effect = communicate
+        handle.returncode = 0
+        return handle
+
+    monkeypatch.setattr(subprocess, "Popen", start)
     k = "OPENAI_API_KEY"
     assert config.secret(k, "synthetic first")
     assert config.secret(k, " synthetic next ")
@@ -41,7 +51,7 @@ def test_secret_service_replacement_removal_and_locked(monkeypatch, capsys):
     def locked(*args, **kwargs):
         raise subprocess.CalledProcessError(1, args[0], stderr=b"synthetic locked")
 
-    monkeypatch.setattr(subprocess, "run", locked)
+    monkeypatch.setattr(subprocess, "Popen", locked)
     assert not config.secret(k, "synthetic fail")
     assert not config.secret(k, remove=True)
     assert "synthetic" not in str(capsys.readouterr())
@@ -175,3 +185,54 @@ def test_connection_failures_and_provider_change(prefs):
     assert runtime.generation > before
     assert prefs.consent_summary() != prefs["share"]
     view.close()
+
+
+def test_locked_wallet_shutdown_interrupts_lookup(prefs, monkeypatch):
+    from freefall.desktop.runtime import Job
+    import threading
+    import sys
+
+    app = QApplication.instance() or QApplication([])
+    started = threading.Event()
+    real = subprocess.Popen
+    calls = []
+
+    def lock(argv, *args, **kw):
+        calls.append(argv[-1])
+        started.set()
+        return real([sys.executable, "-c", "import time;time.sleep(3)"], *args, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", lock)
+    job = Job(app, prefs.keys, lambda _: None)
+    job.start()
+    assert started.wait(3)
+    job.requestInterruption()
+    stopped = job.wait(1000)
+    if not stopped:
+        job.wait()
+    assert stopped and len(calls) == 1
+
+
+def test_client_error_survives_exit(prefs, tmp_path):
+    from freefall.desktop.runtime import Runtime
+    from PySide6.QtTest import QTest
+
+    app = QApplication.instance() or QApplication([])
+    path = tmp_path / "client"
+    path.write_text("""#!/bin/sh
+read -r line
+echo '{"type":"error","message":"Permission denied by the portal"}'
+exit 1
+""")
+    path.chmod(0o700)
+    prefs.set("auto", False)
+    client = Runtime(app, prefs, str(path))
+    events = []
+    client.event.connect(events.append)
+    client.launch()
+    for _ in range(200):
+        QTest.qWait(10)
+        if client.worker is None:
+            break
+    client.shutdown()
+    assert events[-1] == dict(type="failure", message="Permission denied by the portal")

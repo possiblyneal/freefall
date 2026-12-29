@@ -6,7 +6,8 @@ import subprocess
 from http.client import HTTPConnection
 from pathlib import Path
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, QThread
+from time import monotonic
 
 from freefall import accounts, first_model
 
@@ -72,17 +73,30 @@ def secret(account, value=None, *, remove=False):
     if save and (remove or not value.strip() or "\0" in value):
         return None
     action = ["store", "--label=Freefall " + account] if save else ["clear" if remove else "lookup"]
+    thread = QThread.currentThread()
+    if thread.isInterruptionRequested():
+        return None
     try:
-        r = subprocess.run(
+        with subprocess.Popen(
             ["/usr/bin/secret-tool", *action, "application", "ai.freefall.app", "account", account],
-            input=value.strip().encode() if save else b"",
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=30,
             env=clean_env(),
-            check=True,
-        )
-        return True if save or remove else r.stdout.decode().strip() or None
+        ) as proc:
+            data = value.strip().encode() if save else b""
+            deadline = monotonic() + 30
+            while not thread.isInterruptionRequested() and monotonic() < deadline:
+                try:
+                    output, _ = proc.communicate(input=data, timeout=0.15)
+                except subprocess.TimeoutExpired:
+                    data = None
+                    continue
+                if proc.returncode:
+                    return None
+                return True if save or remove else output.decode().strip() or None
+            proc.kill()
+            return None
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
 
@@ -102,6 +116,8 @@ def pulled():
 
 def discover():
     saved = {v for v, k in KEYS.items() if secret(k)}
+    if QThread.currentThread().isInterruptionRequested():
+        return None
     states = accounts.detect(env=clean_env())
     spec = first_model.pick(saved.__contains__, lambda: states["codex"] == accounts.SIGNED_IN, pulled)
     return saved, states, spec

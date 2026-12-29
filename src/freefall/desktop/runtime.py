@@ -63,6 +63,7 @@ class Runtime(QObject):
         self.client = client or str(Path(sys.executable).with_name("freefall-linux"))
         self.worker = self.brain = None
         self.generation = 0
+        self.reason = ""
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self.poll)
 
@@ -93,11 +94,13 @@ class Runtime(QObject):
         return proc
 
     def exited(self, proc):
+        if proc is self.worker:
+            self.read(proc)
         if proc is self.worker or proc is self.brain:
             self.fail(
                 "The brain stopped. Try again."
                 if proc is self.brain
-                else "The Linux session stopped. Check the client installation and sharing permissions."
+                else self.reason or "The Linux session stopped. Check the client installation and sharing permissions."
             )
 
     def run_brain(self, keys):
@@ -143,6 +146,7 @@ class Runtime(QObject):
             self.fail("The brain did not answer in time, so nothing was sent to it.")
 
     def run_client(self):
+        self.reason = ""
         proc = self.worker = self.process(self.owner)
         proc.readyReadStandardOutput.connect(lambda: self.read(proc))
         proc.start(self.client, ["desktop", "--brain", self.url])
@@ -162,6 +166,10 @@ class Runtime(QObject):
             except ValueError:
                 self.fail("The Linux client returned an invalid event.")
                 return
+            if event["type"] in ("error", "stopped", "failure"):
+                self.reason = event.get("message") or self.reason
+            elif event["type"] in ("ready", "reconnected", "task.updated"):
+                self.reason = ""
             self.event.emit(event)
 
     def fail(self, message):
