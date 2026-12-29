@@ -285,6 +285,7 @@ struct Walk<'a> {
     frame: [u32; 2],
     nodes: usize,
     windows: usize,
+    incomplete_windows: bool,
     listed: Vec<Listed>,
 }
 
@@ -303,11 +304,17 @@ impl Walk<'_> {
     }
 
     fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
+        // A large first window must not hide a second one from the
+        // ambiguity check, even if we hit the traversal budget.
         if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
+            self.incomplete_windows |= depth <= 1;
             return None;
         }
         self.nodes += 1;
-        let info = self.src.info(obj).ok()?;
+        let Ok(info) = self.src.info(obj) else {
+            self.incomplete_windows |= depth <= 1;
+            return None;
+        };
         // The application root has no SHOWING state; below it, hidden
         // subtrees (other tabs, closed menus) are skipped.
         if depth > 0 && !has_state(&info.states, state::SHOWING) {
@@ -317,8 +324,17 @@ impl Walk<'_> {
             // The portal may report physical pixels or omit its size.
             // Scale from the logical top-level allocation instead.
             self.windows += 1;
-            let [_, _, w, h] = info.extents?;
-            if w <= 0 || h <= 0 {
+            let [_, _, w, h] = info.extents.unwrap_or_default();
+            let [fw, fh] = self.frame.map(f64::from);
+            // Allow pixel rounding at fractional scale, but never stretch
+            // a window across a differently proportioned video buffer.
+            if w <= 0
+                || h <= 0
+                || fw == 0.
+                || fh == 0.
+                || (fw * f64::from(h) - fh * f64::from(w)).abs() > f64::from(w.max(h))
+            {
+                self.incomplete_windows = true;
                 return None;
             }
             self.region = [0., 0., w.into(), h.into()];
@@ -371,7 +387,11 @@ impl Walk<'_> {
             rect,
             obj: obj.clone(),
         });
-        for child in self.src.children(obj).unwrap_or_default() {
+        let children = self.src.children(obj).unwrap_or_else(|_| {
+            self.incomplete_windows |= depth == 0;
+            Vec::new()
+        });
+        for child in children {
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
             }
@@ -403,6 +423,7 @@ pub fn read_tree(
         frame,
         nodes: 0,
         windows: 0,
+        incomplete_windows: false,
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
@@ -411,7 +432,7 @@ pub fn read_tree(
             roots.push(to_ax(&a, target));
         }
     }
-    if w.windows > 1 {
+    if w.src.window_relative() && (w.windows != 1 || w.incomplete_windows) {
         return Err("ambiguous target: share an app with a single visible window on Wayland".into());
     }
     Ok((roots, w.listed))

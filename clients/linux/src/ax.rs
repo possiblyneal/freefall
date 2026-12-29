@@ -109,6 +109,21 @@ mod tests {
     }
 
     #[test]
+    fn wayland_refuses_unverified_windows_and_padded_frames() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        bus.window_relative = true;
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        let region = [0., 0., 400., 300.];
+        assert!(ax.tree(target, region, [1280, 800]).is_err());
+        let root = obj(":1.5", "/org/a11y/atspi/accessible/root");
+        ax.src.nodes.get_mut(&root).unwrap().1.push(obj(":1.5", "/unknown"));
+        assert!(ax.tree(target, region, [400, 300]).is_err());
+        ax.src.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1 = vec![obj(":1.5", "/go"); 3000];
+        assert!(ax.tree(target, region, [400, 300]).is_err());
+    }
+
+    #[test]
     fn acts_on_the_listed_object_and_refuses_stale_ones() {
         let target = TargetBinding { pid: 10, start_time: 7 };
         let mut ax = AtspiAx::new(FakeBus::fixture(), Box::new(Alive(HashMap::from([(10, 7)]))));
