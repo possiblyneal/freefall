@@ -751,6 +751,8 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
         await event(
             "session.create",
             client="bench-speed",
+            # FixtureSim models the Mac app, including Background scrolling.
+            platform="macos",
             displays=[],
             modes=["dry-run", "background"],
             mode="background",
@@ -1325,6 +1327,7 @@ def _launch_runs(args, scratch: Path, home: Path) -> dict:
                         ts=0.0,
                         data=dict(
                             client="bench-speed",
+                            platform="macos",
                             displays=[],
                             modes=["dry-run", "background"],
                             mode="background",

@@ -21,7 +21,7 @@ pub fn resolve(query: &str, candidates: &[Candidate]) -> Result<TargetBinding, S
     match hits(query, candidates)?.as_slice() {
         [one] => Ok(*one),
         [] => Err(format!(
-            "--private {q}: no app with a window or accessibility tree has that name"
+            "--private {q}: no app with a window or accessibility tree has that name. Check the name and enable AT-SPI accessibility in the app."
         )),
         many => Err(format!(
             "--private {q}: {} running instances; pick one with --private pid:N ({})",
@@ -170,7 +170,7 @@ mod tests {
         // The same refusal as without the wait: nothing is bound, nothing widened.
         assert_eq!(
             err,
-            "--private vim: no app with a window or accessibility tree has that name"
+            "--private vim: no app with a window or accessibility tree has that name. Check the name and enable AT-SPI accessibility in the app."
         );
         assert!(start.elapsed() >= wait);
         // Bounded: one more look at most after the deadline, never an open-ended wait.

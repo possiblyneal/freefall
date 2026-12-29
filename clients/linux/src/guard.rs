@@ -82,14 +82,12 @@ impl Desktop {
         else {
             return None;
         };
-        if front.is_empty() || rows.len() % 9 != 0 {
+        let (rows, remainder) = rows.as_chunks::<9>();
+        if front.is_empty() || !remainder.is_empty() {
             return None;
         }
         let mut windows = Vec::new();
-        for row in rows.chunks_exact(9) {
-            let [id, pid, class, app, x, y, w, h, ind] = row else {
-                return None;
-            };
+        for [id, pid, class, app, x, y, w, h, ind] in rows {
             let pid = pid.parse().ok()?;
             let rect = [
                 x.parse::<i32>().ok()?,

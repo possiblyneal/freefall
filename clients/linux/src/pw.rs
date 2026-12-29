@@ -70,49 +70,6 @@ const VIDEO_FLAG_MODIFIER: u32 = 1 << 2;
 /// version feature.
 const PROP_DONT_FIXATE: u32 = 1 << 4;
 
-// pipewire 0.9's safe Buffer exposes the pixels without the SPA header.
-// Keep the raw buffer borrowed for one callback and requeue on every exit.
-struct Queued<'a>(&'a pw::stream::Stream, std::ptr::NonNull<pw::sys::pw_buffer>);
-
-impl Drop for Queued<'_> {
-    fn drop(&mut self) {
-        // SAFETY: this is the stream that supplied the still-dequeued buffer.
-        unsafe { self.0.queue_raw_buffer(self.1.as_ptr()) }
-    }
-}
-
-impl<'a> Queued<'a> {
-    fn next(stream: &'a pw::stream::Stream) -> Option<Self> {
-        // SAFETY: called on the owning stream's process callback only.
-        std::ptr::NonNull::new(unsafe { stream.dequeue_raw_buffer() }).map(|p| Self(stream, p))
-    }
-
-    fn first(&mut self) -> Option<(i64, &mut spa::buffer::Data)> {
-        // SAFETY: PipeWire owns this buffer until Drop queues it again.
-        // SPA checks metadata type and size. Data is transparent over
-        // spa_data, and the returned borrow cannot outlive the callback.
-        unsafe {
-            let buf = self.1.as_ref().buffer.as_mut()?;
-            if buf.n_datas == 0 || buf.n_metas == 0 || buf.metas.is_null() {
-                return None;
-            }
-            let header = spa::sys::spa_buffer_find_meta_data(
-                buf,
-                spa::sys::SPA_META_Header,
-                std::mem::size_of::<spa::sys::spa_meta_header>(),
-            )
-            .cast::<spa::sys::spa_meta_header>()
-            .as_ref()?;
-            if header.pts <= 0
-                || header.flags & (spa::sys::SPA_META_HEADER_FLAG_CORRUPTED | spa::sys::SPA_META_HEADER_FLAG_GAP) != 0
-            {
-                return None;
-            }
-            Some((header.pts, buf.datas.cast::<spa::buffer::Data>().as_mut()?))
-        }
-    }
-}
-
 pub struct PipeWireFrames {
     slot: Arc<FrameSlot>,
     stop: pw::channel::Sender<()>,
@@ -487,15 +444,28 @@ fn negotiate_buffers(stream: &pw::stream::Stream, dmabuf: bool) {
             },
         ],
     };
-    if let Ok((cursor, _)) = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(buf_obj),
-    ) {
-        let bytes = cursor.into_inner();
-        if let Some(pod) = Pod::from_bytes(&bytes) {
-            let _ = stream.update_params(&mut [pod]);
-        }
-    }
+    // Request a header so queued images can retain the producer's time.
+    let header = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_type,
+                spa::pod::Value::Id(spa::utils::Id(spa::sys::SPA_META_Header)),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_size,
+                spa::pod::Value::Int(std::mem::size_of::<spa::sys::spa_meta_header>() as i32),
+            ),
+        ],
+    };
+    let bytes = [buf_obj, header].map(|obj| {
+        spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
+            .ok()
+            .map(|v| v.0.into_inner())
+    });
+    let mut params: Vec<_> = bytes.iter().flatten().filter_map(|b| Pod::from_bytes(b)).collect();
+    let _ = stream.update_params(&mut params);
 }
 
 /// The `SPA_PARAM_BUFFERS_dataType` flags: memory the CPU reads directly,
@@ -732,14 +702,28 @@ impl PipeWireFrames {
                     })
                     .process(move |stream, n| {
                         // Always dequeue first: leaving a buffer queued can stall the stream.
-                        let Some(mut buffer) = Queued::next(stream) else {
+                        let Some(mut buffer) = stream.dequeue_buffer() else {
                             return;
                         };
                         let Some(format) = n.format else {
                             proc_slot.skip(Skip::NoFormat);
                             return;
                         };
-                        let Some((presented, d)) = buffer.first() else {
+                        use spa::buffer::meta::{MetaHeader, MetaHeaderFlags};
+                        let Some(header) = buffer.find_meta::<MetaHeader>() else {
+                            proc_slot.skip(Skip::Corrupted);
+                            return;
+                        };
+                        let presented = header.pts();
+                        if presented <= 0
+                            || header
+                                .flags()
+                                .intersects(MetaHeaderFlags::CORRUPTED | MetaHeaderFlags::GAP)
+                        {
+                            proc_slot.skip(Skip::Corrupted);
+                            return;
+                        }
+                        let Some(d) = buffer.datas_mut().first_mut() else {
                             proc_slot.skip(Skip::Corrupted);
                             return;
                         };
