@@ -1417,6 +1417,10 @@ class Session:
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
                 data = self.describe(t)
+                if self.platform in ("linux", "windows"):
+                    # The CLI prints final notes. A note can repeat a typed
+                    # value without including the original type command.
+                    data["notes"] = [scrub_typed(note) for note in data["notes"]]
                 if routine and data["state"] == "done":
                     # Always sent, even when "done" already went out without it.
                     data["routine"] = candidate.payload()

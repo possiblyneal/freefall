@@ -166,3 +166,20 @@ def test_routine_payload_goes_out_even_after_done_was_sent():
             assert take_updates(s) == []
 
     asyncio.run(run())
+
+
+def test_linux_answer_does_not_echo_a_typed_value():
+    from freefall.typed_text import remember
+
+    async def run():
+        async with session() as s:
+            s.platform = "linux"
+            task = s.tasks.add("submit")
+            remember("private-sample-527")
+            s.tasks.note_for(task.id, "Entered private-sample-527")
+            s.tasks.done(task.id)
+            await s.publish_tasks()
+            answer = take_updates(s)[0]["notes"][-1]
+            assert "Entered" in answer and "private-sample-527" not in answer
+
+    asyncio.run(run())
