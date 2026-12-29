@@ -67,7 +67,10 @@ async def check(binary):
                 first = await until("task.updated", title="fixture", state="done")
                 await send("text", text="second")
                 second = await until("task.updated", title="second", state="done")
-                assert first["task_id"] != second["task_id"]
+                await send("text", text="1. list first\n2. list second")
+                third = await until("task.updated", title="list first", state="done")
+                fourth = await until("task.updated", title="list second", state="done")
+                assert len({task["task_id"] for task in (first, second, third, fourth)}) == 4
                 await send("live", on=True)
                 prompt = await until("consent", live=True)
                 await send("consent", id=prompt["id"], allow=True)
