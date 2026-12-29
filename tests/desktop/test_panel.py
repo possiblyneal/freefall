@@ -1,0 +1,193 @@
+"""Exercise the real command panel with a synthetic client, without a portal."""
+
+import os
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QPalette, QColor
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+from freefall.desktop.panel import Panel
+from freefall.desktop.config import Preferences
+from freefall.desktop.runtime import Runtime
+
+
+@pytest.fixture
+def panel(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    p = Preferences(QSettings(str(tmp_path / "prefs.ini"), QSettings.IniFormat))
+    runtime = Runtime(app, p)
+    events = []
+    runtime.send = lambda kind, **args: events.append(dict(type=kind, **args)) or True
+    view = Panel(p, runtime, lambda: None, lambda: None, lambda: None)
+    view.present()
+    app.processEvents()
+    yield view, events
+    view.stop()
+    view.close()
+    view.activity.hide()
+    view.deleteLater()
+    app.processEvents()
+
+
+@pytest.mark.parametrize("dark", [False, True])
+def test_reopen_running_task(panel, dark):
+    view, sent = panel
+    palette = QPalette()
+    palette.setColor(QPalette.Window, QColor("black" if dark else "white"))
+    palette.setColor(QPalette.WindowText, QColor("white" if dark else "black"))
+    view.setPalette(palette)
+    view.receive(dict(type="ready", verified=True))
+    assert not view.mode_box.group.buttons()[2].isEnabled()
+    QTest.keyClicks(view.ask, "Open Kate")
+    QTest.keyClick(view.ask, Qt.Key_Return)
+    assert sent == [dict(type="text", text="Open Kate")]
+    assert view.activity.isVisible()
+    view.receive(dict(type="task.updated", data=dict(task_id=1, title="Open Kate", state="active")))
+    QTest.keyClick(view.ask, Qt.Key_Escape)
+    assert not view.isVisible()
+    view.receive(dict(type="computer.label.updated", data=dict(label="Working", detail="Reading buttons")))
+    view.receive(dict(type="open"))
+    QApplication.processEvents()
+    assert view.isVisible() and len(sent) == 1
+    assert view.title.text() == "Open Kate" and "Reading buttons" in view.steps.text()
+    assert view.status.palette().windowText().color() == palette.windowText().color()
+    QTest.keyClick(view.ask, Qt.Key_Tab)
+    assert not view.ask.hasFocus()
+    view.receive(dict(type="task.updated", data=dict(task_id="1", title="Open Kate", state="done")))
+    assert not view.current and len(view.tasks) == 1
+    view.stop()
+    assert sent[-1]["type"] == "cancel"
+
+
+def test_stop_revokes_consent_and_clears_pending(panel):
+    view, sent = panel
+    view.state("Connecting")
+    view.ask.setText("queued")
+    view.submit()
+    view.receive(dict(type="consent", message="Provider has changed"))
+    view.stop()
+    view.receive(dict(type="ready"))
+    assert sent == [dict(type="consent", allow=False), dict(type="cancel")]
+
+
+def test_partial_is_never_actionable(panel):
+    view, sent = panel
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="say.partial", data=dict(text="draft")))
+    assert not view.insert_button.isVisible()
+    view.receive(dict(type="say.partial", data=dict(text="", withdrawn=True)))
+    assert not view.answer.isVisible()
+    view.receive(dict(type="say", data=dict(text="<plain>")))
+    assert view.text.text() == "<plain>" and view.insert_button.isVisible()
+    view.receive(dict(type="error", message="No connection"))
+    assert view.text.text() == "No connection" and not view.insert_button.isVisible()
+
+
+def test_overlay_has_guard_identity_and_never_takes_focus(panel):
+    view, sent = panel
+    assert view.activity.windowTitle() == "Freefall Controls"
+    assert view.activity.windowFlags() & Qt.WindowDoesNotAcceptFocus
+    assert view.activity.testAttribute(Qt.WA_ShowWithoutActivating)
+
+
+def test_local_voice_and_reconnect(panel):
+    view, sent = panel
+    view.receive(dict(type="ready", voice_local=True, missing_key_env="OPENAI_API_KEY"))
+    assert not view.live.isEnabled()
+    assert "OPENAI_API_KEY" in view.message.text()
+    view.receive(dict(type="reconnecting", message="Trying again"))
+    assert not view.connected
+    view.receive(dict(type="reconnected", message="Connected"))
+    assert view.connected
+
+
+def test_report_excludes_task_and_screen_text(panel, monkeypatch):
+    view, _ = panel
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="task.updated", data=dict(task_id=2, title="Private request", state="active")))
+    view.receive(dict(type="error", message="Personal error"))
+    assert view.report_button.isVisible()
+    copied = []
+    monkeypatch.setattr(view, "copy_text", copied.append)
+    view.report_button.click()
+    (report,) = copied
+    assert "Private request" not in report and "Personal error" not in report
+    assert "Last task steps: 0" in report
+
+
+def test_confirmation_identity_pause_and_disconnect(panel, monkeypatch):
+    from freefall.desktop import panel as ui
+    from PySide6.QtWidgets import QWidget
+
+    class Pill(QWidget):
+        def __init__(self, request, summary, countdown, reply, limit):
+            super().__init__()
+            self.reply = reply
+            self.limit = limit
+            self.request = request
+
+        def cancel(self):
+            self.reply(self.request, False)
+
+    view, sent = panel
+    monkeypatch.setattr(ui, "ConfirmPill", Pill)
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="confirm", id="a", message="First", countdown_s=10))
+    first = view.activity.pill
+    assert first.limit == 3
+    view.receive(dict(type="confirm", id="b", message="Next", countdown_s=10))
+    first.reply("a", True)
+    view.receive(dict(type="confirm_closed", id="a"))
+    assert view.activity.request == "b"
+    view.receive(dict(type="capture_hold", message="Paused for privacy"))
+    assert view.status.text() == "Paused" and not view.activity.pill
+    assert [(e["id"], e["allow"]) for e in sent] == [("a", False), ("b", False)]
+    view.receive(dict(type="capture_hold", message=None))
+    assert view.status.text() == "Ready"
+    view.receive(dict(type="live.state", data=dict(on=True)))
+    view.receive(dict(type="reconnecting", message="Lost connection"))
+    assert not view.live.isChecked() and not view.mic.isChecked()
+
+
+def test_single_session_tray_and_provider_consent(monkeypatch, tmp_path):
+    from PySide6.QtWidgets import QMessageBox, QSystemTrayIcon
+    from freefall.desktop import __main__ as shell
+
+    app = QApplication.instance() or QApplication([])
+    prefs = Preferences(QSettings(str(tmp_path / "desktop.ini"), QSettings.IniFormat))
+    prefs.set("drive_step", True)
+    monkeypatch.setattr(shell, "Preferences", lambda: prefs)
+    monkeypatch.setattr(shell.Job, "start", lambda _: None)
+    launches = []
+    monkeypatch.setattr(shell.Runtime, "launch", lambda _: launches.append(prefs["provider"]))
+    prompts = []
+
+    def prompt(box):
+        prompts.append(box.informativeText())
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", prompt)
+    monkeypatch.setattr(
+        QMessageBox, "clickedButton", lambda box: next(b for b in box.buttons() if b.text() == "I understand")
+    )
+    desktop = shell.Desktop(app)
+    desktop.initial(None)
+    assert launches == ["fake"]
+    desktop.panel.receive(dict(type="ready"))
+    desktop.panel.ask.setText("An unfinished request")
+    desktop.panel.hide()
+    desktop.activate(QSystemTrayIcon.Trigger)
+    assert desktop.panel.ask.text() == "An unfinished request"
+    assert launches == ["fake"]
+    desktop.settings.provider("anthropic")
+    desktop.connect()
+    assert len(prompts) == 2 and "Anthropic" in prompts[-1]
+    assert launches == ["fake", "anthropic"]
+    desktop.close()
+    desktop.panel.hide()
+    desktop.settings.hide()
+    app.aboutToQuit.disconnect(desktop.close)
+    app.processEvents()

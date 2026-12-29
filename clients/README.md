@@ -45,6 +45,8 @@ commands and stops.
 
 ## Linux client
 
+For the native Plasma tray, command box and Settings, see [Freefall for Debian Plasma](linux/DESKTOP.md).
+
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
                [--max-width N]

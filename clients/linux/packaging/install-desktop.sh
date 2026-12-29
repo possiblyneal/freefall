@@ -1,0 +1,37 @@
+#!/bin/sh
+# Install the tray and its matching client together. No system-wide changes.
+set -eu
+cd "$(dirname "$0")/../../.." || exit 1
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+prefix=$data/freefall/desktop
+cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
+# Prefer the distribution Qt build so that Plasma's platform theme, style
+# and Wayland plugins have the same ABI as the application.
+if /usr/bin/python3 -I -c 'from PySide6 import QtWidgets, QtNetwork' 2>/dev/null; then
+    /usr/bin/python3 -m venv --system-site-packages "$prefix"
+    extra=local-stt
+else
+    python3 -m venv "$prefix"
+    extra=desktop,local-stt
+fi
+"$prefix/bin/python" -m pip install ".[$extra]"
+install -m755 "${CARGO_TARGET_DIR:-clients/target}/release/freefall-linux" "$prefix/bin/"
+"$prefix/bin/python" -I -c 'from PIL import Image
+import sys
+img = Image.open("app/Resources/AppIcon.icns")
+img.thumbnail((256,256))
+img.save(sys.prefix+"/icon.png")'
+for root in "$prefix/share" "$data"; do
+    install -Dm644 "$prefix/icon.png" "$root/icons/hicolor/256x256/apps/ai.freefall.app.png"
+    dest=$root/applications/ai.freefall.app.desktop
+    install -Dm644 clients/linux/packaging/ai.freefall.app.desktop "$dest"
+    "$prefix/bin/python" -I - "$dest" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+exe = str(Path(sys.prefix)/"bin/python")
+if any(c in exe for c in '"`$\\%\n'):
+    raise SystemExit("Unsupported character in desktop installation directory")
+path.write_text(path.read_text().replace("Exec=freefall-desktop", f'Exec="{exe}" -I -m freefall.desktop'))
+PY
+done
