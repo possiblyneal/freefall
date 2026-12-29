@@ -62,8 +62,8 @@ Indent list entries under a task ending in a colon to keep them in its text.
 
 The client waits for the queued tasks to finish. A stopped item makes
 the run fail even when you ask it to keep going after a failure.
-The client prints a planner’s final note as `answer` when it differs
-from what the task already said.
+For completed tasks, the client prints the planner’s final note as
+`answer` when it differs from what the task already said.
 
 ### Dry runs and planner keys
 
