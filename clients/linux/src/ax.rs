@@ -8,7 +8,8 @@ use freefall_client_core::protocol::AxElement;
 
 use crate::atspi::{self, Listed, Source};
 
-pub const INSERT_UNAVAILABLE: &str = "atspi_insert_unavailable: this control cannot accept text through AT-SPI. Enter it manually.";
+pub const INSERT_UNAVAILABLE: &str =
+    "atspi_insert_unavailable: this control cannot accept text through AT-SPI. Enter it manually.";
 
 pub struct AtspiAx<S: Source> {
     pub src: S,

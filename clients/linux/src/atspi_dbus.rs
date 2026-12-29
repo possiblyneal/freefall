@@ -323,11 +323,15 @@ mod tests {
 
     #[zbus::interface(name = "org.a11y.atspi.EditableText")]
     impl Field {
-        fn insert_text(&self, _position: i32, text: &str, _length: i32) -> zbus::fdo::Result<bool> {
+        async fn insert_text(&self, _position: i32, text: &str, _length: i32) -> zbus::fdo::Result<bool> {
             match text {
                 "supported" => {
                     self.0.lock().unwrap().push_str(text);
                     Ok(true)
+                }
+                "silent" => {
+                    self.0.lock().unwrap().push_str(text);
+                    std::future::pending().await
                 }
                 "noop" => Ok(true),
                 "refused" => Ok(false),
@@ -335,6 +339,28 @@ mod tests {
                 _ => Err(zbus::fdo::Error::Failed("unknown outcome".into())),
             }
         }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn a_silent_insert_is_unconfirmed_and_never_repeated() {
+        let bus = crate::test_bus::TestBus::start();
+        let app = bus.connect();
+        let widget = Field::default();
+        app.object_server().at("/field", widget.clone()).unwrap();
+        app.object_server().at("/field", Text(widget.clone())).unwrap();
+        let field = ObjRef {
+            bus: app.unique_name().unwrap().to_string(),
+            path: "/field".into(),
+        };
+        let conn = crate::bus::connect(bus.connection(), CALL_TIMEOUT).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(DbusSource { conn }.insert_text(&field, "silent"));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(6)).expect("InsertText stalled");
+        assert!(result.unwrap_err().contains("could not confirm"));
+        assert_eq!(*widget.0.lock().unwrap(), "silent");
     }
 
     #[test]
