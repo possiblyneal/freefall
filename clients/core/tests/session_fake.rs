@@ -2039,3 +2039,22 @@ fn takeover_between_approval_and_working_consumes_the_decision() {
     assert_eq!(command(&mut brain, &mut c, cmds)[0]["ok"], false);
     assert!(h.posted.borrow().is_empty());
 }
+
+#[test]
+fn desktop_resume_rejects_a_late_click_based_on_a_cancelled_frame() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    c.user_stop().unwrap();
+    brain.expect("computer.input.nack");
+    c.resume_input();
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    let delayed = json!([{"cmd_id":"old","mode":"drive","line":"click 15 15","frame_seq":1}]);
+    assert_eq!(command(&mut brain, &mut c, delayed)[0]["ok"], false);
+    assert!(h.posted.borrow().is_empty());
+    let fresh = json!([{"cmd_id":"new","mode":"drive","line":"click 15 15","frame_seq":2}]);
+    assert_eq!(command(&mut brain, &mut c, fresh)[0]["ok"], true);
+}

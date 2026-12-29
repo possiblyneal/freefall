@@ -1459,6 +1459,15 @@ impl<T: Transport> Client<T> {
     }
 
     fn interrupt(&mut self, scope: NackScope) -> Result<(), String> {
+        if self.interactive && matches!(scope, NackScope::Escape) {
+            // A command already on the wire may arrive after the user
+            // resumes. Only frames from after this stop may authorize it.
+            self.frames.clear();
+            self.frame_focus.clear();
+            self.tables.clear();
+            self.reported_focus = None;
+            self.last_table_context = None;
+        }
         let released = self.release_input();
         self.cancel_confirmation()?;
         self.wake = None;
