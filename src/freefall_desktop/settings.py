@@ -173,6 +173,7 @@ class Settings(QWidget):
         self.column.addWidget(box)
         form = QFormLayout(box)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         return form
 
     def set(self, key, value, reload=False):

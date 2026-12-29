@@ -110,6 +110,24 @@ def test_settings_pages(prefs):
     settings.close()
 
 
+@pytest.mark.parametrize("page", ["Voice", "Shortcuts"])
+def test_form_instructions_fit_their_field(prefs, page):
+    from PySide6.QtWidgets import QLabel
+
+    app = QApplication.instance() or QApplication([])
+    settings = Settings(prefs, lambda: None, lambda: None)
+    settings.open_page(page)
+    try:
+        for width in (700, 850):
+            settings.resize(width, 520)
+            app.processEvents()
+            for field in settings.findChildren(QLabel):
+                if field.isVisible() and field.wordWrap():
+                    assert field.height() >= field.heightForWidth(field.width()), field.text()
+    finally:
+        settings.close()
+
+
 def test_microphone_default_is_chosen_at_startup(prefs):
     from PySide6.QtWidgets import QComboBox, QLabel
 
