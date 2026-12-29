@@ -105,6 +105,8 @@ class Panel(QWidget):
         self.pending = []
         self.tasks = {}
         self.session = 0
+        self.connection = 0
+        self.reconnecting = False
         self.current = None
         self.consent = None
         self.history = QListWidget()
@@ -138,7 +140,8 @@ class Panel(QWidget):
         layout.addWidget(row(self.mic, self.ask))
         self.hint = label()
         layout.addWidget(row(self.hint, None, label("Instant: “scroll down”")))
-        self.bound_talk = ""
+        self.bound_talk = None
+        self.assignments = ""
         self.shortcut = label()
         self.shortcut.hide()
         layout.addWidget(self.shortcut)
@@ -204,10 +207,13 @@ class Panel(QWidget):
 
     def refresh(self):
         p = self.p
-        self.hint.setText(f"Hold {self.bound_talk or display(p['talk_shortcut'])} to talk from any app")
-        self.live.setEnabled(self.connected and not (p.voice_local or self.local_voice))
-        self.mic.setEnabled(self.connected)
-        self.ask.setEnabled(not self.pending)
+        talk = display(p["talk_shortcut"]) if self.bound_talk is None else self.bound_talk
+        self.hint.setText(f"Hold {talk} to talk from any app" if talk else "Talk shortcut unavailable")
+        enabled = self.connected and not self.held
+        self.live.setEnabled(enabled and not (p.voice_local or self.local_voice))
+        self.mic.setEnabled(enabled)
+        self.insert_button.setEnabled(enabled)
+        self.ask.setEnabled(not self.pending and not self.held)
         for mode, b in zip(MODES, self.mode_box.group.buttons()):
             b.setEnabled(mode != "drive" or (p["drive_consent"] and ConfirmPill is not None))
             b.setToolTip(
@@ -311,7 +317,7 @@ class Panel(QWidget):
         generation = self.session
 
         def send():
-            if generation == self.session and self.connected and not self.isVisible():
+            if generation == self.session and self.connected and not self.held and not self.isVisible():
                 self.runtime.send("insert", text=text)
                 self.copy_note.setText("Inserting")
 
@@ -322,7 +328,7 @@ class Panel(QWidget):
 
     def submit(self):
         text = self.ask.text().strip()
-        if not text or self.pending:
+        if not text or self.pending or self.held:
             return
         if self.p.mode == "drive":
             self.hide()
@@ -345,7 +351,8 @@ class Panel(QWidget):
             self.consent.reject()
         self.session += 1
         self.answer.hide()
-        self.held = False
+        if not self.connected:
+            self.held = False
         self.pending.clear()
         self.ask.setEnabled(True)
         self.live.setChecked(False)
@@ -357,6 +364,7 @@ class Panel(QWidget):
         self.current = None
         self.update_tasks()
         self.state("Ready" if self.connected else "Not connected")
+        self.refresh()
 
     def state(self, status):
         if self.held:
@@ -399,7 +407,7 @@ class Panel(QWidget):
             self.tick()
 
     def task(self, data):
-        key = (self.session, str(data["task_id"]))
+        key = (self.connection, str(data["task_id"]))
         t = self.tasks.setdefault(key, dict(start=monotonic(), steps=[]))
         t.update(title=redact(data["title"]), state=data["state"])
         if t["state"] == "active":
@@ -425,6 +433,9 @@ class Panel(QWidget):
                 self.consent.reject()
             worker = self.runtime.generation
             identity = event.get("id")
+            if not isinstance(identity, str) or not identity or not message:
+                self.runtime.fail("The Linux client returned an invalid sharing disclosure.")
+                return
             dialog = self.consent = QDialog(self)
             dialog.setWindowTitle("Before Freefall starts")
             layout = QVBoxLayout(dialog)
@@ -448,7 +459,10 @@ class Panel(QWidget):
             dialog.finished.connect(answer)
             dialog.open()
         elif kind in ("ready", "reconnected"):
+            if not self.connected:
+                self.connection += 1
             self.connected = True
+            self.reconnecting = False
             self.local_voice = data.get("voice_local", self.local_voice)
             if data.get("missing_key_env"):
                 message += " Missing key: " + str(data["missing_key_env"]) + ". Open Settings > Models."
@@ -467,9 +481,14 @@ class Panel(QWidget):
         elif kind in ("stopped", "failure", "reconnecting"):
             self.connected = False
             if kind != "reconnecting":
-                self.bound_talk = ""
+                self.bound_talk = None
+                self.assignments = ""
                 self.shortcut.hide()
-            self.reset_task()
+            if kind != "reconnecting" or not self.reconnecting:
+                self.reset_task()
+            elif self.consent:
+                self.consent.reject()
+            self.reconnecting = kind == "reconnecting"
             self.state("Connecting" if kind == "reconnecting" else "Not reachable")
             self.message.setText(message)
             self.retry_button.setVisible(kind != "reconnecting")
@@ -484,6 +503,13 @@ class Panel(QWidget):
         elif kind == "capture_hold":
             self.activity.cancel()
             self.held = bool(message)
+            if self.held:
+                self.session += 1
+                self.pending.clear()
+                self.mic.setChecked(False)
+                self.live.setChecked(False)
+                self.detail.setText("Talk while it watches and acts")
+            self.refresh()
             self.message.setText(message or "")
             self.state("Working" if self.current else "Ready")
         elif kind == "confirm":
@@ -545,14 +571,13 @@ class Panel(QWidget):
                 data.get("error") or ("Listening and watching" if data["on"] else "Talk while it watches and acts")
             )
         elif kind == "shortcut_error":
-            self.shortcut.setText(message)
+            self.shortcut.setText("\n".join(filter(None, (self.assignments, message))))
             self.shortcut.show()
         elif kind == "shortcuts":
             self.bound_talk = data.get("talk") or ""
-            self.shortcut.setText(
-                "   ".join(
-                    f"{name}: {data[key]}" for key, name in (("open", "Open"), ("stop", "Stop")) if data.get(key)
-                )
+            self.assignments = "   ".join(
+                f"{name}: {data[key]}" for key, name in (("open", "Open"), ("stop", "Stop")) if data.get(key)
             )
+            self.shortcut.setText(self.assignments)
             self.shortcut.setVisible(bool(self.shortcut.text()))
             self.refresh()

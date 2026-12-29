@@ -67,10 +67,10 @@ def test_stop_revokes_consent_and_clears_pending(panel):
     view.state("Connecting")
     view.ask.setText("queued")
     view.submit()
-    view.receive(dict(type="consent", message="Provider has changed"))
+    view.receive(dict(type="consent", id="prompt", message="Provider has changed"))
     view.stop()
     view.receive(dict(type="ready"))
-    assert sent == [dict(type="consent", id=None, allow=False), dict(type="cancel")]
+    assert sent == [dict(type="consent", id="prompt", allow=False), dict(type="cancel")]
 
 
 def test_partial_is_never_actionable(panel):
@@ -342,3 +342,68 @@ def test_superseded_consent_cannot_approve_new_recipient(panel):
     view.runtime.generation += 1
     view.consent.accept()
     assert sent[-1]["id"] == "two"
+
+
+def test_capture_hold_preserves_draft_and_disables_requests(panel):
+    view, sent = panel
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="say", data=dict(text="answer")))
+    view.ask.setText("my request")
+    view.receive(dict(type="capture_hold", message="Paused for privacy"))
+    view.submit()
+    view.mic.click()
+    view.live.click()
+    assert not sent and not view.insert_button.isEnabled()
+    assert view.ask.text() == "my request" and not view.mic.isChecked() and not view.live.isChecked()
+    view.receive(dict(type="capture_hold", message=None))
+    assert view.insert_button.isEnabled() and view.mic.isEnabled() and view.live.isEnabled()
+    view.submit()
+    assert sent == [dict(type="text", text="my request")]
+
+
+def test_multiple_retries_keep_new_request_once(panel):
+    view, sent = panel
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="reconnecting", message="First retry"))
+    view.ask.setText("new request")
+    view.submit()
+    view.receive(dict(type="reconnecting", message="Second retry"))
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="reconnected"))
+    assert sent == [dict(type="text", text="new request")]
+
+
+def test_stop_ack_and_final_task_update_share_history(panel):
+    view, _ = panel
+
+    def update(state):
+        view.receive(dict(type="task.updated", data=dict(task_id=1, title="one", state=state)))
+
+    view.receive(dict(type="ready"))
+    update("active")
+    view.stop()
+    view.receive(dict(type="cancelled"))
+    update("stopped")
+    assert len(view.tasks) == 1
+    view.receive(dict(type="reconnecting"))
+    view.receive(dict(type="ready"))
+    update("active")
+    assert len(view.tasks) == 2
+
+
+def test_unbound_talk_does_not_erase_other_bindings(panel):
+    view, _ = panel
+    view.receive(dict(type="shortcuts", talk="", open="Meta+O", stop="Meta+S"))
+    view.receive(dict(type="shortcut_error", message="Talk is unavailable"))
+    assert "Hold" not in view.hint.text()
+    assert "Meta+O" in view.shortcut.text() and "Meta+S" in view.shortcut.text()
+    view.p.select("ollama")
+    view.refresh()
+    assert "Private" in view.note.text()
+
+
+def test_missing_disclosure_id_cannot_authorize(panel):
+    view, sent = panel
+    view.receive(dict(type="consent", message="Unknown"))
+    assert not view.consent and sent == [dict(type="stop")]
+    assert "disclosure" in view.message.text()

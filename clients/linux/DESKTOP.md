@@ -61,7 +61,7 @@ voice, the WebSocket, approval enforcement and all automation including
 
 With the desktop extra and pytest installed, run
 `QT_QPA_PLATFORM=offscreen pytest tests/desktop tests/test_linux_opener.py`.
-Repeat on Wayland with `QT_SCALE_FACTOR=1.5`. The panel tests simulate
+Repeat with `QT_QPA_PLATFORM=wayland QT_SCALE_FACTOR=1.5` on Wayland. The panel tests simulate
 client events, palette changes and keyboard input. On a Plasma machine,
 check tray activation, launcher re-entry, shortcut assignments, portal
 permissions and the visibility of Stop before testing Drive. Use only
