@@ -115,8 +115,9 @@ impl Desktop {
 
     fn ready(&mut self, local: bool) -> Brain {
         let brain = self.connect(local, true);
-        assert_eq!(self.events.recv_timeout(LIMIT).unwrap()["type"], "consent");
-        self.send(json!({"type":"consent","allow":true}));
+        let prompt = self.events.recv_timeout(LIMIT).unwrap();
+        assert_eq!(prompt["type"], "consent");
+        self.send(json!({"type":"consent","id":prompt["id"],"allow":true}));
         assert_eq!(self.event("ready")["verified"], true);
         brain
     }
@@ -196,8 +197,9 @@ fn live_needs_new_consent_and_ack_and_stop_does_not_submit_audio() {
     let mut d = Desktop::new();
     let mut b = d.ready(false);
     d.send(json!({"type":"live","on":true}));
-    assert_eq!(d.event("consent")["live"], true);
-    d.send(json!({"type":"consent","allow":true}));
+    let prompt = d.event("consent");
+    assert_eq!(prompt["live"], true);
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":true}));
     assert_eq!(
         b.expect("live.start"),
         json!({"provider":"gemini-live:gemini-live-1","speak":false})
@@ -285,8 +287,8 @@ fn a_provider_drop_discards_live_audio_before_the_next_press() {
     let mut d = Desktop::new();
     let mut b = d.ready(false);
     d.send(json!({"type":"live","on":true}));
-    d.event("consent");
-    d.send(json!({"type":"consent","allow":true}));
+    let prompt = d.event("consent");
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":true}));
     b.expect("live.start");
     b.say("live.state", json!({"on":true,"audio_rate":24000}));
     b.expect("audio");
@@ -347,9 +349,9 @@ fn repeated_down_and_up_submit_only_once_per_hold() {
 fn consent_refusal_drops_queued_text_and_sends_no_frames() {
     let mut d = Desktop::new();
     let mut b = d.connect(false, true);
-    d.event("consent");
+    let prompt = d.event("consent");
     d.send(json!({"type":"text","text":"queued"}));
-    d.send(json!({"type":"consent","allow":false}));
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":false}));
     d.event("stopped");
     assert!(b.0.read().is_err());
 }
@@ -359,8 +361,8 @@ fn live_disconnect_requires_new_disclosure_and_never_reopens_streams() {
     let mut d = Desktop::new();
     let mut b = d.ready(false);
     d.send(json!({"type":"live","on":true}));
-    d.event("consent");
-    d.send(json!({"type":"consent","allow":true}));
+    let prompt = d.event("consent");
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":true}));
     b.expect("live.start");
     b.say("live.state", json!({"on":true}));
     b.expect("audio");
@@ -369,8 +371,9 @@ fn live_disconnect_requires_new_disclosure_and_never_reopens_streams() {
     d.event("reconnecting");
     d.send(json!({"type":"text","text":"pending"}));
     let mut b = d.connect_provider(false, true, "openai");
-    assert!(d.event("consent")["message"].as_str().unwrap().contains("OpenAI"));
-    d.send(json!({"type":"consent","allow":false}));
+    let prompt = d.event("consent");
+    assert!(prompt["message"].as_str().unwrap().contains("OpenAI"));
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":false}));
     d.event("stopped");
     assert!(b.0.read().is_err());
 }
@@ -384,8 +387,8 @@ fn missing_or_denied_microphone_never_dispatches() {
         assert_eq!(d.event("error")["message"], "Microphone unavailable");
         d.send(json!({"type":"ptt","down":false}));
         d.send(json!({"type":"live","on":true}));
-        d.event("consent");
-        d.send(json!({"type":"consent","allow":true}));
+        let prompt = d.event("consent");
+        d.send(json!({"type":"consent","id":prompt["id"],"allow":true}));
         assert_eq!(d.event("error")["message"], "Microphone unavailable");
         d.send(json!({"type":"stop"}));
         b.expect("computer.input.nack");
@@ -425,8 +428,8 @@ fn microphone_loss_during_talk_and_live_releases_without_a_task() {
     b.expect("computer.input.nack");
     d.send(json!({"type":"ptt","down":false}));
     d.send(json!({"type":"live","on":true}));
-    d.event("consent");
-    d.send(json!({"type":"consent","allow":true}));
+    let prompt = d.event("consent");
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":true}));
     b.expect("live.start");
     b.say("live.state", json!({"on":true}));
     b.expect("live.stop");
@@ -440,8 +443,8 @@ fn late_or_wrong_live_ack_never_reopens_a_microphone() {
     let mut d = Desktop::new();
     let mut b = d.ready(false);
     d.send(json!({"type":"live","on":true}));
-    d.event("consent");
-    d.send(json!({"type":"consent","allow":true}));
+    let prompt = d.event("consent");
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":true}));
     b.expect("live.start");
     b.say("live.state", json!({"on":true,"audio_rate":16000}));
     b.expect("live.stop");
@@ -485,8 +488,8 @@ fn declined_live_disclosure_resets_switch_without_sending_audio() {
     let mut d = Desktop::new();
     let mut b = d.ready(false);
     d.send(json!({"type":"live","on":true}));
-    d.event("consent");
-    d.send(json!({"type":"consent","allow":false}));
+    let prompt = d.event("consent");
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":false}));
     assert_eq!(d.event("live.state")["data"]["on"], false);
     d.send(json!({"type":"text","text":"ok"}));
     b.expect("input.text.append");
@@ -511,4 +514,45 @@ fn insert_is_one_safe_line_and_reports_the_command_result() {
     assert_eq!(d.event("inserted"), json!({"type":"inserted","ok":true,"dry_run":true}));
     d.send(json!({"type":"stop"}));
     d.event("stopped");
+}
+
+#[test]
+fn quick_live_restart_waits_for_the_old_provider_to_finish() {
+    let mut d = Desktop::new();
+    let mut b = d.ready(false);
+    d.send(json!({"type":"live","on":true}));
+    let prompt = d.event("consent");
+    d.send(json!({"type":"consent","id":prompt["id"],"allow":true}));
+    b.expect("live.start");
+    b.say("live.state", json!({"on":true}));
+    b.expect("audio");
+    d.send(json!({"type":"live","on":false}));
+    d.send(json!({"type":"live","on":true}));
+    b.expect("live.stop");
+    b.expect("computer.input.nack");
+    // Screen sharing stays active, but a new Live start must wait.
+    b.expect("screen");
+    b.say("live.state", json!({"on":false}));
+    b.expect("live.start");
+    b.say("live.state", json!({"on":true}));
+    b.expect("audio");
+    d.send(json!({"type":"stop"}));
+    d.event("stopped");
+}
+
+#[test]
+fn stale_live_consent_cannot_approve_new_screen_recipients() {
+    let mut d = Desktop::new();
+    let b = d.ready(false);
+    d.send(json!({"type":"live","on":true}));
+    let old = d.event("consent");
+    drop(b);
+    d.event("reconnecting");
+    let mut b = d.connect_provider(false, true, "openai");
+    let new = d.event("consent");
+    assert_ne!(old["id"], new["id"]);
+    d.send(json!({"type":"consent","id":old["id"],"allow":true}));
+    d.send(json!({"type":"consent","id":new["id"],"allow":false}));
+    d.event("stopped");
+    assert!(b.0.read().is_err());
 }

@@ -156,15 +156,16 @@ impl Runtime {
             .as_ref()
             .is_some_and(|old| recipients.iter().all(|r| old.contains(r)))
         {
+            let prompt = owner::random_hex()?;
             let asked = Instant::now();
-            emit(json!({"type":"consent","message":message,"recipients":recipients}));
+            emit(json!({"type":"consent","id":prompt,"message":message,"recipients":recipients}));
             loop {
                 if c.poll_user()? == Decision::KillAll {
                     return Ok(());
                 }
                 if let Ok((when, cmd)) = self.rx.try_recv() {
                     match cmd {
-                        Command::Consent { allow } if when >= asked => {
+                        Command::Consent { id, allow } if id == prompt && when >= asked => {
                             if !allow {
                                 return Ok(());
                             }
@@ -273,7 +274,7 @@ impl Runtime {
             if self.stopping.load(Ordering::Acquire) > 0 {
                 continue;
             }
-            self.voice.tick(c)?;
+            self.voice.tick(c, &self.settings, self.fake)?;
             self.halted = c.stopped();
             if frame.elapsed() >= Duration::from_millis(250) && !c.stopped() {
                 frame = Instant::now();
@@ -317,7 +318,7 @@ impl Runtime {
         }
         if self.hold.as_deref() != c.capture_hold() {
             if self.hold.is_none() && self.ready.is_some() {
-                self.voice.discard(false);
+                self.voice.interrupted();
                 voice::live_off();
                 self.insert = None;
                 c.pause_work()?;
@@ -333,7 +334,7 @@ impl Runtime {
     fn cancel(&mut self, c: &mut Session) -> Result<(), String> {
         self.halted = true;
         self.insert = None;
-        self.voice.discard(false);
+        self.voice.interrupted();
         if !c.stopped() {
             c.user_stop()?;
         }
@@ -405,16 +406,24 @@ impl Runtime {
             }
             Command::Live { on: false } => self.voice.end_live(c)?,
             Command::Live { on: true } => {
-                if self
-                    .voice
-                    .request_live(&self.settings, created, self.accepted.as_ref().unwrap())
-                {
+                if self.voice.request_live(
+                    &self.settings,
+                    created,
+                    self.accepted.as_ref().unwrap(),
+                    owner::random_hex()?,
+                ) {
                     Session::reset_input_interrupt();
                     self.voice.pressed = when;
                     self.voice.start_live(c, &self.settings, self.fake)?;
                 }
             }
-            Command::Consent { allow } if self.voice.pending.is_some_and(|asked| when >= asked) => {
+            Command::Consent { id, allow }
+                if self
+                    .voice
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(asked, prompt)| when >= *asked && id == *prompt) =>
+            {
                 self.voice.pending = None;
                 if allow {
                     let (_, company) = voice::provider(self.settings.live_provider.as_deref());

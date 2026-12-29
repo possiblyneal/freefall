@@ -16,7 +16,7 @@ Use one JSON object per line. Send `start` once with `mode` and a nullable `priv
 
 | Panel sends | Worker behavior |
 | --- | --- |
-| `consent` with `allow` | Answer the active disclosure. The first screen frame waits for acceptance. A new Live recipient requires acceptance before recording. |
+| `consent` with `id` and `allow` | Echo the active disclosure’s ID. Each prompt has its own ID so a delayed answer cannot authorize another recipient. The first screen frame waits for acceptance. A new Live recipient requires acceptance before recording. |
 | `text` or `insert` with `text` | Submit a request or insert an answer through the brain's normal safety gate. |
 | `ptt` with `down` | Hold to talk. Release once to transcribe. Optionally include a verified `pointer` with `x` and `y` on release. Wayland global shortcuts supply no pointer. |
 | `live` with `on` | Start or stop continuous voice. Audio waits for the brain's Live acknowledgement. The brain interprets speech, interruption and spoken stop. Replies use text. |

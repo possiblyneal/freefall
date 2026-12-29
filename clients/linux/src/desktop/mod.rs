@@ -47,6 +47,7 @@ struct Settings {
 enum Command {
     Start(Settings),
     Consent {
+        id: String,
         allow: bool,
     },
     Confirm {

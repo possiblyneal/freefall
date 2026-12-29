@@ -54,8 +54,8 @@ async def check(binary):
 
             try:
                 await send("start", mode="dry-run")
-                await until("consent")
-                await send("consent", allow=True)
+                prompt = await until("consent")
+                await send("consent", id=prompt["id"], allow=True)
                 await until("ready", verified=True)
                 (session,) = hub.sessions
                 await send("ptt", down=True)
@@ -69,8 +69,8 @@ async def check(binary):
                 second = await until("task.updated", title="second", state="done")
                 assert first["task_id"] != second["task_id"]
                 await send("live", on=True)
-                await until("consent", live=True)
-                await send("consent", allow=True)
+                prompt = await until("consent", live=True)
+                await send("consent", id=prompt["id"], allow=True)
                 await until("live.state", on=True)
                 async with asyncio.timeout(5):
                     while not (session.live.metrics.audio_s and backend.frames_sent):

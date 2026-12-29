@@ -17,7 +17,10 @@ pub struct Voice {
     recording: Option<Recording>,
     seq: u32,
     live_ran: bool,
-    pub pending: Option<Instant>,
+    pub pending: Option<(Instant, String)>,
+    // live.state carries no attempt ID. Do not overlap two attempts.
+    ending: Option<Instant>,
+    restart: Option<Instant>,
     pub gate: audio::Gate,
     pub pressed: Instant,
 }
@@ -37,6 +40,8 @@ impl Voice {
             seq: 0,
             live_ran: false,
             pending: None,
+            ending: None,
+            restart: None,
             gate,
             pressed: Instant::now(),
         }
@@ -101,7 +106,7 @@ impl Voice {
                 return Ok(());
             }
             if !sent? {
-                c.user_stop()?;
+                c.pause_work()?;
                 error(audio::UNAVAILABLE);
                 return Ok(());
             }
@@ -111,7 +116,13 @@ impl Voice {
         Ok(())
     }
 
-    pub fn request_live(&mut self, settings: &Settings, created: &SessionCreated, accepted: &[String]) -> bool {
+    pub fn request_live(
+        &mut self,
+        settings: &Settings,
+        created: &SessionCreated,
+        accepted: &[String],
+        id: String,
+    ) -> bool {
         if self.live() || self.pending.is_some() {
             return false;
         }
@@ -129,9 +140,9 @@ impl Voice {
         }
         let (_, company) = provider(settings.live_provider.as_deref());
         if !accepted.iter().any(|s| s == company) {
-            self.pending = Some(Instant::now());
+            self.pending = Some((Instant::now(), id.clone()));
             emit(
-                json!({"type":"consent","live":true,"message":format!("Live streams your voice and screen to {company}.")}),
+                json!({"type":"consent","id":id,"live":true,"message":format!("Live streams your voice and screen to {company}.")}),
             );
             return false;
         }
@@ -140,6 +151,10 @@ impl Voice {
 
     pub fn start_live(&mut self, c: &mut Session, settings: &Settings, fake: bool) -> Result<(), String> {
         self.pending = None;
+        if self.ending.is_some() {
+            self.restart = Some(self.pressed);
+            return Ok(());
+        }
         self.release(c, None)?;
         if self.open(settings, fake, true) {
             self.live_ran = false;
@@ -154,27 +169,39 @@ impl Voice {
     pub fn binding_changed(&mut self, c: &mut Session) -> Result<(), String> {
         if self.recording.is_some() && !self.live() {
             self.discard(false);
-            c.user_stop()?;
+            c.pause_work()?;
         }
         Ok(())
     }
 
     pub fn end_live(&mut self, c: &mut Session) -> Result<(), String> {
         self.pending = None;
+        self.restart = None;
         if self.live() {
-            self.discard(false);
+            self.interrupted();
             live_off();
             c.stop_live()?;
             // The provider may already have closed before our stop arrived.
             // In that case the brain is buffering in-flight PCM for Talk.
             if self.live_ran {
-                c.user_stop()?;
+                c.pause_work()?;
             }
         }
         Ok(())
     }
 
+    pub fn interrupted(&mut self) {
+        if self.live() {
+            self.ending = Some(Instant::now());
+        }
+        self.discard(false);
+    }
+
     pub fn discard(&mut self, disconnected: bool) {
+        self.restart = None;
+        if disconnected {
+            self.ending = None;
+        }
         self.pending = None;
         let talk = self.recording.is_some() && !self.live();
         if self.recording.take().is_some() {
@@ -187,7 +214,15 @@ impl Voice {
 
     pub fn state(&mut self, c: &mut Session, data: &Value) -> Result<bool, String> {
         if !self.live() {
-            return Ok(data["on"] == false);
+            if data["on"] == false {
+                self.ending = None;
+                return Ok(self.restart.is_none());
+            }
+            if self.ending.is_none() {
+                c.stop_live()?;
+                self.ending = Some(Instant::now());
+            }
+            return Ok(false);
         }
         if data["on"] == true && !data["audio_rate"].is_null() && data["audio_rate"] != 24000 {
             self.end_live(c)?;
@@ -201,7 +236,7 @@ impl Voice {
             // The server may already be buffering in-flight Live PCM as
             // the next Talk. Flush that buffer on a provider-side stop.
             if self.live_ran {
-                c.user_stop()?;
+                c.pause_work()?;
             }
             if let Some(reason) = data["error"].as_str().filter(|s| !s.is_empty()) {
                 let short = if reason.starts_with("Live needs") {
@@ -225,7 +260,15 @@ impl Voice {
         c.send_audio(self.seq, pcm)
     }
 
-    pub fn tick(&mut self, c: &mut Session) -> Result<(), String> {
+    pub fn tick(&mut self, c: &mut Session, settings: &Settings, fake: bool) -> Result<(), String> {
+        if let Some(since) = self.ending {
+            if since.elapsed() >= Duration::from_secs(10) {
+                return Err("Live did not stop".into());
+            }
+        } else if let Some(pressed) = self.restart.take() {
+            self.pressed = pressed;
+            self.start_live(c, settings, fake)?;
+        }
         if self.live() && !self.live_ran && self.pressed.elapsed() >= Duration::from_secs(10) {
             self.end_live(c)?;
             error("Live did not start");
@@ -266,7 +309,7 @@ impl Voice {
                     self.end_live(c)?;
                 } else {
                     self.discard(false);
-                    c.user_stop()?;
+                    c.pause_work()?;
                 }
                 error("Microphone unavailable");
             }
