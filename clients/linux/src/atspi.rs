@@ -378,6 +378,17 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
+    Ok(read_apps(src, target, probe, region, frame, &apps))
+}
+
+pub(crate) fn read_apps(
+    src: &mut dyn Source,
+    target: TargetBinding,
+    probe: &dyn ProcessProbe,
+    region: [f64; 4],
+    frame: [u32; 2],
+    apps: &[ObjRef],
+) -> (Vec<AxNode>, Vec<Listed>) {
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
         src,
@@ -390,12 +401,12 @@ pub fn read_tree(
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
-    for app in &apps {
+    for app in apps {
         if let Some(a) = w.node(app, 0) {
             roots.push(to_ax(&a, target));
         }
     }
-    Ok((roots, w.listed))
+    (roots, w.listed)
 }
 
 /// The listed object an element of the table refers to (same role, title,

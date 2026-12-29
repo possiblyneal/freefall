@@ -646,6 +646,7 @@ impl Capture for X11Capture {
         black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
         let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {
+            captured: None,
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
             height: canvas.height,

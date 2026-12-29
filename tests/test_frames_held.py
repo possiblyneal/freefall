@@ -7,6 +7,7 @@ If the hold lasts, the run stops and names the cause."""
 import asyncio
 
 import pytest
+from brain_host import as_brain_host
 from test_server import ack, client, frame, send, until
 
 HELD = "frame held: focused password field has no bounds"
@@ -143,7 +144,9 @@ def test_a_done_check_that_times_out_while_held_names_the_hold():
     assert HELD in result.error and "not checked" in result.error
 
 
-def test_an_instant_command_waits_for_a_frame_from_after_the_hold():
+def test_an_instant_command_waits_for_a_frame_from_after_the_hold(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
     async def run():
         async with client("background") as (ws, s):
             await state(ws, frames_held=HELD, frames_held_since=1.0)
@@ -161,7 +164,9 @@ def test_an_instant_command_waits_for_a_frame_from_after_the_hold():
     asyncio.run(run())
 
 
-def test_an_instant_command_does_nothing_and_names_a_hold_that_lasts():
+def test_an_instant_command_does_nothing_and_names_a_hold_that_lasts(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
     async def run():
         async with client("background") as (ws, s):
             await state(ws, frames_held=NO_ACCESS, frames_held_since=1.0)

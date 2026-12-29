@@ -322,6 +322,8 @@ class ElementStore:
         self.received = 0
 
     def put(self, table: ElementTable) -> None:
+        if self.latest is not None and table.frame_seq < self.latest.frame_seq:
+            return
         self.latest = table
         self.received += 1
         self._changed.set()
@@ -336,9 +338,10 @@ class ElementStore:
                 t is not None
                 and data.get("table") == t.table
                 and _int(seq) is not None
+                and seq >= t.frame_seq
                 and frame == [t.width, t.height]
             ):
-                t.frame_seq = max(t.frame_seq, seq)
+                t.frame_seq = seq
                 t.confirmed_t = time.monotonic()
                 self.received += 1
                 self._changed.set()

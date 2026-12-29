@@ -61,7 +61,8 @@ several tasks, put them in one `--text` as a numbered list, one task per line.
 Indent list entries under a task ending in a colon to keep them in its text.
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
-`--max-width N` (320 to 7680) sets another cap. A vision model on this
+`--max-width N` (320 to 7680) sets another cap. Both orientations also stay
+within the server limit of 16 million pixels. A vision model on this
 computer (Ollama, LM Studio, vLLM) can take over a minute to read a 1920 px
 screenshot on a small GPU or the CPU; `--max-width 1280` sends 960 px on a
 1920-wide screen and answers much sooner (public #1225). The brain gives a
@@ -79,14 +80,33 @@ names this flag.
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | KWin input monitor and GlobalShortcuts shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
-In Linux Background mode, share one app with `--private`. Freefall can
-press a listed control or type into a listed field without moving keyboard
-focus. For example, `type #8 "hello"` uses the offline safety check and
-writes to field 8 only while the same list still applies. If the list
-changes, check the number again. Freefall refuses ambiguous controls and
-checks that a Qt field supports AT-SPI `EditableText` before typing.
-For Chromium controls, it tries `doDefault` only when no more specific
-press action is available.
+### Background controls
+
+Share one app with `--private`. If the app has not registered with AT-SPI,
+enable accessibility and restart the app. If it registered but the control
+list is empty, open the view you want and retry. In both cases Freefall
+stops before submitting the task.
+
+**Pressing a button** uses its listed action. For Chromium controls,
+Freefall tries `doDefault` only when no more specific press action is
+available.
+
+**Typing** with `type #8 "hello"` runs the offline safety check and
+writes to field 8 only while the same list still applies. Check the number
+again if the list changes. Freefall refuses ambiguous controls.
+
+### When Background cannot finish a step
+
+**Text entry** requires AT-SPI `EditableText`. If the app lacks that
+interface or refuses insertion, enter the text manually. Freefall checks
+that the field grew and reads back the inserted text. If it cannot
+confirm the write, check the field before retrying.
+
+**Instant input** that requires the pointer or keyboard is refused
+before dispatch. Scroll or change tabs manually. Drive requires a consent
+flow that the headless client does not provide.
+
+### Stopping a run
 
 If the Wayland stop shortcut is removed or loses its keys, the shortcut
 session closes, or the portal restarts, the monitor stops the run. Rebinding
@@ -125,6 +145,9 @@ apply to it.
 Background mode needs at least one working stop (Esc twice, a bound stop
 shortcut, or the stop file): without any, only dry-run and guide run, and
 the refusal names each reason.
+
+### Wayland capture
+
 Portal calls time out (10 s for a call, 120 s for a dialog answer). The
 screen-share picker gets one wait of 60 s for all its steps (each later
 step still gets at least 10 s): before it may open, the client prints what
@@ -146,10 +169,24 @@ target. The client reports released input in `computer.input.nack`.
 With `--private NAME` on X11 the session starts on the monitor that
 shows most of the app's top window, as on Windows.
 
+#### Frame timing
+
 Wayland requires the stream's logical size to match one output. Freefall
 waits up to 5 seconds for the first usable PipeWire frame. It checks
 the presentation time and window changes before encoding. If the
 screen is idle it waits for new damage. It withholds uncertain frames.
+It uses the validated presentation timestamp to date the image. A frame
+queued before a click cannot verify that click. Missing or invalid
+timestamps prevent the image from being sent.
+
+Background mode on X11 uses the synchronous frame time for the control
+list. A fresh change to the targeted control can reach verification
+when pixels stay the same. A test fixture covers buffered images whose
+control lists have a separate read time. Wayland still refuses Private
+mode because the portal cannot verify the window owner.
+
+#### Stream selection
+
 The capture links only to the portal's own stream: by its `pipewire-serial`
 (ScreenCast v6), or, from an older portal, by the node id that session
 returned, and only when the portal's PipeWire remote lists that node. If it
@@ -161,12 +198,14 @@ CPU reads directly. Tiled DMA-BUF layouts are not offered. If the compositor
 and Freefall find no format in common, PipeWire's error ("no more input
 formats") stops capture at once instead of after the 5 seconds.
 
+### Selecting a private application
+
 `--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
 AT-SPI application name; two running instances are refused (use `pid:N`).
 The client sends `platform: "linux"` in session.create (the core derives it
 from the client name).
 
-What has run where:
+### Linux test environments
 
 - macOS: every pure part (pixels and JPEG, window ownership, paint tracking,
   the AT-SPI walk over a scripted bus, key maps, XInput2 mapping, portal
@@ -179,11 +218,30 @@ What has run where:
 - Real Wayland, reported by the contributors of the first-frame fix (#967)
   on their branches: Hyprland 0.56.2 with PipeWire 1.6.8 (Arch/Omarchy),
   full-screen and window capture against a loopback stub; GNOME (Ubuntu), a
-  full-screen dry run against the brain with the fake model. KDE, wlroots
-  and the RemoteDesktop portal still need live runs.
+  full-screen dry run against the brain with the fake model. The Debian test below covers
+  KWin. The wlroots and RemoteDesktop paths still need live runs.
+- Debian KDE Wayland (Plasma and KDE portal 6.7.4,
+  xdg-desktop-portal 1.22.1, PipeWire 1.6.12):
+  Before the KWin safety checks landed, the portal and PipeWire reader returned a frame for
+  every choice on an isolated OpenGL KWin compositor. Cancelling the picker
+  returned a permission error without reopening it. Times below measure
+  one run per choice from the return of `Portal::start` to the first usable
+  frame. Virtual outputs exercise the portal and compositor without testing
+  physical monitor layouts or every GPU driver.
+
+  | Share choice | Frame size | First frame |
+  | --- | --- | --- |
+  | First display | 720 × 720 | 32.4 ms |
+  | Second display | 720 × 720 | 27.0 ms |
+  | Full workspace | 1440 × 720 | 27.0 ms |
+  | Region | 420 × 370 | 24.9 ms |
+  | Virtual screen | 1920 × 1080 | 55.2 ms |
+
 - KDE safety changes are tested with fixtures. Earlier captures on other
   compositors predate the required KWin checks. Private Wayland capture
   remains unavailable without process ownership evidence.
+
+### AppImage packaging and connections
 
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in
@@ -244,9 +302,12 @@ token serves only the Freefall that started it, so a second launch while it
 runs (a second AppImage, Start menu entry or terminal run) is refused: the
 client says another Freefall is running and to close it first, and exits 3.
 
+## Dependencies
+
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
 Linux: `x11rb` 0.13.2, `zbus` 5.19.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
-Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).
+Rust, all OSes), `rustix` 1.1.6 for the monotonic clock, and optional
+`pipewire` 0.10.1 for typed buffer headers (needs libpipewire-0.3 and clang).
 Freefall uses two dependencies of `zbus` directly to time out D-Bus startup,
 `async-io` 2.6.0 and `futures-lite` 2.6.1.

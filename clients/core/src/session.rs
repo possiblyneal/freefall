@@ -592,6 +592,12 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if self.cfg.mode == Mode::Background
+            && self.tables.back().is_some_and(|(_, table)| table.elements.is_empty())
+            && let Some(hint) = self.b.ax.empty_table_hint()
+        {
+            return Err(hint.into());
+        }
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
@@ -634,9 +640,8 @@ impl<T: Transport> Client<T> {
             );
             plan.hide_password_managers = true;
         }
-        // Commands run in this same loop, so every input acknowledged so far
-        // was posted before this instant and none during the grab.
-        let captured = self.now();
+        // Buffered pixels may predate the last action, even across multiple grabs.
+        let grab_started = Instant::now();
         let grab = self.b.capture.grab(display, &plan);
         if let Some(reason) = self.b.capture.privacy_hold() {
             self.release_input();
@@ -653,6 +658,11 @@ impl<T: Transport> Client<T> {
             return Ok(false);
         }
         let frame = grab.inspect_err(|_| self.capture_failed = true)?;
+        let captured = frame
+            .captured
+            .unwrap_or(grab_started)
+            .saturating_duration_since(self.started)
+            .as_secs_f64();
         let focus = self.b.capture.frame_focus_identity();
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
@@ -701,13 +711,22 @@ impl<T: Transport> Client<T> {
             self.frames.pop_front();
         }
         if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+            self.send_table(target, seq, plan.region, size, frame.captured.is_some())?;
         }
         Ok(true)
     }
 
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
+    fn send_table(
+        &mut self,
+        target: TargetBinding,
+        seq: u32,
+        region: [f64; 4],
+        size: [u32; 2],
+        buffered: bool,
+    ) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        // A quiet Wayland stream can reuse pixels that predate this read.
+        let read_t = (buffered && self.cfg.mode == Mode::Background).then(|| self.now());
         self.report_focus(&tree, target)?;
         let snapshot = privacy::action_table(&tree, target, size);
         let offscreen = privacy::gate_table(&tree, target, size, &snapshot.elements);
@@ -756,8 +775,7 @@ impl<T: Transport> Client<T> {
                 truncated: truncated.then_some(true),
                 unchanged: None,
                 offscreen: (!offscreen.is_empty()).then_some(offscreen),
-                // Not stamped here: the brain then pairs as before.
-                read_t: None,
+                read_t,
             },
         )
     }

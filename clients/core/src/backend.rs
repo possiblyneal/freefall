@@ -8,6 +8,8 @@ use crate::protocol::{AxElement, DisplayInfo, Mode};
 /// One encoded frame.
 #[derive(Debug, Clone)]
 pub struct Frame {
+    /// When a buffered source acquired these pixels. Synchronous grabs use the session clock.
+    pub captured: Option<std::time::Instant>,
     pub jpeg: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -85,6 +87,10 @@ pub trait Accessibility {
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
+    /// Guidance when the most recent tree yielded no Background controls.
+    fn empty_table_hint(&self) -> Option<&'static str> {
+        None
+    }
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
