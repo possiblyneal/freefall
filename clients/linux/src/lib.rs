@@ -53,6 +53,8 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
 #[cfg(target_os = "linux")]
+mod bus;
+#[cfg(target_os = "linux")]
 pub mod gpu;
 #[cfg(target_os = "linux")]
 pub mod portal_dbus;

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use zbus::blocking::{Connection, connection::Builder};
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
+use zbus::{blocking::Connection, connection::Builder};
 
 use crate::atspi::{NodeInfo, ObjRef, Source, press_action_index};
 
@@ -71,7 +71,7 @@ impl DbusSource {
 
     fn connect_on(bus: Builder<'_>) -> Result<DbusSource, String> {
         // Bound calls to the accessibility launcher as well as to apps.
-        let session = bus.method_timeout(CALL_TIMEOUT).build().map_err(e)?;
+        let session = crate::bus::connect(bus, CALL_TIMEOUT).map_err(e)?;
         // org.a11y.Status.IsEnabled = true: GTK4 and Qt only expose their
         // trees once an assistive technology is announced. Best effort.
         let _ = session.call_method(
@@ -93,11 +93,7 @@ impl DbusSource {
             .body()
             .deserialize()
             .map_err(e)?;
-        let conn = Builder::address(address.as_str())
-            .map_err(e)?
-            .method_timeout(CALL_TIMEOUT)
-            .build()
-            .map_err(e)?;
+        let conn = crate::bus::connect(Builder::address(address.as_str()).map_err(e)?, CALL_TIMEOUT).map_err(e)?;
         Ok(DbusSource { conn })
     }
 
@@ -286,7 +282,7 @@ mod tests {
         let bus = crate::test_bus::TestBus::start();
         // Hold the name without serving requests. Neither the best-effort
         // IsEnabled change nor GetAddress will receive a reply.
-        let launcher = bus.connection().build().unwrap();
+        let launcher = bus.connect();
         launcher.request_name("org.a11y.Bus").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let client = bus.connection();

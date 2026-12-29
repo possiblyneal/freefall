@@ -48,11 +48,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Portal {
     pub fn connect() -> Result<Portal, String> {
-        let conn = zbus::blocking::connection::Builder::session()
-            .map_err(e)?
-            .method_timeout(CALL_TIMEOUT)
-            .build()
-            .map_err(e)?;
+        let conn = crate::bus::connect(zbus::connection::Builder::session().map_err(e)?, CALL_TIMEOUT).map_err(e)?;
         Ok(Portal {
             conn,
             tokens: 0,
@@ -973,11 +969,11 @@ mod tests {
     #[ignore = "starts a private dbus-daemon"]
     fn response_before_method_reply_reaches_the_waiter() {
         let bus = crate::test_bus::TestBus::start();
-        let service = bus.connection().build().unwrap();
+        let service = bus.connect();
         service.object_server().at(OBJECT, EarlyPortal).unwrap();
         service.request_name(DESTINATION).unwrap();
         let mut client = Portal {
-            conn: bus.connection().method_timeout(CALL_TIMEOUT).build().unwrap(),
+            conn: bus.connect(),
             tokens: 0,
             picker_until: None,
         };
@@ -999,13 +995,12 @@ mod tests {
         use zbus::blocking::fdo::DBusProxy;
 
         let bus = crate::test_bus::TestBus::start();
-        let connect = || bus.connection().method_timeout(CALL_TIMEOUT).build().unwrap();
         // Own the name on the private bus, but expose no portal methods.
-        let service = connect();
+        let service = bus.connect();
         service.request_name(DESTINATION).unwrap();
         let _server = service.object_server();
         let client = Portal {
-            conn: connect(),
+            conn: bus.connect(),
             tokens: 0,
             picker_until: None,
         };
@@ -1031,15 +1026,11 @@ mod tests {
     #[ignore = "starts a private dbus-daemon"]
     fn failed_create_session_keeps_the_unused_token() {
         let bus = crate::test_bus::TestBus::start();
-        let service = bus.connection().build().unwrap();
+        let service = bus.connect();
         service.request_name(DESTINATION).unwrap();
         // Own the name but never answer CreateSession.
         let client = Portal {
-            conn: bus
-                .connection()
-                .method_timeout(Duration::from_millis(200))
-                .build()
-                .unwrap(),
+            conn: crate::bus::connect(bus.connection(), Duration::from_millis(200)).unwrap(),
             tokens: 0,
             picker_until: None,
         };
@@ -1069,12 +1060,11 @@ mod tests {
         use zbus::blocking::fdo::DBusProxy;
 
         let bus = crate::test_bus::TestBus::start();
-        let connect = || bus.connection().method_timeout(CALL_TIMEOUT).build().unwrap();
-        let service = connect();
+        let service = bus.connect();
         service.request_name(DESTINATION).unwrap();
         service.object_server().at(OBJECT, SilentPortal).unwrap();
         let client = Portal {
-            conn: connect(),
+            conn: bus.connect(),
             tokens: 0,
             picker_until: Some(Instant::now()),
         };
