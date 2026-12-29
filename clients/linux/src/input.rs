@@ -322,6 +322,8 @@ mod tests {
         let mut i = ElementsOnly;
         let r = i.post(&[PlannedEvent::MouseMove { x: 1.0, y: 1.0 }], Mode::Background, None);
         assert_eq!(r, Err(BACKGROUND_REFUSAL.into()));
+        let key = PlannedEvent::KeyDown { key: "del".into() };
+        assert_eq!(i.post(&[key], Mode::Background, None), Err(BACKGROUND_REFUSAL.into()));
         assert!(i.post(&[], Mode::Guide, None).is_err());
     }
 
