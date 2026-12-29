@@ -360,6 +360,9 @@ pub fn run_with_output(
         output(result_line(r));
     }
     own.print_answers(&c.said, &mut output);
+    if let Some(progress) = own.unfinished_list() {
+        output(progress);
+    }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
     }
@@ -473,6 +476,32 @@ struct TrackedTask {
 }
 
 impl OwnTasks {
+    fn unfinished_list(&self) -> Option<String> {
+        if self.0.len() < 2 || self.finished() {
+            return None;
+        }
+        let states = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, task)| {
+                let state = match task.update.state.as_str() {
+                    known @ ("active" | "queued" | "done" | "stopped") => known,
+                    _ => "unknown",
+                };
+                format!("{} {state}", i + 1)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("unfinished list (last reported): {states}"))
+    }
+
+    fn finished(&self) -> bool {
+        self.0
+            .iter()
+            .all(|t| matches!(t.update.state.as_str(), "done" | "stopped"))
+    }
+
     fn print_answers(&self, said: &[String], output: &mut impl FnMut(String)) {
         use crate::typed::without_typed_text;
         let mut start = 0;
@@ -522,11 +551,7 @@ impl OwnTasks {
         } else {
             return None;
         }
-        if self
-            .0
-            .iter()
-            .any(|t| !matches!(t.update.state.as_str(), "done" | "stopped"))
-        {
+        if !self.finished() {
             return None;
         }
         Some(if self.0.iter().any(|t| t.update.state == "stopped") {
@@ -809,6 +834,7 @@ mod tests {
                                     ws.send(Message::text(encode(event, Some("s_1"), 1., i as u64 + 2, data)))
                                         .unwrap();
                                 }
+                                ws.close(None).unwrap();
                                 None
                             }
                             _ => None,
@@ -862,6 +888,47 @@ mod tests {
         assert_eq!(out.matches("All filed").count(), 1);
         assert!(out.find("Two invoices") < out.find("All filed"));
         assert!(!out.contains("hidden") && !out.contains("draft"));
+    }
+
+    #[test]
+    fn disconnect_reports_last_known_states_without_task_content() {
+        use crate::protocol::ev::{INPUT_TEXT_APPEND, TASK_UPDATED};
+        use serde_json::json;
+        let update = |id, state, origin| {
+            (
+                TASK_UPDATED,
+                json!({"task_id":id,"state":state,"title":"private","origin":origin,"notes":["private"]}),
+            )
+        };
+        let (url, brain) = scripted_brain(
+            anthropic_brain(),
+            vec![
+                update(41, "active", "user"),
+                update(82, "queued", "user"),
+                update(94, "active", "model"),
+                update(41, "queued", "user"),
+                update(82, "active", "user"),
+            ],
+        );
+        let a = parse_args(&s(&["--brain", &url, "--fake", "--text", "1. first\n2. next"])).unwrap();
+        let mut out = Vec::new();
+        let err = run_with_output(
+            "freefall-linux/0.1",
+            &a,
+            fakes::backends(None).0,
+            RunHooks::fake(),
+            |line| out.push(line),
+        )
+        .unwrap_err();
+        let got = brain.join().unwrap();
+        assert_eq!(got.kinds.iter().filter(|k| k.as_str() == INPUT_TEXT_APPEND).count(), 1);
+        assert!(err.contains("closed"), "{err}");
+        assert!(
+            out.iter()
+                .any(|l| l == "unfinished list (last reported): 1 queued, 2 active"),
+            "{out:?}"
+        );
+        assert!(!out.join(" ").contains("private"));
     }
 
     fn anthropic_brain() -> serde_json::Value {
