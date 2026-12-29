@@ -72,6 +72,7 @@ impl Runtime {
                     let result = self.connected(&mut client, url, attempt > 0);
                     self.voice.discard(result.is_err());
                     self.close_confirmation();
+                    self.voice.gate.check()?;
                     if client.capture_revoked()
                         || client.capture_hold().is_some()
                         || client.stopped()
@@ -244,6 +245,7 @@ impl Runtime {
         self.report_hold(c)?;
         let mut frame = Instant::now();
         loop {
+            self.voice.gate.check()?;
             if c.poll_user()? == Decision::KillAll || (c.stopped() && !self.halted) {
                 self.cancel(c)?;
                 self.since = Some(Instant::now());
@@ -280,11 +282,13 @@ impl Runtime {
                 if !self.command(c, &created, cmd, when)? {
                     return Ok(());
                 }
+                self.voice.gate.check()?;
             }
             if self.stopping.load(Ordering::Acquire) > 0 {
                 continue;
             }
             self.voice.tick(c, &self.settings, self.fake)?;
+            self.voice.gate.check()?;
             self.halted = c.stopped();
             if frame.elapsed() >= Duration::from_millis(250) && !c.stopped() {
                 frame = Instant::now();

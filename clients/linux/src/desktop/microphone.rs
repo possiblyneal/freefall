@@ -1,6 +1,6 @@
 //! Native input adapted from walidboulanouar/freefall #1916 (audio_pw)
 //! and #1958 (format validation). Only the loop thread touches PipeWire.
-use super::audio::{Chunker, UNAVAILABLE};
+use super::audio::{Chunker, Gate, UNAVAILABLE};
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
@@ -14,6 +14,7 @@ pub fn start(
     tx: SyncSender<Vec<u8>>,
     stop: pw::channel::Sender<()>,
     rx: pw::channel::Receiver<()>,
+    gate: Gate,
 ) -> Result<Box<dyn FnOnce() -> bool>, &'static str> {
     let target = device.filter(|s| !s.is_empty()).map(String::from);
     if target
@@ -28,7 +29,7 @@ pub fn start(
         .map_err(|_| UNAVAILABLE)?;
     Ok(Box::new(move || {
         let _ = stop.send(());
-        matches!(worker.join(), Ok(Ok(())))
+        finish(worker, std::time::Duration::from_secs(1), &gate)
     }))
 }
 
@@ -140,4 +141,40 @@ fn capture(target: Option<String>, tx: SyncSender<Vec<u8>>, stop: pw::channel::R
         return Err(());
     }
     Ok(())
+}
+
+// Never wait indefinitely for a PipeWire loop that stopped servicing
+// events. A timeout poisons this worker so the process releases the stream.
+fn finish(worker: std::thread::JoinHandle<Result<(), ()>>, timeout: std::time::Duration, gate: &Gate) -> bool {
+    let start = std::time::Instant::now();
+    while !worker.is_finished() {
+        if start.elapsed() >= timeout {
+            gate.stall();
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    matches!(worker.join(), Ok(Ok(())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stalled_microphone_teardown_is_bounded() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _ = rx.recv_timeout(Duration::from_millis(500));
+            Ok(())
+        });
+        let gate = Gate::default();
+        assert!(!finish(worker, Duration::from_millis(30), &gate));
+        assert!(gate.check().is_err());
+        drop(tx);
+        let gate = Gate::default();
+        assert!(finish(std::thread::spawn(|| Ok(())), Duration::from_secs(2), &gate));
+        assert!(gate.check().is_ok());
+    }
 }

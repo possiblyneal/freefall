@@ -13,6 +13,7 @@ pub struct Gate(Arc<Mutex<Switch>>);
 
 #[derive(Default)]
 struct Switch {
+    stalled: bool,
     cancelled: Option<Instant>,
     released: [Option<Instant>; 2],
     #[cfg(feature = "pipewire")]
@@ -20,6 +21,19 @@ struct Switch {
 }
 
 impl Gate {
+    #[cfg(feature = "pipewire")]
+    pub fn stall(&self) {
+        self.0.lock().unwrap().stalled = true;
+    }
+
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.0.lock().unwrap().stalled {
+            Err("Microphone did not stop. Closing Freefall’s desktop session.")
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn cancel(&self) {
         self.0.lock().unwrap().cancelled = Some(Instant::now());
         self.release(true);
@@ -106,12 +120,12 @@ impl Recording {
             #[cfg(feature = "pipewire")]
             {
                 let mut switch = gate.0.lock().unwrap();
-                if switch.released[live as usize].is_some_and(|at| at >= pressed) {
+                if switch.stalled || switch.released[live as usize].is_some_and(|at| at >= pressed) {
                     return Err(UNAVAILABLE);
                 }
                 let (stop, rx) = pipewire::channel::channel();
                 switch.active = Some((live, stop.clone()));
-                recording.stop = Some(super::microphone::start(device, tx, stop, rx)?);
+                recording.stop = Some(super::microphone::start(device, tx, stop, rx, gate.clone())?);
             }
             #[cfg(not(feature = "pipewire"))]
             {
