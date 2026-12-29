@@ -1011,7 +1011,8 @@ def test_failed_first_preview_announces_the_queue_before_stopping(monkeypatch):
     asyncio.run(run())
 
 
-def test_instant_deadline_includes_the_first_task_update(monkeypatch):
+@pytest.mark.parametrize("listed", [False, True])
+def test_instant_deadline_includes_the_first_task_update(monkeypatch, listed):
     as_brain_host(monkeypatch, "linux")
 
     async def run():
@@ -1024,9 +1025,13 @@ def test_instant_deadline_includes_the_first_task_update(monkeypatch):
                 await asyncio.Event().wait()
 
             monkeypatch.setattr(session, "publish_tasks", stall_first_update)
-            await send(ws, "input.text.append", text="scroll down")
+            text = "1. scroll down\n2. scroll up\nkeep going if one fails" if listed else "scroll down"
+            await send(ws, "input.text.append", text=text)
             await until(ws, "error", code="timeout")
             await until(ws, "task.updated", state="stopped")
+            if listed:
+                await asyncio.wait_for(session.list_job, 2)
+                assert session.tasks.notes(session.tasks.list()[-1].id)[-1].startswith("Not started")
             assert session.sent_cmd_id is None
 
     asyncio.run(run())

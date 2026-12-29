@@ -2513,6 +2513,7 @@ class Session:
         from ..open_sites import site_for
         from .dispatch import error_code
 
+        announced = False
         b = None
         status = "stopped"
         handoff = None  # the planner brain an instant open that found no app goes on with
@@ -2523,6 +2524,7 @@ class Session:
                 # Announce queued siblings before even a planning failure can
                 # make the first update terminal and end the CLI session.
                 await self.publish_tasks()
+                announced = True
                 await self.fresh(allow_held=True)
                 linux_type = intent.kind == "type" and resolve_platform(self.platform) == "linux"
                 b = self.brain(decider=decider, model=NoModel(), offline=linux_type)
@@ -2703,6 +2705,10 @@ class Session:
         finally:
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
+        if not announced and self.list is not None:
+            # If the initial update failed, the CLI may see a terminal task
+            # before its siblings. Never run unseen work after that disconnect.
+            self.ends[t.id] = "stopped"
         if handoff is not None:
             # The same task goes on, planned (instant_fallback); plan() ends it.
             await self.plan(handoff, t, logged=True)
