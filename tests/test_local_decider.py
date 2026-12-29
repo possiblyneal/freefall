@@ -105,3 +105,20 @@ def test_one_answer_per_question_in_order():
     answers = decide(*qs, text="hello")
     assert [a.name for a in answers] == ["risk", "target", "step_done"]
     assert all(a.latency_ms >= 0 for a in answers)
+
+
+def test_each_distinct_risk_reading_is_scanned_once(monkeypatch):
+    from freefall.decide import local
+
+    scans = []
+
+    def record(text, hinglish):
+        scans.append((text, hinglish))
+        return False
+
+    monkeypatch.setattr(local, "_match", record)
+    assert not local.risky("plain_text", hinglish=False)
+    assert scans == [("plain text", False)]
+    scans.clear()
+    assert not local.risky("аé")  # Cyrillic a and accented e
+    assert scans == [("аé", True), ("aé", True), ("аe", True), ("ae", True)]
