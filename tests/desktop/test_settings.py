@@ -259,7 +259,10 @@ def test_wallet_mutation_survives_navigation(prefs, monkeypatch):
 
     view.open_page("Models")
     action("Replace").click()
-    next(w for w in view.findChildren(QLineEdit) if w.echoMode() == QLineEdit.Password).setText("synthetic")
+    draft = next(w for w in view.findChildren(QLineEdit) if w.echoMode() == QLineEdit.Password)
+    draft.setText("synthetic")
+    view.wallet_result(True)
+    assert draft.isVisible() and draft.text() == "synthetic"
     action("Save").click()
     view.open_page("About")
     view.open_page("Models")
@@ -267,7 +270,14 @@ def test_wallet_mutation_survives_navigation(prefs, monkeypatch):
     assert len(pending) == 1
     pending.pop().run()
     app.processEvents()
+
+    def confirm(*_):
+        view.wallet_result(True)
+        return QMessageBox.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
     action("Remove").click()
+    assert len(pending) == 1
     pending.pop().run()
     assert "openai" not in prefs.saved
     view.close()

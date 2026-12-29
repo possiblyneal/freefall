@@ -157,6 +157,7 @@ class Settings(QWidget):
         self.activateWindow()
 
     def render(self, *_):
+        self.wallet_ui = None
         page = self.sidebar.currentItem().text()
         body = QWidget()
         self.column = QVBoxLayout(body)
@@ -446,8 +447,8 @@ class Settings(QWidget):
 
     def wallet_result(self, ok):
         self.wallet_failed = not ok
-        if self.sidebar.currentItem().text() == "Models" and not self.wallet_busy:
-            self.render()
+        if self.wallet_ui and not self.wallet_busy:
+            self.wallet_ui()
 
     def models(self):
         self.brain()
@@ -468,6 +469,11 @@ class Settings(QWidget):
                 return
             vendor = key.currentData()
             value = draft.text().strip()
+            if not remove and not value:
+                return
+            self.wallet_busy = True
+            draft.clear()
+            f.parentWidget().setEnabled(False)
             if remove:
                 if (
                     QMessageBox.question(
@@ -479,12 +485,10 @@ class Settings(QWidget):
                     )
                     != QMessageBox.Yes
                 ):
+                    self.wallet_busy = False
+                    if self.wallet_ui:
+                        self.wallet_ui()
                     return
-            elif not value:
-                return
-            self.wallet_busy = True
-            draft.clear()
-            f.parentWidget().setEnabled(False)
 
             def done(ok):
                 self.wallet_busy = False
@@ -493,7 +497,9 @@ class Settings(QWidget):
                     if not remove and self.p["provider"] == "fake":
                         self.p.select(vendor)
                     self.changed()
-                self.wallet_result(ok)
+                self.wallet_failed = not ok
+                if self.wallet_ui:
+                    self.wallet_ui(finished=True)
 
             Job(self, lambda: secret(KEYS[vendor], None if remove else value, remove=remove), done).start()
 
@@ -501,19 +507,30 @@ class Settings(QWidget):
         draft.textChanged.connect(lambda text: submit.setEnabled(bool(text.strip())))
         editing = row(draft, submit)
 
+        replacing = False
+
         def reset(replace=False):
+            nonlocal replacing
+            replacing = replace
             self.account = key.currentData()
             draft.clear()
             submit.setEnabled(False)
+            refresh()
+
+        def refresh(finished=False):
+            nonlocal replacing
+            if finished:
+                replacing = False
+            f.parentWidget().setEnabled(not self.wallet_busy)
             failed.setVisible(self.wallet_failed)
-            stored = key.currentData() in self.p.saved and not replace
+            stored = key.currentData() in self.p.saved and not replacing and not draft.text()
             saved.setVisible(stored)
             editing.setVisible(not stored)
 
         f.addRow(saved)
         f.addRow(editing)
         f.addRow(failed)
-        f.parentWidget().setEnabled(not self.wallet_busy)
+        self.wallet_ui = refresh
         reset()
         f.addRow(
             label(
