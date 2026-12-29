@@ -281,11 +281,16 @@ _FIND_DELETE = (
     r"""\bfind\s++(?:-[hlp]\s++)*+['"]?(?:/|~/?|\$\{?HOME\}?/?|/users/?|/home/?)['"]?(?=\s)"""
     r"(?:(?!\bfind\b)[^;&|\r\n])*?\s-(?:delete\b|exec(?:dir)?\s++(?:[^\s;&|]*/)?rm\b)"
 )
-# Keep the existing input-file denial regardless of operand order.
-_DD_INPUT = r"\bdd\s+if=|\bdd\b(?:(?!\bdd\b)[^;&|\r\n])*?\sif="
-# dd writing to a device (dd of=/dev/disk0), except the null, zero, std and
-# terminal devices.
-_DD_DEVICE = r"""\bdd\b(?:(?!\bdd\b)[^;&|\r\n])*?\sof=['"]?/dev/(?!(?:null|zero|stdout|stderr|stdin|tty|fd/))"""
+# Scan to the next operand without crossing a command separator. Skip
+# quoted values, escapes and descriptor redirections as single units.
+_DD_OPERAND = (
+    r"""\bdd\b(?:(?!\bdd\b)(?>'[^'\r\n]*+'|"(?:\\.|[^"\\\r\n])*+"|\\.|[<>]&|&>|[^;&|\r\n]))*?"""
+    r"""\s['"]?"""
+)
+# Keep the original first-operand rule, including whitespace across lines.
+_DD_INPUT = rf"\bdd\s+if=|{_DD_OPERAND}if="
+# Exempt the null, zero, std and terminal devices.
+_DD_DEVICE = rf"""{_DD_OPERAND}of=['"]?/dev/(?!(?:null|zero|stdout|stderr|stdin|tty|fd/))"""
 # Decoded text run as a program: base64, xxd -r, openssl base64/enc -d or
 # uudecode piped into what runs it, or inside a substitution a shell runs.
 _DECODE = (
@@ -311,7 +316,7 @@ _SSH_KEY = (
     r"(?=[^\r\n]*(?:\b(?:nc|ncat|netcat|socat|telnet|curl|wget)\b|/dev/(?:tcp|udp)/))[^\r\n]"
 )
 DENY_TEXT = re.compile(
-    r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\b(?:mkfs|mke2fs|mkdosfs|mkntfs|mkswap|wipefs|blkdiscard)\b|:\(\)\s*\{|"
+    r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\b(?:mkfs|mke2fs|mkdosfs|mkexfatfs|mkntfs|mkswap|wipefs|blkdiscard)\b|:\(\)\s*\{|"
     rf"{_RM_RECURSIVE_OR_ALL}|{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable|"
     rf"{_POWER}|{_RECURSIVE_ROOT}|{_FIND_DELETE}|{_DD_INPUT}|{_DD_DEVICE}|{_DECODE_RUNS}|{_RUNS_FETCH_OUTPUT}|{_SSH_KEY})",
     re.I | re.M,

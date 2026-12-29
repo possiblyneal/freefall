@@ -1201,6 +1201,11 @@ fn python_classes_and_patterns_are_the_fixture_ones() {
 #[test]
 fn linux_disk_operations() {
     for text in [
+        "dd bs=1 \"if=x\" of=y",
+        "dd of=\"A&B.img\" if=input.img",
+        "dd bs=1 2>&1 if=input.img of=out.img",
+        "dd bs=1 \"of=/dev/sda\"",
+        "mkexfatfs disk.img",
         "dd bs=1 if=x of=y",
         "dd of=y if=x",
         "mke2fs disk.img",
