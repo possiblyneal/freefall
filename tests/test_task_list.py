@@ -987,3 +987,15 @@ def test_cli_does_nothing_for_a_checklist_with_every_item_checked(monkeypatch, t
     rc, titles, planner, out = cli_run(monkeypatch, tmp_path, ["- [x] a\n- [X] b"], ['done "x"\n'], capsys)
     assert rc == 2 and titles == [] and planner.calls == []
     assert queue.ALL_CHECKED in out
+
+
+@pytest.mark.parametrize("contents", ["   - milk\n   - eggs", "   1. Open Settings\n   2. Select Wi-Fi"])
+def test_indented_note_contents_stay_in_the_parent_task(contents):
+    note = f"make a note in Notes with:\n{contents}"
+    assert queue.from_texts([f"1. {note}\n2. Open Calendar"]).items == [note, "Open Calendar"]
+    assert queue.split(f"1. {note}") is None
+
+
+@pytest.mark.parametrize("text", ["1. write this:\n- milk\n2. open Calendar", "- a\n1. b", "1. a\n   - b\n2. c"])
+def test_ambiguous_list_stays_whole(text):
+    assert queue.split(text) is None
