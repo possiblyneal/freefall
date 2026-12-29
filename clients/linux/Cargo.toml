@@ -3,7 +3,7 @@ name = "freefall-linux"
 description = "Freefall client for Linux (X11 and Wayland)"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.87" # zbus 5.19
+rust-version = "1.88" # let chains in the Linux client and shared core
 license.workspace = true
 publish.workspace = true
 
