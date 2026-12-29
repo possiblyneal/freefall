@@ -19,7 +19,9 @@ pub fn without_typed_text(s: &str) -> String {
 /// A confirmation is raw command text. Never infer prose or an already
 /// sanitized value from its spelling, even if it resembles our output.
 pub fn confirmation_summary(s: &str) -> String {
-    s.split_inclusive('\n').map(|s| line(s, true)).collect()
+    // A confirm.request carries one action. Literal line breaks can
+    // belong to its typed value, including immediately after the verb.
+    line(s, true)
 }
 
 fn line(s: &str, raw: bool) -> String {
@@ -94,21 +96,21 @@ fn type_start(c: &[char], i: usize, raw: bool) -> Option<(usize, usize)> {
     // A space or a colon, so a JSON key ("type": "x") is left alone.
     let mut k = j;
     let mut sep = false;
-    while k < c.len() && c[k].is_whitespace() && c[k] != '\n' {
+    while k < c.len() && c[k].is_whitespace() {
         k += 1;
         sep = true;
     }
     if k < c.len() && c[k] == ':' {
         k += 1;
         sep = true;
-        while k < c.len() && c[k].is_whitespace() && c[k] != '\n' {
+        while k < c.len() && c[k].is_whitespace() {
             k += 1;
         }
     }
     // At command boundaries the parser only requires a word boundary.
     // A JSON key inside prose still requires a separator after the verb.
     let command = at_command(c, i);
-    if (!sep && !command) || k >= c.len() || c[k] == '\n' {
+    if (!sep && !command) || k >= c.len() {
         return None;
     }
     if QUOTES.iter().any(|q| q.0 == c[k] || q.1 == c[k]) {
@@ -135,7 +137,7 @@ fn type_start(c: &[char], i: usize, raw: bool) -> Option<(usize, usize)> {
 /// The start of a line (after spaces and bullets) or right after ": ".
 fn at_command(c: &[char], i: usize) -> bool {
     let mut j = i;
-    while j > 0 && (c[j - 1].is_whitespace() || matches!(c[j - 1], '-' | '*' | '>' | '`')) {
+    while j > 0 && c[j - 1] != '\n' && (c[j - 1].is_whitespace() || matches!(c[j - 1], '-' | '*' | '>' | '`')) {
         j -= 1;
     }
     j == 0 || c[j - 1] == '\n' || (i >= 2 && c[i - 2] == ':' && c[i - 1] == ' ')
@@ -187,6 +189,26 @@ mod tests {
             let safe = super::confirmation_summary(s);
             assert!(!safe.contains("41729") && !safe.contains("token"), "{safe}");
         }
+    }
+
+    #[test]
+    fn multiline_approval_is_one_command() {
+        for s in [
+            "type \"first\nexample-token\"",
+            "type\nexample-token",
+            "Pending action\ntype example-token",
+            "write: \r\nexample-token",
+            "type #2\n\"example-token\"",
+            "type 'first\nexample-token' (password field)",
+        ] {
+            let safe = super::confirmation_summary(s);
+            assert!(!safe.contains("token"), "{safe}");
+        }
+        assert_eq!(super::confirmation_summary("type \"a\nb\""), "type [typed 3 chars]");
+        assert_eq!(
+            super::confirmation_summary("press return (send)"),
+            "press return (send)"
+        );
     }
 
     #[test]
