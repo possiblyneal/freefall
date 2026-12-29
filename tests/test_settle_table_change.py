@@ -11,9 +11,11 @@ Fake planner and decider, dry-run backend: no model, screen or input.
 
 import asyncio
 
+from freefall.act.executor import ExecResult
 from freefall.decide.fake import FakeDecider
 from freefall.elements import ElementStore
 from freefall.types import Frame
+from brain_host import as_brain_host
 from test_brain import DISPLAY, _live
 from test_elements import RESULT, table
 
@@ -24,7 +26,7 @@ LABEL = dict(RESULT, x=700, y=500, w=100, h=40)
 CLOCK = dict(n=5, role="AXStaticText", value="10:41", id="clock", x=4, y=34, w=80, h=14)
 
 
-def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_done=True):
+def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_done=True, linux=False):
     """A click, then done in the same turn. After the click the client sends a
     frame with the same pixels (captured on the client clock; the click was
     posted at 1.5) and an element table: `changed` (the result label now says
@@ -34,20 +36,23 @@ def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_don
     the window changed: not tied to the click, as reviewed).
     The label the click lands on is what changes in the other cases."""
     decider = FakeDecider({"risk": 0, "step_done": p})
+    line = "press #4" if linux else "click 746 519"
     brain, planner, _, _ = _live(
-        ['click 746 519\ndone "opened"\n', 'done "already open"\n'],
+        [f'{line}\ndone "opened"\n', 'done "already open"\n'],
         decider=decider,
         early_done_threshold=None,
         background=True,
+        platform="linux" if linux else None,
         verify_done=verify_done,
     )
     brain.elements = ElementStore()
-    brain.elements.put(table(LABEL, CLOCK, seq=1, size=SIZE))
+    label = dict(LABEL, role="button", title="Search") if linux else LABEL
+    brain.elements.put(table(label, CLOCK, seq=1, size=SIZE))
     original = brain.executor.execute
 
     async def execute(cmd, frame):
-        res = await original(cmd, frame)
-        if cmd.verb == "click":
+        res = ExecResult(cmd) if cmd.verb == "el_press" else await original(cmd, frame)
+        if cmd.verb in ("click", "el_press"):
             t = brain.clock.now()
             seq = brain.ring.seq
             if push_frame:
@@ -55,11 +60,11 @@ def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_don
                 brain.ring.push(Frame(frame.jpeg, *SIZE, t, display=DISPLAY, changed=False, meta=meta))
             after = brain.ring.seq
             if new_table == "changed":
-                brain.elements.put(table(dict(LABEL, value="3 results"), CLOCK, table="t2", seq=after, size=SIZE))
+                brain.elements.put(table(dict(label, value="3 results"), CLOCK, table="t2", seq=after, size=SIZE))
             elif new_table == "elsewhere":
-                brain.elements.put(table(LABEL, dict(CLOCK, value="10:42"), table="t2", seq=after, size=SIZE))
+                brain.elements.put(table(label, dict(CLOCK, value="10:42"), table="t2", seq=after, size=SIZE))
             elif new_table == "stale":
-                brain.elements.put(table(dict(LABEL, value="3 results"), CLOCK, table="t2", seq=seq, size=SIZE))
+                brain.elements.put(table(dict(label, value="3 results"), CLOCK, table="t2", seq=seq, size=SIZE))
             elif new_table == "unchanged":
                 brain.elements.receive(dict(table="t1", frame_seq=after, frame=list(SIZE), unchanged=True))
             res.posted_client_t, res.posted_t = 1.5, t + 0.05
@@ -126,3 +131,13 @@ def test_a_table_change_elsewhere_than_the_click_keeps_the_refusal():
     and never put to the verifier."""
     result, planner, second, judged = run(new_table="elsewhere")
     assert len(planner.calls) == 2 and REFUSED in second and not judged
+
+
+def test_linux_background_press_requires_a_fresh_change_on_the_target(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+    result, planner, _, judged = run(linux=True)
+    assert result.status == "done" and len(planner.calls) == 1
+    assert judged and "3 results" in judged[-1]
+    for update in ("stale", "elsewhere"):
+        result, _, second, judged = run(linux=True, new_table=update)
+        assert result.status != "done" and REFUSED in second and not judged
