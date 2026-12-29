@@ -233,6 +233,10 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+fn near(e: &AxElement, [x, y, w, h]: [i64; 4]) -> bool {
+    e.x.abs_diff(x) <= 1 && e.y.abs_diff(y) <= 1 && e.w.abs_diff(w) <= 1 && e.h.abs_diff(h) <= 1
+}
+
 /// Both positions must identify the same single row in both snapshots.
 /// A field halfway between two previous fields could be either one.
 fn unique_target<'a>(
@@ -240,9 +244,6 @@ fn unique_target<'a>(
     now: &'a privacy::ActionTable,
     requested: &AxElement,
 ) -> Option<&'a AxElement> {
-    let near = |e: &AxElement, [x, y, w, h]: [i64; 4]| {
-        e.x.abs_diff(x) <= 1 && e.y.abs_diff(y) <= 1 && e.w.abs_diff(w) <= 1 && e.h.abs_diff(h) <= 1
-    };
     let same = |e: &AxElement| {
         e.role == requested.role
             && e.title == requested.title
@@ -785,8 +786,9 @@ impl<T: Transport> Client<T> {
                     (prev.role == button.role
                         && prev.title == button.title
                         && prev.label == button.label
-                        && (prev.x, prev.y, prev.w, prev.h) == (button.x, button.y, button.w, button.h))
-                        .then_some(*until)
+                        && prev.id == button.id
+                        && near(prev, [button.x, button.y, button.w, button.h]))
+                    .then_some(*until)
                 });
                 if self.wake.is_some() {
                     break;

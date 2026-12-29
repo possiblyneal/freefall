@@ -1906,6 +1906,7 @@ fn linux_repeat_presses_wait_only_for_the_same_button_and_can_be_stopped() {
     brain.expect("media");
     brain.expect("media.frame.meta");
     brain.expect("ax.elements");
+    h.tree.borrow_mut()[1].rect[0] += 1; // live bounds jitter after capture
     let press = |id, n| json!({"cmd_id":format!("c{id}"),"line":format!("press #{n}"),"frame_seq":1,"mode":"background","element":{"table":"t1","n":n}});
     let start = Instant::now();
     let first = command(
