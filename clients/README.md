@@ -45,6 +45,10 @@ commands and stops.
 
 ## Linux client
 
+Dry-run prints each planned or refused step in order. It shows coordinates,
+field numbers and text lengths, and hides typed values, key names and open
+targets. No input reaches the app.
+
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
                [--max-width N]
@@ -322,7 +326,7 @@ client says another Freefall is running and to close it first, and exits 3.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
-Linux: `x11rb` 0.13.2, `zbus` 5.13.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
+Linux: `x11rb` 0.13.2, `zbus` 5.19.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
 Rust, all OSes), `pipewire` 0.10.1 and `rustix` 1.1.6 for optional Wayland
 capture (needs libpipewire-0.3 and clang). The PipeWire bindings expose
 buffer headers and rustix reads the monotonic clock for frame timing.

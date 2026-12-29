@@ -124,3 +124,23 @@ def test_allowed_settings_still_apply(repo, capsys):
     assert (cfg.ring_size, cfg.jpeg_quality, cfg.stt_language, cfg.live_silence_ms) == (5, 60, "fr", 500)
     assert cfg.exclude_bundle_ids == ["com.bank.app"]
     assert "ignoring" not in capsys.readouterr().err
+
+
+def test_serve_keeps_trusted_limits_unless_the_file_is_explicit(repo, monkeypatch):
+    from freefall import cli
+
+    trusted = repo / "user.toml"
+    trusted.write_text("dry_run = true\nmax_seconds = 25.0\nmax_turns = 4\nmax_tokens = 800\n", encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATHS", [trusted, config.CWD_CONFIG])
+    local = repo / "freefall.toml"
+    local.write_text("dry_run = false\nmax_seconds = 999.0\nmax_turns = 99\nmax_tokens = 9000\n", encoding="utf-8")
+    limits = []
+
+    async def serve(host, port, cfg, **kwargs):
+        limits.append((cfg.dry_run, cfg.max_seconds, cfg.max_turns, cfg.max_tokens))
+
+    monkeypatch.setattr("freefall.server.serve", serve)
+    for extra in ([], ["--config", str(local)]):
+        args = cli.build_parser().parse_args(["serve", "--stt", "fake", *extra])
+        assert args.func(args) in (None, 0)
+    assert limits == [(True, 25.0, 4, 800), (False, 999.0, 99, 9000)]
