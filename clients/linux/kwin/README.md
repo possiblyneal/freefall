@@ -1,0 +1,88 @@
+# Freefall on KDE Wayland
+
+The KDE desktop client needs a matching KWin 6.3 plugin, AT-SPI, PipeWire
+and the KDE desktop portal. The plugin runs inside KWin. It is disabled by
+default. Installing it and enabling it in KWin are administrator and user
+choices. Freefall never loads it or changes accessibility settings.
+
+Build against the exact installed KWin development headers. On Debian this
+uses kwin-dev, extra-cmake-modules, libxkbcommon-dev, Qt 6 development files
+and CMake. Debian 13 omits a11ykeyboardmonitor.h from kwin-dev. Unpack
+the matching KWin source package under tmp/ with apt-get source kwin.
+The example assumes version 6.3.6.
+Package the module with the corresponding freefall-linux binary. For a
+system prefix of /usr the plugin accepts calls only from /usr/bin/freefall-linux.
+A relocated AppImage needs a matching trusted installation. Do not change the
+check to accept arbitrary executables.
+
+```sh
+cmake -S clients/linux/kwin -B tmp/kwin -DCMAKE_INSTALL_PREFIX=/usr \
+    -DKWIN_SOURCE_DIR="$PWD/tmp/kwin-6.3.6" \
+    -DKDE_INSTALL_PLUGINDIR=lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/qt6/plugins
+cmake --build tmp/kwin
+DESTDIR="$PWD/tmp/stage" cmake --install tmp/kwin
+```
+
+The module goes in the Qt plugin directory under kwin/plugins. Its plugin
+ID is freefall_guard. Enable it through KWin's plugin manager after installing
+the matching package. Rebuild it when KWin changes ABI. To roll back, end
+the session, revoke the portal grant, unload the plugin and restore the
+previous package.
+
+## Sharing and interruption
+
+Only a monitor whose logical geometry matches the single enabled output
+is accepted. The Debian KDE portal can omit its position. Freefall checks
+the output again on each probe. A Private request stops before the picker
+because the KDE window stream lacks owner evidence. It never falls back
+to a monitor. Other compositors cannot supply the required KWin checks.
+
+If sharing pauses, check accessibility and focus a supported field in the
+intended app. Close sensitive windows or continue without screen sharing
+if the app cannot report its focused control. The client checks the active
+tree by process and AT-SPI bus owner, without reading names, field values
+or text. It masks password fields independently of the setting for password
+manager windows. KWin supplies window bounds, class and process IDs, a
+focus generation and activity counters over the local session bus. These
+stay local. The plugin does not intercept input or export key codes.
+
+The Qt launcher must start the client directly. Its nonactivating Stop
+surface must have the title “Freefall Controls”. It must remain visible
+while planning or executing in Drive. Keep the permission prompt separate
+from individual decisions. The runner enables interactive confirmations,
+displays only the matching pending request and cancels it on dismissal.
+Interrupt input on Stop, shortcut loss, cancellation or EOF before waiting
+for the session loop. Reset the interrupt only for an explicit restart.
+The command-line runner still refuses Drive.
+
+Drive uses a fresh RemoteDesktop grant and the shortcut reported by
+GlobalShortcuts. Esc twice, the stop file and SIGUSR1 remain available.
+Only KWin portal events are exempt from takeover. Unknown devices interrupt.
+Approval needs a physical click on the controls and the same focused
+target. If verification fails, Freefall releases held input and refuses
+the operation. A failed release or ambiguous delivery ends the grant.
+Checks and portal delivery are separate calls, so there is still a race
+with a compositor change during delivery.
+
+## Verification and sources
+
+The Rust session fixtures, private D-Bus tests and offscreen Qt tests cover
+these paths without using a real desktop. Actual KWin loading, shortcut
+registration, portal delivery, device classification, field coordinates
+and screen reader behavior still need isolated Plasma testing.
+
+The design adapts upstream Freefall PRs
+[#2850](https://github.com/walidboulanouar/freefall/pull/2850) for window-bound
+decisions, [#1347](https://github.com/walidboulanouar/freefall/pull/1347)
+for hit checks and release, [#2832](https://github.com/walidboulanouar/freefall/pull/2832)
+for stale focus and [#2868](https://github.com/walidboulanouar/freefall/pull/2868)
+for a single accessibility root. The asynchronous decision flow draws on
+[#2405](https://github.com/walidboulanouar/freefall/pull/2405),
+[#1706](https://github.com/walidboulanouar/freefall/pull/1706) and
+[#1916](https://github.com/walidboulanouar/freefall/pull/1916).
+The takeover and focus checks draw on [#2506](https://github.com/walidboulanouar/freefall/pull/2506)
+and [karma-git's COSMIC work](https://github.com/karma-git/freefall/tree/feat/cosmic-wayland-drive).
+KWin supplies the evidence that X11, wlroots and COSMIC integrations cannot
+supply on Plasma. No raw device access or shell dialog is used.
+[#3564](https://github.com/walidboulanouar/freefall/pull/3564) was a capture
+reference only.

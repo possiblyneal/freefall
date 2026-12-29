@@ -65,13 +65,13 @@ names this flag.
 
 | Part | X11 | Wayland |
 |---|---|---|
-| Full screen (default) | root window, RandR monitors | ScreenCast portal, monitor source, PipeWire (`pipewire` feature) |
-| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
-| Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | not hidden: the portal hands over finished frames and lists no windows |
-| Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only); full-screen runs never touch AT-SPI | same |
-| Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
-| Drive mode | XTest (refused while the user holds a modifier; the agent's own held keys do not count) | RemoteDesktop portal; in Private mode pointer points are relative to the picked window |
-| Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
+| Full screen (default) | root window, RandR monitors | ScreenCast monitor and PipeWire with the [KWin safety plugin](linux/kwin/README.md) |
+| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | refused when the portal cannot prove which process owns the stream |
+| Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | masked before encoding from KWin geometry by default |
+| Accessibility | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only); full-screen runs never touch AT-SPI | read-only AT-SPI focus and password geometry check for shared screens |
+| Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | requires a verified Private target |
+| Drive mode | XTest (refused while the user holds a modifier; the agent's own held keys do not count) | fresh RemoteDesktop grant for keyboard and pointer, visible Stop, verified focus and a bound emergency shortcut |
+| Esc twice | XInput2 raw events; XTest input is tagged as the agent's | KWin input monitor and GlobalShortcuts shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
 In Linux Background mode, share one app with `--private`. Freefall can
@@ -127,33 +127,16 @@ to pick (`waiting for your desktop's share picker: pick the screen to
 share ...`, or, when it sends a saved choice, what to pick if the picker
 opens anyway), and when nobody answers in time it
 closes the request and stops with `nobody answered the desktop's share
-picker within 60 s`, without opening the picker again. Drive mode on
-Wayland needs the portal's RemoteDesktop interface; on a desktop whose
-portal has none (xdg-desktop-portal-hyprland) the client says so before any
-picker opens, and dry-run, guide and background (with `--private`) still
-work there. Freefall requests a cursor in the stream only when the portal
-advertises that option. If the portal cannot create a session, Freefall
-stops before sending the saved sharing choice and keeps it for the next run.
-The screen-share dialog is remembered (public #2608): Freefall asks the
-portal to keep the choice until revoked (`persist_mode` 2, on SelectSources
-for a screencast, on SelectDevices for screencast plus remote desktop) and
-sends back the `restore_token` the last Start returned, so after you allow
-it once (KDE: "allow without asking next time") the next run starts without
-the dialog. Tokens are kept in `~/.freefall/portal-restore/` (folder 0700,
-files 0600), one per session kind and source: full screen has its own, and
-a Private-mode window has one per `--private` name (the file is named by
-the SHA-256 of the whole name), so a window picked for one app is never
-restored for full screen or another app. `--private pid:N` is never
-remembered: a later process with that number is another app. When a
-remembered window is restored, the run prints one line naming the app and
-the token file to delete to pick another window. A token is used once and
-replaced by the new one. If the portal refuses a saved token, it is deleted
-and the dialog shows again; a cancelled dialog is not asked again in that
-run. To forget every choice, delete that folder (or revoke it in the
-desktop's settings).
+picker within 60 s`, without opening the picker again. Wayland needs KWin and accessibility for password masking.
+Drive also requires RemoteDesktop. Only a screen-only session can reuse
+a portal choice saved under `~/.freefall/portal-restore/`. Drive never
+requests persistence or supplies a saved token. Cancellation ends the
+request. See the [KDE safety checks](linux/kwin/README.md) for session
+requirements and limitations.
+
 In drive mode both input backends track the keys and buttons the agent
 holds and let go of them on Esc twice, a takeover, a failed post and exit (a
-held button goes back to where it went down first); `computer.input.nack`
+drag rolls back only while the original target can still be verified); `computer.input.nack`
 names what was released, and a hold counts as busy for takeover. With `--private NAME` on X11 the session starts on the monitor
 that shows most of the app's top window, as on Windows.
 After the Wayland portal opens the stream, Freefall waits up to 5 seconds
@@ -193,13 +176,9 @@ What has run where:
   full-screen and window capture against a loopback stub; GNOME (Ubuntu), a
   full-screen dry run against the brain with the fake model. KDE, wlroots
   and the RemoteDesktop portal still need live runs.
-- Wayland Private mode: requires the portal to report a window `source_type`
-  (ScreenCast v3+); streams with a monitor or omitted `source_type` are refused.
-  No frame of the picked window is sent until it is drawn: frames that are all
-  black (a buffer the compositor has not drawn into yet) are dropped, and the
-  session fails if none is drawn in 5 s. The portal still does not say which
-  process owns the picked window, so the binding is the user's pick in the
-  dialog.
+- KDE safety changes are tested with fixtures. Earlier captures on other
+  compositors predate the required KWin checks. Private Wayland capture
+  remains unavailable without process ownership evidence.
 
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in

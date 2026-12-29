@@ -76,6 +76,12 @@ pub struct PipeWireFrames {
 }
 
 impl FrameSource for PipeWireFrames {
+    fn take_frame(&self, timeout: Duration) -> Result<Option<RawFrame>, String> {
+        self.slot.take_frame(timeout)
+    }
+    fn discard_cached(&self) {
+        self.slot.clear_frame();
+    }
     fn latest_size(&self) -> Result<Option<[u32; 2]>, String> {
         self.slot.latest_size()
     }

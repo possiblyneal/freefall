@@ -253,6 +253,23 @@ impl FrameSlot {
         Ok(s.frame.clone())
     }
 
+    /// Consume a frame once. Damage-only streams can be quiet after a
+    /// single change. An unreadable buffer never counts as quiet.
+    pub fn take_frame(&self, timeout: Duration) -> Result<Option<RawFrame>, String> {
+        let state = self.state.lock().map_err(|_| "frame slot poisoned")?;
+        let (mut s, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |s| s.frame.is_none() && s.error.is_none())
+            .map_err(|_| "frame slot poisoned")?;
+        if let Some(reason) = &s.error {
+            return Err(reason.clone());
+        }
+        if let Some(skipped) = s.skipped {
+            return Err(skipped.explain().into());
+        }
+        Ok(s.frame.take())
+    }
+
     /// Wait until a valid frame is available or the stream fails, for at most `timeout`.
     pub fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String> {
         let deadline = Instant::now() + timeout;
@@ -536,6 +553,16 @@ mod tests {
             let err = slot.wait_frame(Duration::from_millis(20)).unwrap_err();
             assert!(err.contains(expected), "{skip:?}: {err}");
         }
+    }
+
+    #[test]
+    fn a_single_damage_frame_survives_until_consumed_once() {
+        let slot = FrameSlot::new();
+        slot.put(sample_frame(2, 2));
+        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), Some(sample_frame(2, 2)));
+        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), None);
+        slot.skip(Skip::Undrawn);
+        assert!(slot.take_frame(Duration::ZERO).is_err());
     }
 
     #[test]
