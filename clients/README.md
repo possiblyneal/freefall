@@ -132,8 +132,8 @@ Wayland needs the portal's RemoteDesktop interface; on a desktop whose
 portal has none (xdg-desktop-portal-hyprland) the client says so before any
 picker opens, and dry-run, guide and background (with `--private`) still
 work there. Freefall requests a cursor in the stream only when the portal
-advertises that option. A portal disconnect or a timeout while creating
-the session ends the attempt and leaves the saved sharing choice intact.
+advertises that option. If the portal cannot create a session, Freefall
+stops before sending the saved sharing choice and keeps it for the next run.
 The screen-share dialog is remembered (public #2608): Freefall asks the
 portal to keep the choice until revoked (`persist_mode` 2, on SelectSources
 for a screencast, on SelectDevices for screencast plus remote desktop) and

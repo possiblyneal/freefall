@@ -222,7 +222,7 @@ pub fn options(remote: bool, step: Step, token: Option<&str>) -> Vec<(&'static s
 }
 
 /// Start a portal session with the saved token, and keep the one `Start`
-/// returns. `attempt` runs the whole portal sequence with the token to send
+/// returns. `attempt` runs selection and startup with the token to send
 /// (None: the portal shows its dialog) and returns the session and the new
 /// token. A start that fails after sending a token forgets it and, unless
 /// the user cancelled, asks once more without it. A token that cannot be
@@ -237,8 +237,7 @@ pub fn start_with<S>(
     let saved = store.and_then(|s| s.load(key));
     let mut restored = saved.is_some();
     let result = match attempt(saved.as_deref()) {
-        // Losing the portal or timing out in CreateSession closes the bus
-        // connection. Neither means the portal rejected the saved choice.
+        // A closed bus connection cannot be reused for another attempt.
         Err(err) if err == crate::portal::PORTAL_GONE || err.starts_with(crate::portal::RESPONSE_TIMED_OUT) => {
             return Err(err);
         }

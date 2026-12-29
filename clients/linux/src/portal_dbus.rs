@@ -163,39 +163,52 @@ impl Portal {
     /// source), None for full screen. Shows the compositor's picker unless a
     /// saved restore token for this kind of session still works (public
     /// #2608, `restore`).
-    pub fn start(mut self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+    pub fn start(self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+        let key = restore::Key::new(remote, private);
+        self.start_with_store(&key, restore::store_for(&key).as_ref())
+    }
+
+    fn start_with_store(mut self, key: &restore::Key, store: Option<&restore::Store>) -> Result<PortalSession, String> {
+        let remote = key.remote;
+        let private = key.window_for.as_deref();
         if remote {
             self.require_remote_desktop()?;
         }
-        let key = restore::Key::new(remote, private);
-        let store = restore::store_for(&key);
-        let (session, restored) = restore::start_with(store.as_ref(), &key, |token| {
+        // CreateSession cannot reject a token. Only enter the retry logic
+        // once we have a session in which to present the saved choice.
+        let iface = if remote { RD } else { SC };
+        let mut first = Some(self.create_session(iface)?);
+        let (session, restored) = restore::start_with(store, key, |token| {
+            let session = match first.take() {
+                Some(session) => session,
+                None => self.create_session(iface)?,
+            };
             // The portal may show its picker (always without a saved choice,
             // and when the desktop refuses one): say so before waiting on it.
             println!(
                 "{}",
                 portal::picker_line(private, remote, token.is_some(), portal::PICKER_TIMEOUT)
             );
-            self.start_once(private.is_some(), remote, token)
+            self.start_once(session, private.is_some(), remote, token)
         })?;
         // A remembered window skips the picker: say which, and how to pick again.
-        if let (true, Some(s)) = (restored, &store)
-            && let Some(line) = restore::restored_line(&key, s)
+        if let (true, Some(s)) = (restored, store)
+            && let Some(line) = restore::restored_line(key, s)
         {
             println!("{line}");
         }
         Ok(session)
     }
 
-    /// One try at the whole portal sequence, sending `restore_token` when
+    /// One try at selection and startup, sending `restore_token` when
     /// given: the session and the new token `Start` returned.
     fn start_once(
         &mut self,
+        session: OwnedObjectPath,
         private: bool,
         remote: bool,
         restore_token: Option<&str>,
     ) -> Result<(PortalSession, Option<String>), String> {
-        let session = self.create_session(if remote { RD } else { SC })?;
         self.picker_until = Some(Instant::now() + portal::PICKER_TIMEOUT);
         let started = self.select_and_start(&session, private, remote, restore_token);
         self.picker_until = None;
@@ -1012,6 +1025,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("a rejected portal call kept its connection open");
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn failed_create_session_keeps_the_unused_token() {
+        let bus = crate::test_bus::TestBus::start();
+        let service = bus.connection().build().unwrap();
+        service.request_name(DESTINATION).unwrap();
+        // Own the name but never answer CreateSession.
+        let client = Portal {
+            conn: bus
+                .connection()
+                .method_timeout(Duration::from_millis(200))
+                .build()
+                .unwrap(),
+            tokens: 0,
+            picker_until: None,
+        };
+        let dir = std::env::temp_dir().join(format!("freefall-create-session-{}", std::process::id()));
+        let key = restore::Key::new(false, None);
+        let store = restore::Store::at(dir.clone());
+        store.save(&key, "saved").unwrap();
+        let error = client.start_with_store(&key, Some(&store)).err().unwrap();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(store.load(&key).as_deref(), Some("saved"));
+        store.forget(&key);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     struct SilentPortal;
