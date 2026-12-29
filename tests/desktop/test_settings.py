@@ -110,6 +110,22 @@ def test_settings_pages(prefs):
     settings.close()
 
 
+def test_microphone_default_is_chosen_at_startup(prefs):
+    from PySide6.QtWidgets import QComboBox, QLabel
+
+    app = QApplication.instance() or QApplication([])
+    prefs.set("microphone", "input.usb")
+    assert prefs.start()["microphone"] is None
+    settings = Settings(prefs, lambda: None, lambda: None)
+    settings.open_page("Voice")
+    app.processEvents()
+    assert any(w.currentText() == "Not connected (system default)" for w in settings.findChildren(QComboBox))
+    assert any("during a recording" in w.text() and "startup" in w.text() for w in settings.findChildren(QLabel))
+    prefs.devices = {"input.usb": "USB microphone"}
+    assert prefs.start()["microphone"] == "input.usb"
+    settings.close()
+
+
 def test_wallet_controls(prefs, monkeypatch):
     from PySide6.QtWidgets import QComboBox, QPushButton, QLineEdit, QMessageBox
     from PySide6.QtTest import QTest

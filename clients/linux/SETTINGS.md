@@ -21,8 +21,10 @@ Rust client gets the owner token and session preferences. A change in
 model or sharing scope requires another disclosure. The session also
 checks recipients announced by the brain.
 
-**Voice** lists PipeWire sources through `pactl`. The system default
-applies when a source disappears. Local model downloads use the existing
+**Voice** lists PipeWire sources through `pactl`. Freefall uses the system
+default if the selected microphone is missing at startup. Unplugging it
+during a recording does not switch that recording to another microphone.
+Local model downloads use the existing
 speech-model installer with file verification. They require the
 `local-stt` extra on Python 3.12 or 3.13. Voice output and speed
 adjustment are unavailable. Plasma makes the final decision on global

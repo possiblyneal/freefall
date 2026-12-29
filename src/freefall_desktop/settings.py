@@ -243,7 +243,9 @@ class Settings(QWidget):
         f.addRow("Format", label("24 kHz mono, 40 ms chunks"))
         f.addRow(
             label(
-                "The microphone opens while you hold the talk keys, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default."
+                "The microphone opens while you hold the talk keys and stays open while Live is on. "
+                "If the selected microphone is missing at startup, Freefall uses the system default. "
+                "It won't switch microphones during a recording."
             )
         )
         f = self.group("Speech to text")
