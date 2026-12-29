@@ -28,13 +28,15 @@ esac
 # Prefer the distribution Qt build so that Plasma's platform theme, style
 # and Wayland plugins have the same ABI as the application.
 if /usr/bin/python3 -I -c 'from PySide6 import QtWidgets, QtNetwork' 2>/dev/null; then
-    /usr/bin/python3 -m venv --system-site-packages "$prefix"
+    /usr/bin/python3 -I -m venv --system-site-packages "$prefix"
     extra=local-stt
 else
-    python3 -m venv "$prefix"
+    python3 -I -m venv "$prefix"
     extra=desktop,local-stt
 fi
-"$prefix/bin/python" -m pip install ".[$extra]"
+# Resolve dependencies with the launcher's import path. A system-site
+# venv would otherwise count packages from the user's site directory.
+"$prefix/bin/python" -I -m pip install ".[$extra]"
 ln -sfn "$client" "$prefix/bin/freefall-linux"
 "$prefix/bin/python" -I -c 'from PIL import Image
 import sys
