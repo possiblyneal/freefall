@@ -518,6 +518,12 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if self.cfg.mode == Mode::Background
+            && self.tables.back().is_some_and(|(_, table)| table.elements.is_empty())
+            && let Some(hint) = self.b.ax.empty_table_hint()
+        {
+            return Err(hint.into());
+        }
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 

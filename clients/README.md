@@ -75,8 +75,12 @@ names this flag.
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
-In Linux Background mode, share one app with `--private`. Freefall can
-press a listed control or type into a listed field without moving keyboard
+In Linux Background mode, share one app with `--private`. If the app
+has not registered with AT-SPI, enable accessibility and restart the app.
+If it registered but the control list is empty, open the view you want
+and retry. In both cases Freefall stops before submitting the task.
+
+Freefall can press a listed control or type into a listed field without moving keyboard
 focus. For example, `type #8 "hello"` uses the offline safety check and
 writes to field 8 only while the same list still applies. If the list
 changes, check the number again. Freefall refuses ambiguous controls and

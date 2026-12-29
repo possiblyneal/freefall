@@ -16,6 +16,7 @@ pub struct AtspiAx<S: Source> {
     /// Objects behind the last tree read (the session re-reads right before acting).
     listed: Vec<Listed>,
     last_target: Option<TargetBinding>,
+    registered: bool,
 }
 
 impl<S: Source> AtspiAx<S> {
@@ -25,16 +26,27 @@ impl<S: Source> AtspiAx<S> {
             probe,
             listed: Vec::new(),
             last_target: None,
+            registered: false,
         }
     }
 }
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
+        let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
+        self.registered = !apps.is_empty();
+        let (roots, listed) = atspi::read_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps);
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)
+    }
+
+    fn empty_table_hint(&self) -> Option<&'static str> {
+        Some(if self.registered {
+            "The app registered with AT-SPI but exposed no usable controls. Open the target view and retry, or use Drive mode."
+        } else {
+            "The app is not registered with AT-SPI. Enable accessibility in the app, restart it and retry."
+        })
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
@@ -84,6 +96,53 @@ mod tests {
     use crate::atspi::tests::{Alive, FakeBus, obj};
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    #[test]
+    fn background_task_needs_a_registered_target_with_usable_controls() {
+        use freefall_client_core::privacy::CaptureScope;
+        use freefall_client_core::protocol::Mode;
+        use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+        use freefall_client_core::{Client, ClientConfig, fakes};
+        use std::time::Duration;
+
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut empty = FakeBus::fixture();
+        for (_, children, _) in empty.nodes.values_mut() {
+            children.clear();
+        }
+        for (bus, hint) in [
+            (FakeBus::default(), Some("not registered with AT-SPI")),
+            (empty, Some("exposed no usable controls")),
+            (FakeBus::fixture(), None),
+        ] {
+            let (mut backends, handles) = fakes::backends(Some(target));
+            backends.ax = Box::new(AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)])))));
+            let mut cfg = ClientConfig::new(crate::CLIENT_NAME);
+            cfg.mode = Mode::Background;
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: target,
+                name: "FixtureApp".into(),
+            };
+            let (client, mut brain) = mem_pair();
+            let mut client = Client::new(cfg, client, backends);
+            assert!(client.capture_once().unwrap());
+            let result = client.send_text("press Go");
+            if let Some(hint) = hint {
+                assert!(result.unwrap_err().contains(hint));
+            } else {
+                result.unwrap();
+            }
+            let mut submitted = false;
+            while let Some(event) = brain.recv(Duration::ZERO).unwrap() {
+                if let Incoming::Text(line) = event {
+                    submitted |= line.contains("input.text.append");
+                }
+            }
+            assert_eq!(submitted, hint.is_none());
+            assert!(handles.posted.borrow().is_empty());
+        }
+    }
 
     #[test]
     fn acts_on_the_listed_object_and_refuses_stale_ones() {
