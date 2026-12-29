@@ -785,6 +785,11 @@ fn send_event(x: &X11, event: &PlannedEvent) -> Result<(), String> {
 }
 
 impl Input for XTestInput {
+    #[cfg(target_os = "linux")]
+    fn opener(&self) -> Option<freefall_client_core::backend::Opener> {
+        Some(crate::input::opener::open)
+    }
+
     fn name(&self) -> &'static str {
         "xtest"
     }

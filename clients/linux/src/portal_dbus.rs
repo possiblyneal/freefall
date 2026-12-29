@@ -645,6 +645,11 @@ fn send_event(s: &PortalSession, private: bool, event: &PlannedEvent) -> Result<
 }
 
 impl Input for RemoteInput {
+    #[cfg(target_os = "linux")]
+    fn opener(&self) -> Option<freefall_client_core::backend::Opener> {
+        Some(crate::input::opener::open)
+    }
+
     fn name(&self) -> &'static str {
         "portal-remote-desktop"
     }

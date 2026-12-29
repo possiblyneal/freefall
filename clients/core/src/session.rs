@@ -299,6 +299,8 @@ pub struct Client<T: Transport> {
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
+    opened_app: Option<String>,
+    open_task: Option<Value>,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
@@ -364,6 +366,8 @@ impl<T: Transport> Client<T> {
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
+            opened_app: None,
+            open_task: None,
             stopped: false,
             monitor: None,
             clicked: None,
@@ -746,7 +750,18 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(task) => {
+                if task.state == "active" && self.open_task.as_ref() != Some(&task.task_id) {
+                    self.open_task = Some(task.task_id.clone());
+                    self.opened_app = None;
+                } else if matches!(task.state.as_str(), "done" | "failed" | "stopped")
+                    && self.open_task.as_ref() == Some(&task.task_id)
+                {
+                    self.open_task = None;
+                    self.opened_app = None;
+                }
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -818,7 +833,14 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        // An OS launcher needs no input target. All other Background actions still do.
+        let launch = matches!(line, Line::Open { .. }) && self.b.input.opener().is_some();
+        safety::check_mode(
+            self.cfg.mode,
+            c.mode,
+            self.cfg.drive_consent,
+            target.is_some() || launch,
+        )?;
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -1005,14 +1027,32 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`, `Calculator` is the
-    /// `CalculatorApp` it is shared as). Dry-run plans it. The shared app is
-    /// open while its bound process runs (the Windows client opens it at the
-    /// start when it was not), so that answers `already-open` instead
-    /// of a refusal the planner kept working around. Anything else: the
-    /// clients have no launcher, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
+        if let Some(open) = self.b.input.opener() {
+            let binding = self.binding();
+            if let Some(target) = binding {
+                if self.b.probe.start_time(target.pid) != Some(target.start_time) {
+                    return Err("target_exited".into());
+                }
+                if !self
+                    .b
+                    .capture
+                    .windows()
+                    .iter()
+                    .any(|w| w.owner == target && w.on_screen)
+                {
+                    return Err("target_not_shown".into());
+                }
+            }
+            let kind = open(name, self.cfg.mode, binding, &mut self.opened_app)?;
+            let via = if self.cfg.mode == Mode::DryRun {
+                "dry-run"
+            } else {
+                "workspace"
+            };
+            return Ok(json!({"via":via,"open":kind}));
+        }
+        // Without a launcher a bound, visible app is already open.
         if let CaptureScope::Private {
             name: target, binding, ..
         } = &self.cfg.scope

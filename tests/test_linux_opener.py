@@ -1,0 +1,137 @@
+"""Linux desktop services at the Swift OpenTarget boundary."""
+
+import os
+import runpy
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+SCRIPT = Path(__file__).parents[1] / "clients/linux/src/input/xdg.py"
+xdg = SimpleNamespace(**runpy.run_path(str(SCRIPT)))
+
+
+@pytest.mark.parametrize(
+    "name,code",
+    [
+        ("file:///etc/passwd", 20),
+        ("javascript:alert(1)", 20),
+        ("SSH://user@example.org", 20),
+        ("https:///missing", 21),
+        ("https://example.org:65536", 21),
+        ("https://user@example.org", 21),
+        ("https://example.org/%E2%80%AEfdp.exe", 21),
+        ("https://example.org/%ff", 21),
+        ("mailto:a@example.org?cc=someone", 21),
+        ("mailto:a@example.org?subject=x%0Aheader", 21),
+        ("mailto:a@example.com,b@example.org", 21),
+        ("https://example.org/%00", 21),
+    ],
+)
+def test_invalid_destinations(name, code):
+    with pytest.raises(SystemExit) as refused:
+        xdg.link(name)
+    assert refused.value.code == code
+
+
+class App:
+    def __init__(self, name, desktop, visible=True):
+        self.name = name
+        self.desktop = desktop
+        self.visible = visible
+        self.calls = []
+
+    def should_show(self):
+        return self.visible
+
+    def get_name(self):
+        return self.name
+
+    def get_id(self):
+        return self.desktop
+
+    def get_executable(self):
+        return os.readlink("/proc/self/exe")
+
+    def get_supported_types(self):
+        return ["x-scheme-handler/https"]
+
+    def supports_uris(self):
+        return True
+
+    def launch_uris(self, urls, _):
+        self.calls.append(urls)
+        return True
+
+    def launch(self, files, _):
+        self.calls.append(files)
+        return False
+
+
+def launch(name, *apps, dry=False, private=False, previous=""):
+    identity = [str(os.getpid()), Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]] if private else []
+    gio = SimpleNamespace(AppInfo=SimpleNamespace(get_all=lambda: apps))
+    return xdg.dispatch(name, previous, dry, identity, gio, None)
+
+
+def test_kde_alias_localized_name_hidden_and_failure():
+    # Cases adapted from walidboulanouar/freefall PRs 1916 and 1396.
+    app = App("Configurações do sistema", "org.kde.systemsettings.desktop")
+    for name in ["settings", "Configurações do Sistema", "org.kde.systemsettings"]:
+        assert launch(name, app, dry=True) == (10, app.desktop)
+    assert not app.calls
+    with pytest.raises(SystemExit) as error:
+        launch("settings", app)
+    assert error.value.code == 1
+    for name in ("settings --help", "unknown", "settings; echo bad", "secret"):
+        with pytest.raises(SystemExit) as missing:
+            launch(name, app, App("secret", "hidden.desktop", False))
+        assert missing.value.code == 23
+    assert app.calls == [[]]
+
+
+def test_browser_routing_dry_run_and_private(tmp_path):
+    app = App("Browser", "browser.desktop")
+    link = "https://example.org"
+    assert launch(link, app, dry=True) == (12, "")
+    assert launch("mailto:a@example.org?subject=Hi%20there", app, dry=True) == (13, "")
+    assert launch(str(tmp_path), app, dry=True) == (11, "")
+    assert not app.calls
+    launch(link, app, private=True)
+    launch(link, app, previous=app.desktop)
+    assert app.calls == [[link], [link]]
+    for name in ("mailto:a@example.org", str(tmp_path)):
+        with pytest.raises(SystemExit) as refused:
+            launch(name, app, private=True)
+        assert refused.value.code == 22
+    with pytest.raises(SystemExit) as ambiguous:
+        launch(link, app, App("Other", "other.desktop"), private=True)
+    assert ambiguous.value.code == 22
+    file = tmp_path / "script"
+    file.touch(mode=0o700)
+    with pytest.raises(SystemExit) as refused:
+        launch(str(file), app, dry=True)
+    assert refused.value.code == 23
+
+
+def test_real_gio_resolution_without_launching(tmp_path):
+    py = Path("/usr/bin/python3")
+    if not py.exists() or subprocess.run([str(py), "-I", "-c", "from gi.repository import Gio"]).returncode:
+        pytest.skip("Debian python3-gi required")
+    apps = tmp_path / "applications"
+    apps.mkdir()
+    (apps / "org.kde.kcalc.desktop").write_text("[Desktop Entry]\nType=Application\nName=KCalc\nExec=/bin/false\n")
+    (tmp_path / "Downloads").mkdir()
+    for name, code in [
+        ("calculator", 10),
+        ("downloads folder", 11),
+        ("https://example.org", 12),
+        ("mailto:x@example.org", 13),
+    ]:
+        r = subprocess.run(
+            [str(py), "-I", str(SCRIPT), "dry-run"],
+            input=(name + "\0").encode(),
+            env=dict(HOME=str(tmp_path), XDG_DATA_HOME=str(tmp_path), XDG_DATA_DIRS=str(tmp_path), PATH="/usr/bin"),
+        )
+        assert r.returncode == code

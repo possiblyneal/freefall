@@ -73,7 +73,13 @@ pub enum TypedCheck {
     Unverified(&'static str),
 }
 
+/// Resolve and optionally launch a target. The last app id belongs only to this task.
+pub type Opener = fn(&str, Mode, Option<TargetBinding>, &mut Option<String>) -> Result<&'static str, String>;
+
 pub trait Input {
+    fn opener(&self) -> Option<Opener> {
+        None
+    }
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     /// The read-back of the text the last `post` typed: `None` when it typed
