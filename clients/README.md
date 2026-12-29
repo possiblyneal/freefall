@@ -86,7 +86,8 @@ writes to field 8 only while the same list still applies. If the list
 changes, check the number again. Freefall refuses ambiguous controls and
 checks for AT-SPI `EditableText` before typing. If the app lacks that
 interface or refuses insertion, enter the text manually or use Drive.
-Check the field before retrying if the app did not confirm the write.
+Freefall checks that the field grew and reads back the inserted text.
+If it cannot confirm the write, check the field before retrying.
 For Chromium controls, it tries `doDefault` only when no more specific
 press action is available. Use Drive for instant scrolling, pointer clicks
 and tab shortcuts. Background rejects those commands before dispatch.
