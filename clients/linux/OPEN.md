@@ -11,11 +11,13 @@ directory, or dispatches a validated HTTP, HTTPS or mail draft URI.
   instance. Only a unique matching desktop entry can receive a web URL,
   and it must advertise that scheme. Freefall addresses the existing
   D-Bus owner directly through `org.freedesktop.Application.Open` after
-  verifying its process ID. Browsers without that interface cannot
+  verifying its process ID. A foreground request to open the bound
+  application also requires that owner for `Activate`. Browsers without that interface cannot
   receive Private links. Folders and drafts are refused.
   Wrapper scripts and multiple launchers for the same executable can
   prevent verification.
-- A browser opened earlier in the task takes precedence over the default.
+- The last app opened in the task takes precedence if it handles the web
+  scheme. Opening a folder clears that choice.
   Plasma controls focus. The adapter cannot identify the frontmost Wayland
   browser. A timeout after five seconds means a handler could still open.
 

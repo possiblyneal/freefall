@@ -19,6 +19,9 @@ xdg = SimpleNamespace(**runpy.run_path(str(SCRIPT)))
         ("javascript:alert(1)", 20),
         ("SSH://user@example.org", 20),
         ("https:///missing", 21),
+        ("https://exa^mple.org", 21),
+        ("https://exa|mple.org", 21),
+        ("https://[::1]x", 21),
         ("https://example.org:65536", 21),
         ("https://user@example.org", 21),
         ("https://example.org/%E2%80%AEfdp.exe", 21),
@@ -84,7 +87,7 @@ class Bus:
         return ()
 
 
-def launch(name, *apps, dry=False, private=False, previous="", bus=None):
+def launch(name, *apps, dry=False, private=False, previous="", bus=None, activate=False):
     identity = [str(os.getpid()), Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]] if private else []
     gio = SimpleNamespace(
         AppInfo=SimpleNamespace(get_all=lambda: apps),
@@ -93,7 +96,22 @@ def launch(name, *apps, dry=False, private=False, previous="", bus=None):
         bus_get_sync=lambda *_: bus,
     )
     glib = SimpleNamespace(Variant=lambda sig, args: args, Error=RuntimeError)
-    return xdg.dispatch(name, previous, dry, identity, gio, glib)
+    return xdg.dispatch(name, previous, dry, identity, gio, glib, activate=activate)
+
+
+def test_words_require_a_unique_last_word_and_three_characters():
+    apps = [
+        App(name, str(i) + ".desktop")
+        for i, name in enumerate(("Time Machine", "Find My", "ABC Go", "Editor Pro 2025", "Team Editor", "Two Editors"))
+    ]
+    for query in ("Time", "Find", "Go", "Edit", "Team"):
+        with pytest.raises(SystemExit) as refused:
+            launch(query, *apps, dry=True)
+        assert refused.value.code == 23
+    for query, index in (("Machine Time", 0), ("Pro", 3), ("Editor", 4)):
+        assert launch(query, *apps, dry=True) == (10, apps[index].desktop)
+    with pytest.raises(SystemExit):
+        launch("Editor", *apps, App("Other Editor", "other.desktop"), dry=True)
 
 
 def test_kde_alias_localized_name_hidden_and_failure():
@@ -127,6 +145,12 @@ def test_browser_routing_dry_run_and_private(tmp_path):
     bus.owner_pid = os.getpid()
     launch(link, app, private=True, bus=bus)
     assert bus.calls == [(":1.24", "Open", ([link], {}))]
+    launch("Browser", app, private=True, bus=bus, activate=True)
+    assert bus.calls[-1] == (":1.24", "Activate", ({},))
+    bus.owner_pid += 1
+    with pytest.raises(SystemExit) as denied:
+        launch("Browser", app, private=True, bus=bus, activate=True)
+    assert denied.value.code == 22 and len(bus.calls) == 2
     launch(link, app, previous=app.desktop)
     assert app.calls == [[link]]
     for name in ("mailto:a@example.org", str(tmp_path)):
@@ -149,10 +173,13 @@ def test_real_gio_resolution_without_launching(tmp_path):
         pytest.skip("Debian python3-gi required")
     apps = tmp_path / "applications"
     apps.mkdir()
-    (apps / "org.kde.kcalc.desktop").write_text("[Desktop Entry]\nType=Application\nName=KCalc\nExec=/bin/false\n")
+    (apps / "org.kde.kcalc.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=KCalc\nName[fr]=Calculatrice\nExec=/bin/false\n"
+    )
     (tmp_path / "Downloads").mkdir()
     for name, code in [
         ("calculator", 10),
+        ("Calculatrice", 10),
         ("downloads folder", 11),
         ("https://example.org", 12),
         ("mailto:x@example.org", 13),

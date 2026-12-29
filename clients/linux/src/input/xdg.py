@@ -28,7 +28,11 @@ def link(name):
                 k.partition("=")[0].lower() not in ("subject", "body") or "=" not in k for k in url.query.split("&")
             ):
                 raise SystemExit(21)
-        elif not url.hostname or "%" in url.netloc or "@" in url.netloc or url.port == 0 or url.netloc.endswith(":"):
+        elif (
+            not url.hostname
+            or url.port == 0
+            or not re.fullmatch(r"(?:[A-Za-z0-9._~!$&'()*+,;=-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?", url.netloc)
+        ):
             raise SystemExit(21)
         return url.scheme
     except ValueError:
@@ -72,9 +76,33 @@ ALIASES = {
 }
 
 
+def translated(app, glib):
+    # GIO returns only the current locale. Read all published names, giving
+    # the untranslated name and desktop ID priority over translations.
+    yield app.get_name().casefold()
+    if not hasattr(app, "get_filename"):
+        return
+    try:
+        entry = glib.KeyFile.new()
+        entry.load_from_file(app.get_filename(), glib.KeyFileFlags.KEEP_TRANSLATIONS)
+        for key in entry.get_keys("Desktop Entry")[0]:
+            if key.startswith("Name["):
+                yield entry.get_string("Desktop Entry", key).casefold()
+    except glib.Error:
+        return
+
+
+def by_word(query, app):
+    want = re.split(r"[\s_-]+", query)
+    words = re.split(r"[\s_-]+", app.get_name().casefold())
+    last = next((word for word in reversed(words) if not word.isnumeric()), None)
+    return len("".join(want)) >= 3 and last in want and set(want) <= set(words)
+
+
 def names(app):
     desktop = app.get_id().removesuffix(".desktop").casefold()
-    return (app.get_name().casefold(), desktop, desktop.split(".")[-1])
+    name = app.get_string("Name") if hasattr(app, "get_string") else app.get_name()
+    return ((name or "").casefold(), desktop, desktop.split(".")[-1])
 
 
 def resolve(name, apps, glib):
@@ -88,13 +116,17 @@ def resolve(name, apps, glib):
         if not (path and path.is_dir() and (low == "home" or low.endswith(" folder"))):
             want = low.removesuffix(" app").removesuffix(".desktop").strip()
             alias = ALIASES.get(want)
-            words = set(re.findall(r"\w+", want))
+            matches = []
             for query in (want, alias):
-                matches = [a for a in apps if query and query in names(a)]
+                if not query:
+                    continue
+                matches = [a for a in apps if query in names(a)]
+                if not matches:
+                    matches = [a for a in apps if query in translated(a, glib)]
                 if matches:
                     break
-            if not matches and not path and words and re.fullmatch(r"[\w ]+", want):
-                matches = [a for a in apps if words <= set(re.findall(r"\w+", a.get_name().casefold()))]
+            if not matches and not path:
+                matches = [a for a in apps if by_word(want, a)]
             if len(matches) > 1:
                 raise SystemExit(23)
             if matches:
@@ -148,8 +180,8 @@ def private_open(app, identity, uri, dry, gio, glib):
             owner,
             path,
             "org.freedesktop.Application",
-            "Open",
-            glib.Variant("(asa{sv})", ([uri], {})),
+            "Open" if uri else "Activate",
+            glib.Variant("(asa{sv})", ([uri], {})) if uri else glib.Variant("(a{sv})", ({},)),
             None,
             gio.DBusCallFlags.NO_AUTO_START,
             2000,
@@ -207,7 +239,9 @@ def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=
             )
             ok = True
         elif identity and kind == 10:
-            ok = True  # the verified, shared window is already open
+            if not background:
+                private_open(app, identity, None, dry, gio, glib)
+            ok = True
         elif app:
             ok = app.launch_uris([uri], None) if uri else app.launch([], None)
         else:
