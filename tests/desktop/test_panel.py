@@ -191,3 +191,45 @@ def test_single_session_tray_and_provider_consent(monkeypatch, tmp_path):
     desktop.settings.hide()
     app.aboutToQuit.disconnect(desktop.close)
     app.processEvents()
+
+
+def test_launcher_second_process_reuses_panel(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    # The launcher owns the real Qt lock and socket. Only discovery and the
+    # desktop bus are disabled. Never open a portal or a wallet in this test.
+    runtime = tmp_path / "run"
+    runtime.mkdir(mode=0o700)
+    env = dict(
+        os.environ,
+        HOME=str(tmp_path),
+        XDG_CONFIG_HOME=str(tmp_path),
+        XDG_RUNTIME_DIR=str(runtime),
+        QT_QPA_PLATFORM="offscreen",
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/missing",
+    )
+    # The /proc alias keeps AF_UNIX paths below the kernel limit
+    # even in a long CI checkout. The process changes to the private fixture.
+    script = """
+from freefall.desktop import __main__ as shell
+shell.Job.start=lambda _:None
+shell.QStandardPaths.writableLocation=lambda _:'/proc/self/cwd'
+raise SystemExit(shell.main())
+"""
+    env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in sys.path if p)
+    argv = [sys.executable, "-c", script]
+    first = subprocess.Popen(argv, cwd=tmp_path, env=env)
+    try:
+        for _ in range(300):
+            if (tmp_path / "ai.freefall.app").is_socket() or first.poll() is not None:
+                break
+            time.sleep(0.1)
+        assert first.poll() is None
+        assert (tmp_path / "ai.freefall.app").is_socket()
+        subprocess.run(argv, cwd=tmp_path, env=env, check=True, timeout=30)
+        assert first.poll() is None
+    finally:
+        first.terminate()
+        first.wait(10)

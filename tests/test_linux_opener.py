@@ -91,6 +91,7 @@ def test_kde_alias_localized_name_hidden_and_failure():
     assert app.calls == [[]]
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="Linux process binding")
 def test_browser_routing_dry_run_and_private(tmp_path):
     app = App("Browser", "browser.desktop")
     link = "https://example.org"

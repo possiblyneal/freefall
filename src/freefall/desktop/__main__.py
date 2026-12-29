@@ -171,7 +171,7 @@ def main():
     path = root + "/ai.freefall.app"
     lock = QLockFile(path + ".lock")
     lock.setStaleLockTime(0)
-    if not lock.tryLock():
+    if not lock.tryLock(0):
         peer = QLocalSocket()
         peer.connectToServer(path)
         return 0 if peer.waitForConnected(1000) else 1
