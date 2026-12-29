@@ -142,3 +142,26 @@ def test_a_blank_or_non_text_value_is_no_key():
     reg = _Registry({("user", user[1]): {KEY: ("  ", 1)}, ("system", system[1]): {KEY: (7, 4)}})
     assert read_windows_env(reg, KEY) is None
     assert read_windows_env(_Registry({}), KEY) is None, "no Environment key at all"
+
+
+@pytest.mark.parametrize("provider,expected", [("fake:demo", None), ("openrouter:test", KEY)])
+def test_linux_replies_before_loading_task_modules(monkeypatch, provider, expected):
+    from freefall.server import session
+
+    monkeypatch.delenv(KEY, raising=False)
+    events = []
+    load = session.load_task_modules
+    emit = session.Session.emit
+
+    def record_load():
+        events.append("load")
+        load()
+
+    async def record(self, kind, **data):
+        await emit(self, kind, **data)
+        events.append(kind)
+
+    monkeypatch.setattr(session, "load_task_modules", record_load)
+    monkeypatch.setattr(session.Session, "emit", record)
+    assert created("linux", provider).get("missing_key_env") == expected
+    assert events.index("session.created") < events.index("load")

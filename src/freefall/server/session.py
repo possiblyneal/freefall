@@ -782,11 +782,8 @@ class Session:
         # own key screen. Report the variable name, never its value.
         startup = {}
         if platform in ("windows", "linux"):
-            load_task_modules()  # MissingKey
-            try:
-                self.require_key(self.cfg.provider)
-            except MissingKey as exc:
-                startup["missing_key_env"] = exc.env
+            if missing := self.missing_key(self.cfg.provider):
+                startup["missing_key_env"] = missing[1]
         await self.emit(
             "session.created",
             **startup,
@@ -1598,8 +1595,8 @@ class Session:
         if self.turn_busy():
             raise ValueError("busy, stop the active task first")
 
-    def require_key(self, spec):
-        """Raise MissingKey when `spec` needs an API key that is not set."""
+    def missing_key(self, spec) -> tuple[str, str] | None:
+        """Check credentials without importing the task path before session.created."""
         from ..cli import _key_vendor
 
         vendor = _key_vendor(spec)
@@ -1613,7 +1610,12 @@ class Session:
             )
         if vendor is not None and self.cfg.api_key(vendor) is None:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
-            raise MissingKey(vendor, envs[0], self.platform)
+            return vendor, envs[0]
+        return None
+
+    def require_key(self, spec):
+        if missing := self.missing_key(spec):
+            raise MissingKey(*missing, self.platform)
 
     def planning_brain(self, provider=None, decider=None, *, replay=False):
         """The brain for a planned task, or for a saved routine (`replay`:
