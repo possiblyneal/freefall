@@ -82,7 +82,8 @@ writes to field 8 only while the same list still applies. If the list
 changes, check the number again. Freefall refuses ambiguous controls and
 checks that a Qt field supports AT-SPI `EditableText` before typing.
 For Chromium controls, it tries `doDefault` only when no more specific
-press action is available.
+press action is available. Use Drive for instant scrolling, pointer clicks
+and tab shortcuts. Background rejects those commands before dispatch.
 
 If the Wayland stop shortcut is removed or loses its keys, the shortcut
 session closes, or the portal restarts, the monitor stops the run. Rebinding
