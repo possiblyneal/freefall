@@ -32,7 +32,7 @@ def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_don
     posted at 1.5) and an element table: `changed` (the result label now says
     "3 results"), `unchanged` (an `unchanged` update for the same table),
     `stale` (new contents, but read for a frame before the post-action one)
-    or None (no table update), or `elsewhere` (only the clock elsewhere in
+    or None (no table update), or `elsewhere` (only an unrelated control in
     the window changed: not tied to the click, as reviewed).
     The label the click lands on is what changes in the other cases."""
     decider = FakeDecider({"risk": 0, "step_done": p})
@@ -46,8 +46,12 @@ def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_don
         verify_done=verify_done,
     )
     brain.elements = ElementStore()
-    label = dict(LABEL, role="button", title="Search") if linux else LABEL
-    brain.elements.put(table(label, CLOCK, seq=1, size=SIZE))
+    # AT-SPI buttons expose a name as their title, without a text value.
+    label = dict(LABEL, role="button", id=None, title="Search", value=None) if linux else LABEL
+    changed = dict(label, title="3 results") if linux else dict(label, value="3 results")
+    other = dict(CLOCK, role="button", id=None, title="Inbox", value=None) if linux else CLOCK
+    elsewhere = dict(other, title="New mail") if linux else dict(other, value="10:42")
+    brain.elements.put(table(label, other, seq=1, size=SIZE))
     original = brain.executor.execute
 
     async def execute(cmd, frame):
@@ -60,11 +64,11 @@ def run(*, p=0.9, captured=1.6, push_frame=True, new_table="changed", verify_don
                 brain.ring.push(Frame(frame.jpeg, *SIZE, t, display=DISPLAY, changed=False, meta=meta))
             after = brain.ring.seq
             if new_table == "changed":
-                brain.elements.put(table(dict(label, value="3 results"), CLOCK, table="t2", seq=after, size=SIZE))
+                brain.elements.put(table(changed, other, table="t2", seq=after, size=SIZE))
             elif new_table == "elsewhere":
-                brain.elements.put(table(label, dict(CLOCK, value="10:42"), table="t2", seq=after, size=SIZE))
+                brain.elements.put(table(label, elsewhere, table="t2", seq=after, size=SIZE))
             elif new_table == "stale":
-                brain.elements.put(table(dict(label, value="3 results"), CLOCK, table="t2", seq=seq, size=SIZE))
+                brain.elements.put(table(changed, other, table="t2", seq=seq, size=SIZE))
             elif new_table == "unchanged":
                 brain.elements.receive(dict(table="t1", frame_seq=after, frame=list(SIZE), unchanged=True))
             res.posted_client_t, res.posted_t = 1.5, t + 0.05
