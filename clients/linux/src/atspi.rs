@@ -23,15 +23,15 @@ pub fn role(name: &str) -> (&'static str, bool) {
     match name {
         "password text" => ("field", true),
         "push button" | "toggle button" | "button" => ("button", false),
-        "text" | "entry" | "editbar" => ("field", false),
+        "text" | "entry" | "editbar" | "search box" | "text box" => ("field", false),
         "terminal" => ("terminal", false), // not a text field for the focus floor: Return runs a command
         "link" => ("link", false),
-        "page tab" => ("tab", false),
+        "page tab" | "tab" => ("tab", false),
         "menu item" | "check menu item" | "radio menu item" => ("menuitem", false),
         "table cell" => ("cell", false),
         "list item" | "table row" | "tree item" => ("row", false),
-        "check box" => ("checkbox", false),
-        "radio button" => ("radio", false),
+        "check box" | "checkbox" | "switch" => ("checkbox", false),
+        "radio button" | "radio" => ("radio", false),
         "combo box" => ("combobox", false),
         "slider" | "spin button" => ("slider", false),
         "label" | "static" | "paragraph" | "heading" | "caption" => ("text", false),
@@ -829,6 +829,45 @@ pub mod tests {
         fn start_time(&self, pid: u32) -> Option<u64> {
             self.0.get(&pid).copied()
         }
+    }
+
+    #[test]
+    fn gtk4_roles_preserve_labels_and_bounds_without_reading_passwords() {
+        let mut bus = FakeBus::fixture();
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        bus.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.role_name = "text box".into();
+        let cases = [
+            ("checkbox", "checkbox"),
+            ("radio", "radio"),
+            ("tab", "tab"),
+            ("search box", "field"),
+            ("text box", "field"),
+            ("switch", "checkbox"),
+        ];
+        for (i, (role, _)) in cases.iter().enumerate() {
+            let id = obj(":1.5", &format!("/gtk{i}"));
+            bus.add(
+                id.clone(),
+                role,
+                0,
+                role,
+                [110, 200 + 25 * i as i32, 100, 22],
+                vec![],
+                None,
+            );
+            bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.push(id);
+        }
+        let (roots, _) = read_tree(&mut bus, target, &probe, [100., 100., 400., 300.], [400, 300]).unwrap();
+        let (rows, _) = element_table(&roots, target, [400, 300]);
+        for (i, (name, role)) in cases.into_iter().enumerate() {
+            let row = rows.iter().find(|e| e.title.as_deref() == Some(name)).unwrap();
+            assert_eq!(row.role, role);
+            assert_eq!([row.x, row.y, row.w, row.h], [10, 100 + 25 * i as i64, 100, 22]);
+        }
+        assert!(rows.iter().any(|e| e.role == SECURE_ROLE && e.value.is_none()));
+        assert!(!bus.text_reads.contains(&obj(":1.5", "/pw")));
+        assert!(!format!("{rows:?}").contains("hunter2"));
     }
 
     #[test]

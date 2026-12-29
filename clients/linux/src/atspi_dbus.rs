@@ -205,7 +205,9 @@ impl Source for DbusSource {
     fn do_action(&mut self, o: &ObjRef, preferred: &[&str]) -> Result<(), String> {
         // The count and one name at a time, never GetActions: Ubuntu 22.04's
         // at-spi2-atk aborts the application on it (press_action_index).
-        let count: i32 = self.prop(&o.bus, &o.path, ACTION, "NActions")?;
+        let count: i32 = self
+            .prop(&o.bus, &o.path, ACTION, "NActions")
+            .map_err(|err| format!("cannot read press actions for this element: {err}"))?;
         if count <= 0 {
             return Err("bad_command: the element has no action".into());
         }
