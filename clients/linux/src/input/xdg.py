@@ -115,7 +115,49 @@ def bound(app, identity):
     )
 
 
-def dispatch(name, previous, dry, identity, gio, glib):
+def private_open(app, identity, uri, dry, gio, glib):
+    # An interpreter or a profile can serve multiple desktop apps. Deliver
+    # only to an already running, unique bus owner with the bound PID.
+    service = app.get_id().removesuffix(".desktop")
+    if not re.fullmatch(r"[a-zA-Z_][\w-]*(?:\.[a-zA-Z_][\w-]*)+", service, re.ASCII):
+        raise SystemExit(22)
+    try:
+        bus = gio.bus_get_sync(gio.BusType.SESSION, None)
+
+        def lookup(method, key):
+            return bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                method,
+                glib.Variant("(s)", (key,)),
+                None,
+                gio.DBusCallFlags.NO_AUTO_START,
+                1000,
+                None,
+            )[0]
+
+        owner = lookup("GetNameOwner", service)
+        if lookup("GetConnectionUnixProcessID", owner) != int(identity[0]) or not bound(app, identity):
+            raise SystemExit(22)
+    except glib.Error:
+        raise SystemExit(22) from None
+    if not dry:
+        path = "/" + service.replace(".", "/").replace("-", "_")
+        bus.call_sync(
+            owner,
+            path,
+            "org.freedesktop.Application",
+            "Open",
+            glib.Variant("(asa{sv})", ([uri], {})),
+            None,
+            gio.DBusCallFlags.NO_AUTO_START,
+            2000,
+            None,
+        )
+
+
+def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=False):
     name = name.strip()
     scheme = link(name)
     installed = gio.AppInfo.get_all()
@@ -136,7 +178,8 @@ def dispatch(name, previous, dry, identity, gio, glib):
             if identity:
                 if target not in browsers:
                     raise SystemExit(22)
-                app = target
+                private_open(target, identity, uri, dry, gio, glib)
+                return kind, ""
             else:
                 app = next((a for a in browsers if a.get_id() == previous), None)
     else:
@@ -144,6 +187,9 @@ def dispatch(name, previous, dry, identity, gio, glib):
         if identity and (kind != 10 or app != target):
             raise SystemExit(22)
     if not dry:
+        # Never pass the tray's activation token to another application.
+        # Plasma controls foreground placement, including on Wayland.
+        background = not (drive or (activate and kind in (10, 11)))
         if identity and not bound(app, identity):
             raise SystemExit(22)
         if kind == 11:
@@ -153,7 +199,7 @@ def dispatch(name, previous, dry, identity, gio, glib):
                 "/org/freedesktop/FileManager1",
                 "org.freedesktop.FileManager1",
                 "ShowFolders",
-                glib.Variant("(ass)", ([uri], "")),
+                glib.Variant("(ass)", ([uri], "0" if background else "")),
                 None,
                 gio.DBusCallFlags.NONE,
                 4500,
@@ -172,12 +218,28 @@ def dispatch(name, previous, dry, identity, gio, glib):
 
 
 if __name__ == "__main__":
+    import ctypes
+    import signal
+
+    # Terminate a pending lookup if the client dies or gets killed during
+    # a session change. Check the parent again to cover the startup race.
+    if len(sys.argv) > 2:
+        if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != int(sys.argv[2]):
+            sys.exit(1)
     from gi.repository import Gio, GLib
 
     name, previous = sys.stdin.read().split("\0")
     # Applications must never inherit the result pipe.
     result = os.dup(1)
     os.dup2(2, 1)
-    kind, app_id = dispatch(name, previous, sys.argv[1] == "dry-run", sys.argv[2:], Gio, GLib)
+    mode = sys.argv[1]
+    activate = len(sys.argv) > 3 and sys.argv[3] == "1"
+    os.environ.pop("XDG_ACTIVATION_TOKEN", None)
+    os.environ.pop("DESKTOP_STARTUP_ID", None)
+    if mode == "background" and (not activate or link(name.strip())):
+        os.environ["DESKTOP_STARTUP_ID"] = "0"
+    kind, app_id = dispatch(
+        name, previous, mode == "dry-run", sys.argv[4:], Gio, GLib, drive=mode == "drive", activate=activate
+    )
     os.write(result, app_id.encode())
     sys.exit(kind)

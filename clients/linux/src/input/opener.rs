@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub fn open(
     name: &str,
     mode: Mode,
+    activate: bool,
     target: Option<TargetBinding>,
     previous: &mut Option<String>,
 ) -> Result<&'static str, String> {
@@ -16,6 +17,9 @@ pub fn open(
     }
     let mut command = Command::new("/usr/bin/python3");
     command.args(["-I", "-c", include_str!("xdg.py"), mode.as_str()]);
+    command
+        .arg(std::process::id().to_string())
+        .arg(if activate { "1" } else { "0" });
     if let Some(t) = target {
         command.args([t.pid.to_string(), t.start_time.to_string()]);
     }
@@ -83,7 +87,7 @@ mod tests {
     fn guide_and_invalid_destinations_never_launch() {
         let mut previous = None;
         assert_eq!(
-            open("home", Mode::Guide, None, &mut previous).unwrap_err(),
+            open("home", Mode::Guide, false, None, &mut previous).unwrap_err(),
             "bad_command"
         );
         if !Command::new("/usr/bin/python3")
@@ -94,15 +98,15 @@ mod tests {
             return;
         }
         assert_eq!(
-            open("file:///etc/passwd", Mode::Drive, None, &mut previous).unwrap_err(),
+            open("file:///etc/passwd", Mode::Drive, false, None, &mut previous).unwrap_err(),
             "open_scheme_refused"
         );
         assert_eq!(
-            open("https://example.org", Mode::DryRun, None, &mut previous).unwrap(),
+            open("https://example.org", Mode::DryRun, false, None, &mut previous).unwrap(),
             "url"
         );
         assert_eq!(
-            open("/etc/passwd", Mode::DryRun, None, &mut previous).unwrap_err(),
+            open("/etc/passwd", Mode::DryRun, false, None, &mut previous).unwrap_err(),
             "open_not_found"
         );
     }

@@ -300,7 +300,7 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     opened_app: Option<String>,
-    open_task: Option<Value>,
+    open_task: Option<String>,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
@@ -751,11 +751,16 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::TaskUpdated(task) => {
-                if task.state == "active" && self.open_task.as_ref() != Some(&task.task_id) {
-                    self.open_task = Some(task.task_id.clone());
+                let id = task
+                    .task_id
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| task.task_id.to_string());
+                if task.state == "active" && self.open_task.as_ref() != Some(&id) {
+                    self.open_task = Some(id);
                     self.opened_app = None;
                 } else if matches!(task.state.as_str(), "done" | "failed" | "stopped")
-                    && self.open_task.as_ref() == Some(&task.task_id)
+                    && self.open_task.as_ref() == Some(&id)
                 {
                     self.open_task = None;
                     self.opened_app = None;
@@ -853,7 +858,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target);
+            return self.open(target, c.activate.unwrap_or(false));
         }
         let mapping = if plan::needs_mapping(&line) {
             let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
@@ -1027,7 +1032,7 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    fn open(&mut self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str, activate: bool) -> Result<Value, String> {
         if let Some(open) = self.b.input.opener() {
             let binding = self.binding();
             if let Some(target) = binding {
@@ -1044,7 +1049,7 @@ impl<T: Transport> Client<T> {
                     return Err("target_not_shown".into());
                 }
             }
-            let kind = open(name, self.cfg.mode, binding, &mut self.opened_app)?;
+            let kind = open(name, self.cfg.mode, activate, binding, &mut self.opened_app)?;
             let via = if self.cfg.mode == Mode::DryRun {
                 "dry-run"
             } else {

@@ -69,10 +69,31 @@ class App:
         return False
 
 
-def launch(name, *apps, dry=False, private=False, previous=""):
+class Bus:
+    def __init__(self, owner_pid):
+        self.owner_pid = owner_pid
+        self.calls = []
+
+    def call_sync(self, dest, path, interface, method, args, *_):
+        if method == "GetNameOwner":
+            return (":1.24",)
+        if method == "GetConnectionUnixProcessID":
+            assert args == (":1.24",)
+            return (self.owner_pid,)
+        self.calls.append((dest, method, args))
+        return ()
+
+
+def launch(name, *apps, dry=False, private=False, previous="", bus=None):
     identity = [str(os.getpid()), Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]] if private else []
-    gio = SimpleNamespace(AppInfo=SimpleNamespace(get_all=lambda: apps))
-    return xdg.dispatch(name, previous, dry, identity, gio, None)
+    gio = SimpleNamespace(
+        AppInfo=SimpleNamespace(get_all=lambda: apps),
+        BusType=SimpleNamespace(SESSION=0),
+        DBusCallFlags=SimpleNamespace(NO_AUTO_START=2, NONE=0),
+        bus_get_sync=lambda *_: bus,
+    )
+    glib = SimpleNamespace(Variant=lambda sig, args: args, Error=RuntimeError)
+    return xdg.dispatch(name, previous, dry, identity, gio, glib)
 
 
 def test_kde_alias_localized_name_hidden_and_failure():
@@ -93,15 +114,21 @@ def test_kde_alias_localized_name_hidden_and_failure():
 
 @pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="Linux process binding")
 def test_browser_routing_dry_run_and_private(tmp_path):
-    app = App("Browser", "browser.desktop")
+    app = App("Browser", "org.example.browser.desktop")
     link = "https://example.org"
     assert launch(link, app, dry=True) == (12, "")
     assert launch("mailto:a@example.org?subject=Hi%20there", app, dry=True) == (13, "")
     assert launch(str(tmp_path), app, dry=True) == (11, "")
     assert not app.calls
-    launch(link, app, private=True)
+    bus = Bus(os.getpid() + 1)
+    with pytest.raises(SystemExit) as mismatch:
+        launch(link, app, private=True, bus=bus)
+    assert mismatch.value.code == 22 and not bus.calls and not app.calls
+    bus.owner_pid = os.getpid()
+    launch(link, app, private=True, bus=bus)
+    assert bus.calls == [(":1.24", "Open", ([link], {}))]
     launch(link, app, previous=app.desktop)
-    assert app.calls == [[link], [link]]
+    assert app.calls == [[link]]
     for name in ("mailto:a@example.org", str(tmp_path)):
         with pytest.raises(SystemExit) as refused:
             launch(name, app, private=True)

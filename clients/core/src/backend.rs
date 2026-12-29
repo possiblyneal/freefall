@@ -74,7 +74,7 @@ pub enum TypedCheck {
 }
 
 /// Resolve and optionally launch a target. The last app id belongs only to this task.
-pub type Opener = fn(&str, Mode, Option<TargetBinding>, &mut Option<String>) -> Result<&'static str, String>;
+pub type Opener = fn(&str, Mode, bool, Option<TargetBinding>, &mut Option<String>) -> Result<&'static str, String>;
 
 pub trait Input {
     fn opener(&self) -> Option<Opener> {

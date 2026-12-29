@@ -9,7 +9,10 @@ directory, or dispatches a validated HTTP, HTTPS or mail draft URI.
 - Guide refuses the command. Dry-run resolves without launching.
 - Private mode requires a visible window belonging to the bound process
   instance. Only a unique matching desktop entry can receive a web URL,
-  and it must advertise that scheme. Folders and drafts are refused.
+  and it must advertise that scheme. Freefall addresses the existing
+  D-Bus owner directly through `org.freedesktop.Application.Open` after
+  verifying its process ID. Browsers without that interface cannot
+  receive Private links. Folders and drafts are refused.
   Wrapper scripts and multiple launchers for the same executable can
   prevent verification.
 - A browser opened earlier in the task takes precedence over the default.
