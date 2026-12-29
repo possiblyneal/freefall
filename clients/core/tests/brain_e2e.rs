@@ -444,3 +444,12 @@ fn a_brain_this_launch_did_not_start_is_named_unverified() {
         "{out:?}"
     );
 }
+#[test]
+fn linux_runner_waits_for_all_three_replies() {
+    use freefall_client_core::runner::{parse_args, run};
+    let Some(b) = brain() else { return };
+    let mut args = parse_args(&["--fake".into(), "--brain".into(), b.url.clone()]).unwrap();
+    args.text = Some("1. show a dry run\n2. show another dry run\n3. show a final dry run".into());
+    let out = run("freefall-linux/0.1", &args, fakes::backends(None).0).unwrap();
+    assert_eq!(out.iter().filter(|line| line.starts_with("say:")).count(), 3, "{out:?}");
+}

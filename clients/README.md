@@ -54,6 +54,8 @@ freefall-linux stop     stop the running client (see "Stop on any desktop")
 The Linux and Windows clients take `--text` and `--private` once per run; given
 twice, the run stops with an error instead of dropping the first one. For
 several tasks, put them in one `--text` as a numbered list, one task per line.
+The client waits for the queued tasks to finish. A stopped item makes
+the run fail even when you ask it to keep going after a failure.
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
 `--max-width N` (320 to 7680) sets another cap. A vision model on this
@@ -82,6 +84,11 @@ changes, check the number again. Freefall refuses ambiguous controls and
 checks that a Qt field supports AT-SPI `EditableText` before typing.
 For Chromium controls, it tries `doDefault` only when no more specific
 press action is available.
+
+On Wayland, keep one window visible in the shared app. Freefall maps
+window-relative AT-SPI positions to the shared frame. On Linux, repeated
+presses of the same button are spaced 300 ms apart so GTK can finish
+the previous activation. You can still stop the run during that wait.
 
 If the Wayland stop shortcut is removed or loses its keys, the shortcut
 session closes, or the portal restarts, the monitor stops the run. Rebinding

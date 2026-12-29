@@ -463,28 +463,34 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
-/// The task this run's request became: the first task the brain announces
-/// after the request that the user started. A task the model added while it
-/// planned (`task add ...`) is never it, so its done does not end the run.
-/// A brain that sends no origin: the first task announced, as before.
+/// The brain publishes the request's active task and queued siblings in
+/// submission order before finishing the first one. Older brains omit origin.
 #[derive(Default)]
-struct OwnTask(Option<serde_json::Value>);
+struct OwnTasks(Vec<crate::protocol::TaskUpdated>);
 
-impl OwnTask {
-    /// Whether `t` is the request's own task (and remember it if it is the first).
-    fn is_own(&mut self, t: &crate::protocol::TaskUpdated) -> bool {
-        match &self.0 {
-            Some(id) => *id == t.task_id,
-            None if t.origin.as_deref() == Some("model") => false,
-            None => {
-                self.0 = Some(t.task_id.clone());
-                true
-            }
+impl OwnTasks {
+    fn update(&mut self, task: crate::protocol::TaskUpdated) -> Option<Result<(), String>> {
+        if let Some(previous) = self.0.iter_mut().find(|t| t.task_id == task.task_id) {
+            *previous = task;
+        } else if (self.0.is_empty() && task.origin.as_deref() != Some("model"))
+            || (task.origin.as_deref() == Some("user") && task.state == "queued")
+        {
+            self.0.push(task);
+        } else {
+            return None;
         }
+        if self.0.iter().any(|t| !matches!(t.state.as_str(), "done" | "stopped")) {
+            return None;
+        }
+        Some(if self.0.iter().any(|t| t.state == "stopped") {
+            Err("task stopped".into())
+        } else {
+            Ok(())
+        })
     }
 }
 
-/// Answer the brain until the request's own task ends. `Ok` when it is done
+/// Answer the brain until the request's tasks end. `Ok` when it is done
 /// or the user pressed Esc twice (their own stop, reported as a line); an
 /// error when the brain stopped it or `budget` ran out. Another task's done
 /// or stop never ends the run. Polls take the remaining budget, so a huge
@@ -500,7 +506,7 @@ fn wait_for_task<T: Transport>(
     let mut response: Option<Duration> = None;
     let mut regular = PERIOD;
     let mut last_frame = Duration::ZERO;
-    let mut own = OwnTask::default();
+    let mut own = OwnTasks::default();
     loop {
         let now = elapsed();
         let remaining = budget.saturating_sub(now);
@@ -525,11 +531,11 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
+            Some(BrainEvent::TaskUpdated(t)) => {
+                if let Some(result) = own.update(t) {
+                    return result;
+                }
+            }
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
@@ -1333,6 +1339,21 @@ mod tests {
         let user = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t", "origin": "user"});
         let model = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "m", "origin": "model"});
         let bare = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t"});
+
+        // Both a skipped tail and a keep-going tail must be accounted for.
+        let mut list = vec![
+            user(1, "active"),
+            user(2, "queued"),
+            user(3, "queued"),
+            model(4, "done"),
+            user(1, "done"),
+            user(2, "stopped"),
+        ];
+        assert_eq!(run(&list, None), Err(TASK_TIMEOUT.into()));
+        list.push(user(3, "stopped"));
+        assert_eq!(run(&list, None), Err("task stopped".into()));
+        *list.last_mut().unwrap() = user(3, "done");
+        assert_eq!(run(&list, None), Err("task stopped".into()));
 
         // Another task's done does not end the request.
         let other_done = [user(1, "active"), model(2, "active"), model(2, "done")];
