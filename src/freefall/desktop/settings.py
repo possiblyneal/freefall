@@ -1,0 +1,581 @@
+"""Native grouped settings. All changes use the same session restart boundary."""
+
+from pathlib import Path
+from shiboken6 import isValid
+import sys
+
+from PySide6.QtCore import Qt, QProcess, QTimer, QStandardPaths
+from PySide6.QtGui import QIcon, QKeySequence
+from PySide6.QtWidgets import (
+    QWidget,
+    QLabel,
+    QComboBox,
+    QGroupBox,
+    QCheckBox,
+    QPushButton,
+    QHBoxLayout,
+    QVBoxLayout,
+    QFormLayout,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QScrollArea,
+    QSpinBox,
+    QKeySequenceEdit,
+    QButtonGroup,
+    QMessageBox,
+)
+
+from freefall import __version__, accounts, first_model
+from freefall.audio.languages import LANGUAGES
+from freefall.providers import chatgpt
+from .config import PROVIDERS, KEYS, MODES, applications, secret, clean_env
+from .runtime import Job, environment, endpoint
+
+
+def label(text=""):
+    view = QLabel()
+    view.setTextFormat(Qt.PlainText)
+    view.setWordWrap(True)
+    view.setText(text)
+    return view
+
+
+def button(title, action, icon=""):
+    b = QPushButton(title)
+    if icon:
+        b.setIcon(QIcon.fromTheme(icon))
+    b.clicked.connect(lambda: action())
+    return b
+
+
+def row(*items):
+    box = QWidget()
+    layout = QHBoxLayout(box)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(4)
+    for item in items:
+        if item is None:
+            layout.addStretch()
+        else:
+            layout.addWidget(item)
+    return box
+
+
+def picker(items, current, change):
+    widget = QComboBox()
+    for k, v in items.items():
+        widget.addItem(v, k)
+    widget.setCurrentIndex(widget.findData(current))
+    widget.activated.connect(lambda _: change(widget.currentData()))
+    return widget
+
+
+def modes(p, change):
+    group = QButtonGroup()
+    buttons = []
+    for mode, note in MODES.items():
+        b = button(mode.capitalize(), lambda m=mode: change(m))
+        b.setCheckable(True)
+        b.setChecked(mode == p["mode"])
+        b.setEnabled(mode != "drive" or p["drive_consent"])
+        b.setToolTip(note if b.isEnabled() else "Allow Drive mode in Settings > Safety.")
+        group.addButton(b)
+        buttons.append(b)
+    box = row(*buttons)
+    group.setParent(box)
+    box.group = group
+    return box
+
+
+def display(shortcut):
+    return (
+        shortcut.replace("LOGO", "Meta")
+        .replace("CTRL", "Ctrl")
+        .replace("SHIFT", "Shift")
+        .replace("space", "Space")
+        .replace("Escape", "Esc")
+    )
+
+
+def portal(sequence):
+    text = sequence.toString(QKeySequence.PortableText)
+    parts = text.split("+")
+    if text and (
+        not {"Meta", "Ctrl", "Alt"}.intersection(parts[:-1])
+        or len(parts) < 2
+        or not parts[-1]
+        or parts[-1] in ("Tab", "Delete")
+        or text in ("Alt+F4", "Ctrl+Esc")
+    ):
+        raise ValueError
+    return "+".join(
+        [{"Meta": "LOGO"}.get(k, k.upper()) for k in parts[:-1]]
+        + [{"Space": "space", "Esc": "Escape"}.get(parts[-1], parts[-1].lower() if len(parts[-1]) == 1 else parts[-1])]
+    )
+
+
+class Settings(QWidget):
+    pages = {
+        "General": "configure",
+        "Voice": "audio-input-microphone",
+        "Models": "cpu",
+        "Safety": "security-high",
+        "Shortcuts": "preferences-desktop-keyboard",
+        "Privacy": "object-locked",
+        "About": "help-about",
+    }
+
+    def __init__(self, p, changed, retry):
+        super().__init__()
+        self.p = p
+        self.changed = changed
+        self.retry = retry
+        self.setWindowTitle("Freefall Settings")
+        self.resize(700, 520)
+        layout = QHBoxLayout(self)
+        self.sidebar = QListWidget()
+        self.sidebar.setFixedWidth(170)
+        for name, icon in self.pages.items():
+            self.sidebar.addItem(QListWidgetItem(QIcon.fromTheme(icon), name))
+        layout.addWidget(self.sidebar)
+        self.scroll = QScrollArea(widgetResizable=True)
+        layout.addWidget(self.scroll)
+        self.sidebar.currentTextChanged.connect(self.render)
+        self.login = None
+        self.download = None
+        self.model_error = ""
+        self.sidebar.setCurrentRow(0)
+
+    def open_page(self, page="General"):
+        self.sidebar.setCurrentRow(list(self.pages).index(page))
+        self.render()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def render(self, *_):
+        page = self.sidebar.currentItem().text()
+        body = QWidget()
+        self.column = QVBoxLayout(body)
+        self.column.addWidget(label(page))
+        getattr(self, page.lower())()
+        self.column.addStretch()
+        self.scroll.setWidget(body)
+
+    def group(self, title):
+        box = QGroupBox(title)
+        self.column.addWidget(box)
+        form = QFormLayout(box)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        return form
+
+    def set(self, key, value, reload=False):
+        if self.p[key] == value:
+            return
+        self.p.set(key, value)
+        self.changed()
+        if reload:
+            QTimer.singleShot(0, self.render)
+
+    def toggle(self, form, title, key, reload=False):
+        check = QCheckBox(title)
+        check.setChecked(self.p[key])
+        check.clicked.connect(lambda value: self.set(key, value, reload))
+        form.addRow(check)
+
+    def general(self):
+        f = self.group("Behaviour")
+        f.addRow("Input mode", modes(self.p, lambda v: self.set("mode", v)))
+        speed = picker({0: "Careful", 1: "Normal", 2: "Fast"}, self.p["speed"], lambda _: None)
+        speed.setEnabled(False)
+        f.addRow("Speed", speed)
+        f.addRow(
+            label("Speed adjustments are unavailable on Linux. Background actions require a verified Private app.")
+        )
+        f = self.group("Startup")
+        path = (
+            Path(QStandardPaths.writableLocation(QStandardPaths.ConfigLocation)) / "autostart/ai.freefall.app.desktop"
+        )
+        check = QCheckBox("Open Freefall at login")
+        check.setChecked(path.exists())
+
+        def startup(on):
+            try:
+                if on:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    source = Path(sys.prefix) / "share/applications/ai.freefall.app.desktop"
+                    path.write_bytes(source.read_bytes())
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                check.setChecked(path.exists())
+                QMessageBox.warning(self, "Freefall", "Could not change startup settings.")
+
+        check.clicked.connect(startup)
+        f.addRow(check)
+        self.safety()
+        self.brain()
+
+    def safety(self):
+        f = self.group("Safety")
+        self.toggle(f, "Ask before sending, deleting, paying or entering a password", "confirm_risky")
+        f.addRow(label("Off: Freefall asks only before quitting an app or closing a window or tab."))
+        step = QSpinBox(minimum=1, maximum=10, suffix=" s", value=self.p["countdown_s"])
+        step.valueChanged.connect(lambda n: self.set("countdown_s", n))
+        f.addRow("Countdown", step)
+        f.addRow(label("How long a confirmation waits. If you don't choose Now, Freefall does not do it."))
+        self.toggle(f, "Allow Drive mode", "drive_consent", True)
+        f.addRow(label("Drive uses your real mouse and keyboard. Use Stop or the Plasma stop shortcut to stop."))
+
+    def voice(self):
+        f = self.group("Voice")
+        devices = {"": "System default", **self.p.devices}
+        devices.setdefault(self.p["microphone"], "Not connected (system default)")
+        f.addRow("Microphone", picker(devices, self.p["microphone"], lambda v: self.set("microphone", v)))
+        f.addRow("Format", label("24 kHz mono, 40 ms chunks"))
+        f.addRow(
+            label(
+                "The microphone opens while you hold the talk keys, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default."
+            )
+        )
+        f = self.group("Speech to text")
+        self.toggle(f, "Voice stays on this computer", "voice_local", True)
+        f.addRow(
+            label(
+                "Requires a local Whisper server. The text of your request still goes to the model you picked. Live mode stays off while this is on."
+            )
+        )
+        f.addRow(
+            "Language", picker({"": "Automatic", **LANGUAGES}, self.p["language"], lambda v: self.set("language", v))
+        )
+
+        self.speech_models()
+
+    def privacy(self):
+        f = self.group("What leaves your computer")
+        self.toggle(f, "Private mode: one app", "private", True)
+        if self.p["private"]:
+            names = applications()
+            if self.p["app"] and self.p["app"] not in names:
+                names.append(self.p["app"])
+            f.addRow(
+                "App to share",
+                picker({"": "Pick an app", **{s: s for s in names}}, self.p["app"], lambda v: self.set("app", v)),
+            )
+            f.addRow(label("Only that app's windows are sent. Freefall reads and acts in that app only."))
+        else:
+            f.addRow(
+                label(
+                    "Every window on the display you are using streams to the model while Freefall runs, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice."
+                )
+            )
+        f = self.group("What the model sees")
+        self.toggle(f, "Hide password managers", "hide_password_managers")
+        self.toggle(f, "Let the model see Freefall", "see_freefall")
+        f.addRow(label("Browser extension popups are not covered."))
+        f = self.group("Permissions")
+        f.addRow(label("Plasma asks before sharing your screen or allowing remote control."))
+        f.addRow(button("Retry", self.retry))
+
+    def shortcuts(self):
+        f = self.group("Keys")
+        keys = {
+            "talk_shortcut": "Push to talk (hold)",
+            "open_shortcut": "Open the command box",
+            "stop_shortcut": "Also stop with",
+        }
+
+        def record(key, edit):
+            try:
+                seq = portal(edit.keySequence())
+                if (
+                    not seq
+                    and key == "talk_shortcut"
+                    or seq
+                    and any(QKeySequence(display(self.p[k])) == edit.keySequence() for k in keys if k != key)
+                ):
+                    raise ValueError
+            except ValueError:
+                edit.setKeySequence(QKeySequence(display(self.p[key])))
+                QMessageBox.warning(self, "Freefall", "Pick another shortcut with a modifier.")
+                return
+            self.set(key, seq)
+
+        for k, name in keys.items():
+            edit = QKeySequenceEdit(QKeySequence(display(self.p[k])))
+            edit.setMaximumSequenceLength(1)
+            edit.setClearButtonEnabled(k != "talk_shortcut")
+            edit.editingFinished.connect(lambda key=k, w=edit: record(key, w))
+            f.addRow(name, edit)
+        f.addRow("Confirm / cancel", label("Return / Esc"))
+        f.addRow(label("Plasma confirms which global shortcuts are available."))
+
+    def provider(self, vendor):
+        self.p.select(vendor)
+        self.changed()
+        QTimer.singleShot(0, self.render)
+
+    def brain(self):
+        f = self.group("Brain")
+        url = QLineEdit(self.p["brain"])
+
+        def save_url():
+            value = url.text().strip()
+            try:
+                endpoint(value, False)
+            except ValueError as exc:
+                url.setText(self.p["brain"])
+                QMessageBox.warning(self, "Freefall", str(exc))
+                return
+            self.set("brain", value)
+
+        url.editingFinished.connect(save_url)
+        f.addRow("Brain", row(url, button("Retry", self.retry)))
+        self.toggle(f, "Start the brain automatically", "auto")
+        f.addRow(
+            label(
+                "Only local connections are supported. Automatic startup uses a free port and verifies ownership. A separately started brain manages its own model and keys."
+            )
+        )
+        vendor = self.p["provider"]
+        model = QLineEdit(self.p.model)
+
+        def commit():
+            if self.p["provider"] == vendor and model.text().strip() != self.p.model:
+                self.p.select(vendor, model.text())
+                self.changed()
+                QTimer.singleShot(0, self.render)
+
+        model.editingFinished.connect(commit)
+        f.addRow("Provider and model", row(picker(PROVIDERS, vendor, self.provider), model))
+        if first_model.unsafe(self.p.model):
+            f.addRow(label("This model failed a safety check in the benchmark."))
+        plan = QCheckBox("Use my ChatGPT plan")
+        plan.setChecked(vendor == "chatgpt")
+        before = self.p["before_plan"]
+        plan.clicked.connect(
+            lambda on: self.provider(
+                "chatgpt" if on else before if before in KEYS or before == "ollama" else "openrouter"
+            )
+        )
+        f.addRow(plan)
+        f.addRow(
+            label(
+                "Plans with your ChatGPT plan through the Codex CLI you signed in with. Freefall only runs the CLI and never reads your Codex sign-in."
+            )
+        )
+        f.addRow(
+            label("\n".join(accounts.summary(self.p.accounts)) if self.p.accounts else "Checking for the Codex CLI")
+        )
+        f.addRow(
+            row(
+                button("Cancel" if self.login else "Sign in to ChatGPT", self.sign_in),
+                button("Check again", self.check_accounts),
+            )
+        )
+
+    def check_accounts(self, signed_in=False):
+        def done(states):
+            self.p.accounts = states or {}
+            if signed_in and self.p.accounts.get("codex") == accounts.SIGNED_IN:
+                self.provider("chatgpt")
+                return
+            self.render()
+
+        Job(self, lambda: accounts.detect(env=clean_env()), done).start()
+
+    def sign_in(self):
+        if self.login:
+            self.login.kill()
+            return
+
+        def start(path):
+            if not path or self.login:
+                if not path:
+                    QMessageBox.warning(self, "Freefall", "Codex CLI not found.")
+                return
+            proc = self.login = QProcess(self)
+            proc.setWorkingDirectory(str(Path.home()))
+            env = clean_env()
+            login_env = chatgpt.child_env(path, env=env)
+            for name in (
+                "WAYLAND_DISPLAY",
+                "DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "XDG_CURRENT_DESKTOP",
+                "DBUS_SESSION_BUS_ADDRESS",
+            ):
+                if name in env:
+                    login_env[name] = env[name]
+            proc.setProcessEnvironment(environment(login_env))
+            proc.setStandardOutputFile(QProcess.nullDevice())
+            proc.setStandardErrorFile(QProcess.nullDevice())
+
+            def ended(*_):
+                if self.login is proc:
+                    self.login = None
+                    proc.deleteLater()
+                    self.check_accounts(
+                        proc.error() == QProcess.UnknownError
+                        and proc.exitStatus() == QProcess.NormalExit
+                        and proc.exitCode() == 0
+                    )
+
+            proc.finished.connect(ended)
+            proc.errorOccurred.connect(ended)
+            proc.start(path, ["login"])
+            QTimer.singleShot(180000, lambda: proc.kill() if self.login is proc else None)
+            self.render()
+
+        Job(self, lambda: accounts.find(accounts.CLIS[0]), start).start()
+
+    def models(self):
+        self.brain()
+        f = self.group("API keys")
+        key = picker(KEYS, getattr(self, "account", "openai"), lambda _: reset())
+        f.addRow("Key", key)
+        draft = QLineEdit(placeholderText="Paste the key")
+        draft.setEchoMode(QLineEdit.Password)
+        failed = label("Could not update Secret Service. Unlock your wallet and try again.")
+        saved = row(
+            label("Saved in Secret Service"),
+            button("Replace", lambda: reset(True)),
+            button("Remove", lambda: save(True)),
+        )
+
+        def save(remove=False):
+            vendor = key.currentData()
+            value = draft.text().strip()
+            if remove:
+                if (
+                    QMessageBox.question(
+                        self,
+                        "Freefall",
+                        f"Remove {KEYS[vendor]} from Secret Service?",
+                        QMessageBox.Yes | QMessageBox.Cancel,
+                        QMessageBox.Cancel,
+                    )
+                    != QMessageBox.Yes
+                ):
+                    return
+            elif not value:
+                return
+            saved.setEnabled(False)
+            editing.setEnabled(False)
+            key.setEnabled(False)
+
+            def done(ok):
+                if ok:
+                    (self.p.saved.discard if remove else self.p.saved.add)(vendor)
+                    if not remove and self.p["provider"] == "fake":
+                        self.p.select(vendor)
+                    self.changed()
+                if not isValid(editing):
+                    return
+                saved.setEnabled(True)
+                editing.setEnabled(True)
+                key.setEnabled(True)
+                if ok:
+                    draft.clear()
+                    self.render()
+                else:
+                    failed.show()
+
+            Job(self, lambda: secret(KEYS[vendor], None if remove else value, remove=remove), done).start()
+
+        submit = button("Save", save)
+        draft.textChanged.connect(lambda text: submit.setEnabled(bool(text.strip())))
+        editing = row(draft, submit)
+
+        def reset(replace=False):
+            self.account = key.currentData()
+            draft.clear()
+            submit.setEnabled(False)
+            failed.hide()
+            stored = key.currentData() in self.p.saved and not replace
+            saved.setVisible(stored)
+            editing.setVisible(not stored)
+
+        f.addRow(saved)
+        f.addRow(editing)
+        f.addRow(failed)
+        reset()
+        f.addRow(
+            label(
+                "Keys stay in Secret Service. Freefall hands the selected model’s key and voice keys only to the brain it starts on this computer, as that process’s environment. Saving a key or changing the model restarts that brain."
+            )
+        )
+
+    def about(self):
+        f = self.group("Freefall")
+        f.addRow(label("Freefall " + __version__))
+        f.addRow(label("Open-source voice-and-screen computer-use agent"))
+
+    def speech_models(self):
+        from freefall.audio import local_speech
+
+        f = self.group("Speech recognition")
+        ready = {k for k in local_speech.MODELS if local_speech.installed(k)}
+        selected = self.p["speech_model"]
+        choices = {"": "Cloud", **{k: k for k in local_speech.MODELS if k in ready or k == selected}}
+        f.addRow("Understand speech with", picker(choices, selected, lambda v: self.set("speech_model", v, True)))
+        f.addRow(
+            label(
+                "On-device speech keeps voice on this computer. The text still goes to your model. Live is off while a local model is in use."
+                if self.p.voice_local
+                else "Download a model from Hugging Face to transcribe here without a key."
+            )
+        )
+        f = self.group("Models on this computer")
+        available = local_speech.python_supported() and local_speech.runtime_available()
+        if not available:
+            f.addRow(label("On-device speech needs Python 3.12 or 3.13 with the local-stt extra."))
+        for spec, model in local_speech.MODELS.items():
+            size = sum(file[1] for file in model.files.values()) // 1_000_000
+            action = "remove" if spec in ready else "install"
+            if self.download and self.downloading == spec:
+                control = button("Cancel", self.download.terminate)
+                self.progress = label()
+                f.addRow(spec, row(self.progress, control))
+            else:
+                control = button(
+                    "Remove" if spec in ready else "Download", lambda s=spec, a=action: self.manage_model(s, a)
+                )
+                control.setEnabled(not self.download and (available or spec in ready))
+                f.addRow(f"{spec} ({size} MB)", control)
+        if self.model_error:
+            f.addRow(label(self.model_error))
+
+    def manage_model(self, spec, action):
+        self.model_error = ""
+        self.downloading = spec
+        proc = self.download = QProcess(self)
+        proc.setProcessEnvironment(environment(clean_env()))
+        proc.setStandardErrorFile(QProcess.nullDevice())
+
+        def progress():
+            while proc.canReadLine():
+                line = bytes(proc.readLine()).decode(errors="replace").strip()
+                if line.startswith("progress ") and isValid(self.progress):
+                    self.progress.setText(f"{float(line.split()[1]):.0%}")
+
+        def done(*_):
+            if self.download is not proc:
+                return
+            self.download = None
+            if proc.error() != QProcess.UnknownError or proc.exitCode() != 0:
+                if proc.exitCode() != 143:
+                    self.model_error = "Could not update the speech model. Try again."
+            elif action == "install":
+                self.set("speech_model", spec)
+            elif self.p["speech_model"] == spec:
+                self.set("speech_model", "")
+            proc.deleteLater()
+            self.render()
+
+        proc.readyReadStandardOutput.connect(progress)
+        proc.finished.connect(done)
+        proc.errorOccurred.connect(done)
+        self.render()
+        proc.start(sys.executable, ["-I", "-m", "freefall.cli", "speech-model", action, spec])

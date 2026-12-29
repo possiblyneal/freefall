@@ -1,0 +1,246 @@
+"""Desktop preferences and the Secret Service boundary."""
+
+import json
+import os
+import subprocess
+from http.client import HTTPConnection
+from pathlib import Path
+
+from PySide6.QtCore import QSettings
+
+from freefall import accounts, first_model
+
+PROVIDERS = dict(
+    openrouter="OpenRouter",
+    openai="OpenAI",
+    anthropic="Anthropic",
+    gemini="Gemini",
+    deepseek="DeepSeek",
+    ollama="Local",
+    chatgpt="ChatGPT plan",
+    fake="Demo",
+)
+KEYS = {v: v.upper() + "_API_KEY" for v, _ in first_model.STATIC_DEFAULTS}
+MODES = {
+    "dry-run": "Shows what it would do. Nothing is clicked.",
+    "background": "Acts in your apps while you keep working. Your pointer stays put.",
+    "drive": "Uses your real mouse and keyboard. Move to take over.",
+    "guide": "Explains, points and draws. You do the clicking; it never acts.",
+}
+DEFAULTS = dict(
+    mode="background",
+    drive_consent=False,
+    chosen=False,
+    drive_step=False,
+    private=False,
+    app="",
+    auto=True,
+    brain="ws://127.0.0.1:8765/v1/session",
+    confirm_risky=True,
+    countdown_s=3,
+    hide_password_managers=True,
+    voice_local=False,
+    language="",
+    speech_model="",
+    microphone="",
+    live_provider="gemini-live:gemini-live-1",
+    talk_shortcut="CTRL+space",
+    open_shortcut="SHIFT+LOGO+space",
+    stop_shortcut="LOGO+Escape",
+    provider="fake",
+    before_plan="openrouter",
+    share="",
+    speed=1,
+    see_freefall=False,
+)
+
+
+def clean_env():
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().endswith("_API_KEY")
+        and not k.startswith(("FREEFALL_OWNER_", "FREEFALL_APP_KEYS", "FREEFALL_EXIT_WITH_APP"))
+    }
+
+
+def secret(account, value=None, *, remove=False):
+    """No plaintext fallback. Store a replacement in one operation."""
+    if account not in KEYS.values():
+        raise ValueError("Unknown account")
+    save = value is not None
+    if save and (remove or not value.strip() or "\0" in value):
+        return None
+    action = ["store", "--label=Freefall " + account] if save else ["clear" if remove else "lookup"]
+    try:
+        r = subprocess.run(
+            ["/usr/bin/secret-tool", *action, "application", "ai.freefall.app", "account", account],
+            input=value.strip().encode() if save else b"",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            env=clean_env(),
+            check=True,
+        )
+        return True if save or remove else r.stdout.decode().strip() or None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+
+
+def pulled():
+    conn = HTTPConnection("127.0.0.1", 11434, timeout=1)
+    try:
+        conn.request("GET", "/api/tags")
+        return [
+            m["name"] for m in json.loads(conn.getresponse().read(1048576))["models"] if isinstance(m.get("name"), str)
+        ]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return []
+    finally:
+        conn.close()
+
+
+def discover():
+    saved = {v for v, k in KEYS.items() if secret(k)}
+    states = accounts.detect(env=clean_env())
+    spec = first_model.pick(saved.__contains__, lambda: states["codex"] == accounts.SIGNED_IN, pulled)
+    return saved, states, spec
+
+
+def microphones():
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/pactl", "--format=json", "list", "sources"], timeout=2, stderr=subprocess.DEVNULL
+        )
+        return {s["name"]: s["description"] for s in json.loads(out) if not s["name"].endswith(".monitor")}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def applications():
+    names = set()
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid == os.getuid():
+                names.add((proc / "exe").readlink().name)
+        except OSError:
+            continue
+    return sorted(names, key=str.casefold)
+
+
+class Preferences:
+    def __init__(self, store=None):
+        self.store = store or QSettings("Freefall", "Freefall")
+        self.saved = set()
+        self.accounts = {}
+        self.devices = {}
+
+    def __getitem__(self, key):
+        default = DEFAULTS[key]
+        if isinstance(default, bool):
+            raw = self.store.value(key, default)
+            return {"true": True, "false": False}.get(str(raw).lower(), default)
+        value = self.store.value(key, default, type=type(default))
+        if (key == "provider" and value not in PROVIDERS) or (key == "mode" and value not in MODES):
+            return default
+        return value
+
+    def set(self, key, value):
+        if key not in DEFAULTS:
+            raise KeyError(key)
+        if key == "mode":
+            if value not in MODES or (value == "drive" and not self["drive_consent"]):
+                return
+            self.store.setValue("chosen", True)
+        if key == "drive_consent":
+            if not value and self["mode"] == "drive":
+                self.store.setValue("mode", "background")
+            if value and not self["chosen"]:
+                self.store.setValue("mode", "drive")
+        self.store.setValue(key, value)
+
+    @property
+    def model(self):
+        vendor = self["provider"]
+        default = first_model.default_model(vendor) or {
+            "ollama": first_model.LOCAL_DEFAULT,
+            "fake": "demo",
+            "chatgpt": "default",
+        }.get(vendor, "")
+        return self.store.value("models/" + vendor, "", type=str).strip() or default
+
+    def select(self, vendor, model=None):
+        if vendor not in PROVIDERS:
+            raise ValueError("Unknown provider")
+        if vendor == "chatgpt" and self["provider"] != "chatgpt":
+            self.set("before_plan", self["provider"])
+        self.set("provider", vendor)
+        if model is not None:
+            self.store.setValue("models/" + vendor, model.strip())
+
+    @property
+    def mode(self):
+        mode = self["mode"]
+        if self["provider"] == "fake" and mode != "guide":
+            return "dry-run"
+        if mode == "drive" and not self["drive_consent"]:
+            return "background"
+        return mode
+
+    @property
+    def voice_local(self):
+        return bool(self["speech_model"]) or self["voice_local"]
+
+    def start(self):
+        private = self["app"].strip() if self["private"] else None
+        if private == "":
+            raise ValueError("Pick an app to share in Private mode.")
+        fields = {
+            k: self[k]
+            for k in (
+                "drive_consent",
+                "confirm_risky",
+                "hide_password_managers",
+                "live_provider",
+                "talk_shortcut",
+                "open_shortcut",
+                "stop_shortcut",
+                "see_freefall",
+                "speed",
+            )
+        }
+        return dict(
+            type="start",
+            mode=self.mode,
+            private=private,
+            microphone=self["microphone"] if self["microphone"] in self.devices else None,
+            voice_local=self.voice_local,
+            speak=False,
+            countdown_s=max(1, min(10, self["countdown_s"])),
+            **fields,
+        )
+
+    def consent_summary(self):
+        scope = "Only " + self["app"] + "’s windows" if self["private"] else "Every window on the display you share"
+        summary = f"{scope} and app controls, including covered text, can be sent to the brain. Your voice is shared while you talk or use Live.\n\n"
+        summary += (
+            "Selected model: " + PROVIDERS[self["provider"]] + " (" + self.model + ")"
+            if self["auto"]
+            else "A brain you started manages the model and keys."
+        )
+        summary += "\nFreefall will confirm the recipients before sharing."
+        if not self["hide_password_managers"]:
+            summary += "\nPassword manager windows are visible."
+        if self["see_freefall"]:
+            summary += "\nFreefall windows are visible."
+        if self.voice_local:
+            summary += "\nVoice stays on this computer. Live is off."
+        return summary
+
+    def keys(self):
+        vendors = {self["provider"]}
+        if not self.voice_local:
+            vendors.add("openai")
+        if not self.voice_local and self["live_provider"].startswith("gemini"):
+            vendors.add("gemini")
+        return {k: value for v, k in KEYS.items() if v in vendors and (value := secret(k))}

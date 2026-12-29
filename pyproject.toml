@@ -75,6 +75,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+desktop = ["PySide6-Essentials==6.9.3; sys_platform == 'linux'", "shiboken6==6.9.3; sys_platform == 'linux'"]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the

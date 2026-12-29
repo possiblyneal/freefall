@@ -1,0 +1,184 @@
+"""One owned local brain and one existing freefall-linux session process."""
+
+import json
+import re
+import secrets
+import socket
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal, QThread
+
+from .config import clean_env
+
+
+class Job(QThread):
+    result = Signal(object)
+
+    def __init__(self, parent, work, callback):
+        super().__init__(parent)
+        self.work = work
+        self.result.connect(callback)
+        self.finished.connect(self.deleteLater)
+
+    def run(self):
+        try:
+            value = self.work()
+        except Exception:
+            value = None
+        self.work = None
+        self.result.emit(value)
+
+
+def environment(values):
+    env = QProcessEnvironment()
+    for k, v in values.items():
+        env.insert(k, v)
+    return env
+
+
+def endpoint(url, auto):
+    match = re.fullmatch(r"ws://(?:localhost|127\.0\.0\.1):(\d{1,5})/v1/session", url)
+    if not match or not 1 <= int(match[1]) <= 65535:
+        raise ValueError("Use a local brain URL such as ws://127.0.0.1:8765/v1/session.")
+    port = int(match[1])
+    if not auto:
+        return port
+    for candidate in range(port, min(port + 11, 65536)):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", candidate))
+                return candidate
+            except OSError:
+                continue
+    raise ValueError("The brain's ports are in use. Quit the other Freefall and try again.")
+
+
+class Runtime(QObject):
+    event = Signal(dict)
+
+    def __init__(self, parent, prefs, client=None):
+        super().__init__(parent)
+        self.prefs = prefs
+        self.client = client or str(Path(sys.executable).with_name("freefall-linux"))
+        self.worker = self.brain = None
+        self.generation = 0
+        self.timer = QTimer(self, interval=100)
+        self.timer.timeout.connect(self.poll)
+
+    def launch(self):
+        self.shutdown()
+        p = self.prefs
+        try:
+            self.start = p.start()
+            self.port = endpoint(p["brain"], p["auto"])
+        except ValueError as e:
+            self.fail(str(e))
+            return
+        self.url = f"ws://127.0.0.1:{self.port}/v1/session"
+        self.owner = {}
+        if not p["auto"]:
+            self.run_client()
+            return
+        self.owner = {"FREEFALL_OWNER_TOKEN": secrets.token_hex(32), "FREEFALL_OWNER_BRAIN": self.url}
+        n = self.generation
+        Job(self, p.keys, lambda keys: self.run_brain(keys) if n == self.generation else None).start()
+
+    def process(self, owner):
+        proc = QProcess(self)
+        proc.setProcessEnvironment(environment(clean_env() | owner))
+        proc.setStandardErrorFile(QProcess.nullDevice())
+        proc.errorOccurred.connect(lambda _: self.exited(proc))
+        proc.finished.connect(lambda *_: self.exited(proc))
+        return proc
+
+    def exited(self, proc):
+        if proc is self.worker or proc is self.brain:
+            self.fail(
+                "The brain stopped. Try again."
+                if proc is self.brain
+                else "The Linux session stopped. Check the client installation and sharing permissions."
+            )
+
+    def run_brain(self, keys):
+        if keys is None:
+            self.fail("Could not read Secret Service.")
+            return
+        p = self.prefs
+        args = [
+            "-I",
+            "-m",
+            "freefall.cli",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "--app-provider",
+            p["provider"] + ":" + p.model,
+        ]
+        if p["speech_model"]:
+            args += ["--stt", p["speech_model"]]
+        elif p["voice_local"]:
+            args += ["--stt", "whisper-local"]
+        if p["language"]:
+            args += ["--stt-language", p["language"]]
+        self.brain = self.process(
+            self.owner | keys | {"FREEFALL_APP_KEYS": ",".join(sorted(keys)), "FREEFALL_EXIT_WITH_APP": "1"}
+        )
+        self.brain.setStandardOutputFile(QProcess.nullDevice())
+        self.brain.start(sys.executable, args)
+        self.remaining = 100
+        self.timer.start()
+
+    def poll(self):
+        with socket.socket() as probe:
+            probe.settimeout(0.05)
+            if probe.connect_ex(("127.0.0.1", self.port)) == 0:
+                self.timer.stop()
+                self.run_client()
+                return
+        self.remaining -= 1
+        if self.remaining <= 0:
+            self.fail("The brain did not answer in time, so nothing was sent to it.")
+
+    def run_client(self):
+        proc = self.worker = self.process(self.owner)
+        proc.readyReadStandardOutput.connect(lambda: self.read(proc))
+        proc.start(self.client, ["desktop", "--brain", self.url])
+        self.send(**self.start)
+
+    def send(self, type, **fields):
+        if self.worker:
+            return self.worker.write((json.dumps(dict(type=type, **fields)) + "\n").encode()) >= 0
+        return False
+
+    def read(self, proc):
+        while proc is self.worker and proc.canReadLine():
+            try:
+                event = json.loads(bytes(proc.readLine()))
+                if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                    raise ValueError
+            except ValueError:
+                self.fail("The Linux client returned an invalid event.")
+                return
+            self.event.emit(event)
+
+    def fail(self, message):
+        self.shutdown()
+        self.event.emit(dict(type="failure", message=message))
+
+    def shutdown(self):
+        self.timer.stop()
+        self.generation += 1
+        self.send("stop")
+        children = self.worker, self.brain
+        self.worker = self.brain = None
+        self.owner = {}
+        for proc in children:
+            if proc:
+                proc.closeWriteChannel()
+                if not proc.waitForFinished(1000):
+                    proc.kill()
+                    proc.waitForFinished(1000)
+                proc.deleteLater()
