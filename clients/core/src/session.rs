@@ -174,7 +174,11 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
-const KEEP_FRAMES: usize = 16;
+// Keep coordinate mappings (not pixels) for slow local planners. The brain
+// still checks whether the screen changed before dispatching a command.
+const KEEP_FRAMES: usize = 128;
+// Retaining coordinate mappings longer must not extend password input approval.
+const SECURE_INPUT_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 /// How long after a command a focus read is sent again: the brain counts a
 /// `client.state` focus only once it arrives 1.2 s after a line that may
@@ -810,14 +814,17 @@ impl<T: Transport> Client<T> {
         // need the yes too; text that leaves the field with Tab and goes on
         // lands in a field this read never saw, so it needs one whatever the
         // focus (found in review).
-        // On a frame this client no longer holds (or none named), those
+        // On a frame outside the secure input window (or none named), those
         // lines stay refused even with the yes, as before keys and text ran
         // without their frame: credentials are only typed against the frame
         // the user saw. Keys and text into any other field still run.
-        let frame_retained = c
-            .frame_seq
-            .or(c.seq)
-            .is_some_and(|seq| self.frames.iter().any(|(s, _)| *s == seq));
+        let frame_retained = c.frame_seq.or(c.seq).is_some_and(|seq| {
+            self.frames
+                .iter()
+                .rev()
+                .take(SECURE_INPUT_FRAMES)
+                .any(|(s, _)| *s == seq)
+        });
         if mapping.is_none()
             && !frame_retained
             && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
