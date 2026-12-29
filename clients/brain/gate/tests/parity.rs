@@ -1197,3 +1197,22 @@ fn python_classes_and_patterns_are_the_fixture_ones() {
     // Python's \s has U+001C..U+001F, which Rust's \s lacks.
     assert!(pyclass::SPACE.contains('\u{1c}'));
 }
+
+#[test]
+fn linux_disk_operations() {
+    for text in [
+        "dd bs=1 if=x of=y",
+        "dd of=y if=x",
+        "mke2fs disk.img",
+        "mkdosfs disk.img",
+        "mkntfs disk.img",
+        "mkswap disk.img",
+        "wipefs -a disk.img",
+        "blkdiscard disk.img",
+    ] {
+        assert!(deny_text(&normalize_for_deny(text)), "{text}");
+    }
+    for text in ["dd of=out.img", "dd bs=1 of=/dev/null", "dd --help", "lsblk"] {
+        assert!(!deny_text(&normalize_for_deny(text)), "{text}");
+    }
+}

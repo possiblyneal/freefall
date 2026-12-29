@@ -281,6 +281,8 @@ _FIND_DELETE = (
     r"""\bfind\s++(?:-[hlp]\s++)*+['"]?(?:/|~/?|\$\{?HOME\}?/?|/users/?|/home/?)['"]?(?=\s)"""
     r"(?:(?!\bfind\b)[^;&|\r\n])*?\s-(?:delete\b|exec(?:dir)?\s++(?:[^\s;&|]*/)?rm\b)"
 )
+# Keep the existing input-file denial regardless of operand order.
+_DD_INPUT = r"\bdd\s+if=|\bdd\b(?:(?!\bdd\b)[^;&|\r\n])*?\sif="
 # dd writing to a device (dd of=/dev/disk0), except the null, zero, std and
 # terminal devices.
 _DD_DEVICE = r"""\bdd\b(?:(?!\bdd\b)[^;&|\r\n])*?\sof=['"]?/dev/(?!(?:null|zero|stdout|stderr|stdin|tty|fd/))"""
@@ -309,9 +311,9 @@ _SSH_KEY = (
     r"(?=[^\r\n]*(?:\b(?:nc|ncat|netcat|socat|telnet|curl|wget)\b|/dev/(?:tcp|udp)/))[^\r\n]"
 )
 DENY_TEXT = re.compile(
-    r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
+    r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\b(?:mkfs|mke2fs|mkdosfs|mkntfs|mkswap|wipefs|blkdiscard)\b|:\(\)\s*\{|"
     rf"{_RM_RECURSIVE_OR_ALL}|{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable|"
-    rf"{_POWER}|{_RECURSIVE_ROOT}|{_FIND_DELETE}|{_DD_DEVICE}|{_DECODE_RUNS}|{_RUNS_FETCH_OUTPUT}|{_SSH_KEY})",
+    rf"{_POWER}|{_RECURSIVE_ROOT}|{_FIND_DELETE}|{_DD_INPUT}|{_DD_DEVICE}|{_DECODE_RUNS}|{_RUNS_FETCH_OUTPUT}|{_SSH_KEY})",
     re.I | re.M,
 )
 # Match command positions (including shell wrappers and pipelines) instead
