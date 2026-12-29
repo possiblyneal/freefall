@@ -12,7 +12,30 @@ Use the current system input or a selected PipeWire source name. Plasma can show
 
 ## Panel protocol
 
-Use one JSON object per line. Send `start` once with `mode` and a nullable `private` app name. Optional settings include `drive_consent`, `confirm_risky`, `hide_password_managers`, `see_freefall`, `microphone`, `voice_local`, `live_provider` and the three preferred triggers `talk_shortcut`, `open_shortcut`, `stop_shortcut`. Set `voice_local` for a selected local speech model too. When launching the brain, pass matching `FREEFALL_OWNER_TOKEN` and `FREEFALL_OWNER_BRAIN` in the worker environment.
+Use one JSON object per line. Its `type` identifies the command or event. When launching the brain, pass matching `FREEFALL_OWNER_TOKEN` and `FREEFALL_OWNER_BRAIN` in the worker environment.
+
+Send `start` once. A minimal dry run uses this message.
+
+```json
+{"type":"start","mode":"dry-run","private":null}
+```
+
+| Start field | Meaning |
+| --- | --- |
+| `mode` | Required. Use `dry-run`, `guide`, `background` or `drive`. |
+| `private` | App name or null for the selected screen. Private capture fails closed when Wayland cannot verify the owner. |
+| `drive_consent` | Set only after the user explicitly allows Drive. Defaults to false. |
+| `confirm_risky` | Ask for risky actions by default. |
+| `hide_password_managers` | Mask password managers by default. |
+| `see_freefall` | Include Freefall in shared frames. Defaults to false. |
+| `microphone` | PipeWire source name or null for the system input. |
+| `voice_local` | Require local speech and disable Live. Set this for a selected local speech model too. |
+| `live_provider` | Live model specification. Defaults to `gemini-live:gemini-live-1`. |
+| `talk_shortcut` | Preferred portal trigger for Talk. |
+| `open_shortcut` | Preferred portal trigger for Open. |
+| `stop_shortcut` | Preferred portal trigger for Stop. |
+
+### Panel commands
 
 | Panel sends | Worker behavior |
 | --- | --- |
@@ -21,10 +44,29 @@ Use one JSON object per line. Send `start` once with `mode` and a nullable `priv
 | `ptt` with `down` | Hold to talk. Release once to transcribe. Optionally include a verified `pointer` with `x` and `y` on release. Wayland global shortcuts supply no pointer. |
 | `live` with `on` | Start or stop continuous voice. Audio waits for the brain's Live acknowledgement. The brain interprets speech, interruption and spoken stop. Replies use text. |
 | `confirm` with `id` and `allow` | Answer only the current confirmation. |
-| `cancel` | Discard recording, stop work, release input and wait for a new user request. |
+| `cancel` | Discard recording, stop work and release input. During setup, initial consent, reconnect or a capture hold, the worker can exit. Handle both `cancelled` and `stopped`. |
 | `stop` or EOF | Shut down the worker and release the session. |
 
-Wait for `ready` before enabling voice controls. It includes the disclosure message and verification state. Show `shortcuts`, `shortcut_error`, `microphone` (on, live, level), `microphone_warning`, `capture_hold`, `confirm`, `confirm_closed`, `inserted`, `cancelled`, `error` and `stopped` as local events. `open` requests the panel. Brain labels, tasks, replies and Live events keep their protocol envelopes. Confirmation messages hide typed values. For task progress, `computer.commands` includes only recognized action verbs in `data.cmds[].line`.
+### Worker events
+
+| Event | Panel response |
+| --- | --- |
+| `consent` | Display the disclosure and bind the reply to its `id`. |
+| `ready` | Show the disclosure and verification state. Enable the available voice controls. |
+| `open` | Present the panel. |
+| `shortcuts` | Display the actual bindings returned by the portal. |
+| `shortcut_error` | Show the missing binding or portal error. |
+| `microphone` | Update the recording indicator and meter from `on`, `live` and `level`. |
+| `microphone_warning` | Show the recording warning. |
+| `capture_hold` | Pause work while the message is present. Null clears the hold. |
+| `confirm` | Show the redacted summary and countdown for this ID. |
+| `confirm_closed` | Dismiss the matching prompt. |
+| `inserted` | Show the result of the insertion, including dry runs. |
+| `cancelled` | Reset task and recording controls. The worker can accept new requests unless it reports `stopped`. |
+| `error` | Display the message. |
+| `stopped` | Discard the worker. A new session needs a fresh `start`. |
+
+Brain labels, tasks, replies and Live events keep their protocol envelopes. For task progress, `computer.commands` includes only recognized action verbs in `data.cmds[].line`.
 
 On `reconnecting`, dismiss prompts and clear recording indicators. After an established connection drops, the worker retries after 0.5, 1, 2, 4 and 8 seconds. It keeps the original capture grant and process binding. It checks recipients again before sharing and emits `reconnected` on success. A stopped session or failed capture cannot restart by reconnecting. Only new text submitted during reconnection can run afterward. Recordings, approvals, commands and requests from the failed session are discarded.
 
