@@ -25,7 +25,7 @@ def test_secret_service_replacement_removal_and_locked(monkeypatch, capsys):
     def start(argv, **kwargs):
         assert "synthetic" not in str(argv)
         assert "synthetic" not in str(kwargs["env"])
-        assert kwargs["stderr"] == subprocess.DEVNULL
+        assert kwargs["stderr"] == subprocess.PIPE
 
         def communicate(*, input, timeout):
             if argv[1] == "store":
@@ -236,3 +236,118 @@ exit 1
             break
     client.shutdown()
     assert events[-1] == dict(type="failure", message="Permission denied by the portal")
+
+
+def test_wallet_mutation_survives_navigation(prefs, monkeypatch):
+    from PySide6.QtWidgets import QPushButton, QLineEdit, QMessageBox
+    from freefall_desktop import settings
+
+    app = QApplication.instance() or QApplication([])
+    pending = []
+
+    def start(job):
+        pending.append(job)
+
+    monkeypatch.setattr(settings.Job, "start", start)
+    monkeypatch.setattr(settings, "secret", lambda *a, **kw: True)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    prefs.saved.add("openai")
+    view = Settings(prefs, lambda: None, lambda: None)
+
+    def action(name):
+        return next(b for b in view.findChildren(QPushButton) if b.text() == name and b.isVisible())
+
+    view.open_page("Models")
+    action("Replace").click()
+    next(w for w in view.findChildren(QLineEdit) if w.echoMode() == QLineEdit.Password).setText("synthetic")
+    action("Save").click()
+    view.open_page("About")
+    view.open_page("Models")
+    action("Remove").click()
+    assert len(pending) == 1
+    pending.pop().run()
+    app.processEvents()
+    action("Remove").click()
+    pending.pop().run()
+    assert "openai" not in prefs.saved
+    view.close()
+
+
+def test_lookup_failure_and_unlock_refresh(prefs, monkeypatch):
+    from freefall_desktop.runtime import Runtime
+    from PySide6.QtWidgets import QPushButton
+    from freefall_desktop import __main__ as shell
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(shell, "Preferences", lambda: prefs)
+    monkeypatch.setattr(shell.Job, "start", lambda job: None)
+    desktop = shell.Desktop(app)
+    prefs.select("openai")
+    desktop.settings.open_page("Models")
+    runtime = desktop.runtime
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(PermissionError()))
+    with pytest.raises(OSError):
+        prefs.keys()
+    monkeypatch.setattr(config, "secret", lambda k: "synthetic" if k == "OPENAI_API_KEY" else None)
+    monkeypatch.setattr(Runtime, "process", lambda *_: (_ for _ in ()).throw(RuntimeError()))
+    runtime.port = 8765
+    runtime.owner = {}
+    with pytest.raises(RuntimeError):
+        runtime.run_brain(prefs.keys())
+    assert any(b.text() == "Remove" and b.isVisible() for b in desktop.settings.findChildren(QPushButton))
+    desktop.close()
+    desktop.settings.hide()
+    desktop.panel.hide()
+    app.aboutToQuit.disconnect(desktop.close)
+
+
+def test_local_discovery_has_total_deadline(monkeypatch):
+    import socket
+    import threading
+    from freefall_desktop.runtime import Job
+
+    app = QApplication.instance() or QApplication([])
+    a, b = socket.socketpair()
+    a.settimeout(1)
+    monkeypatch.setattr(config.HTTPConnection, "connect", lambda c: setattr(c, "sock", a))
+    job = Job(app, config.pulled, lambda _: None)
+    job.start()
+    b.settimeout(3)
+    b.recv(4096)
+    b.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n")
+
+    def drip():
+        try:
+            while not job.wait(100):
+                b.sendall(b" ")
+        except OSError:
+            pass
+
+    peer = threading.Thread(target=drip)
+    peer.start()
+    stopped = job.wait(1800)
+    b.close()
+    job.wait(3000)
+    peer.join(2)
+    assert stopped
+
+
+def test_no_brain_and_unresponsive_worker_shutdown(prefs, monkeypatch):
+    from freefall_desktop.runtime import Runtime
+    from unittest.mock import Mock
+    import socket
+
+    app = QApplication.instance() or QApplication([])
+    client = Runtime(app, prefs)
+    events = []
+    client.event.connect(events.append)
+    client.port = 8765
+    client.remaining = 1
+    proc = client.worker = Mock()
+    proc.write.return_value = 1
+    proc.waitForFinished.side_effect = [False, True]
+    monkeypatch.setattr(socket.socket, "connect_ex", lambda *a: 1)
+    client.poll()
+    assert "did not answer" in events[-1]["message"]
+    assert client.worker is None
+    proc.kill.assert_called_once()

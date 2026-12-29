@@ -3,7 +3,9 @@
 import json
 import os
 import subprocess
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
+from socket import SHUT_RDWR
+from threading import Timer
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QThread
@@ -24,7 +26,7 @@ PROVIDERS = dict(
 KEYS = {v: v.upper() + "_API_KEY" for v, _ in first_model.STATIC_DEFAULTS}
 MODES = {
     "dry-run": "Shows what it would do. Nothing is clicked.",
-    "background": "Acts in your apps while you keep working. Your pointer stays put.",
+    "background": "Opens apps, folders and links. Other actions need a verified Private app. Your pointer stays put.",
     "drive": "Uses your real mouse and keyboard. Move to take over.",
     "guide": "Explains, points and draws. You do the clicking; it never acts.",
 }
@@ -81,41 +83,63 @@ def secret(account, value=None, *, remove=False):
             ["/usr/bin/secret-tool", *action, "application", "ai.freefall.app", "account", account],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             env=clean_env(),
         ) as proc:
             data = value.strip().encode() if save else b""
             deadline = monotonic() + 30
             while not thread.isInterruptionRequested() and monotonic() < deadline:
                 try:
-                    output, _ = proc.communicate(input=data, timeout=0.15)
+                    output, diagnostic = proc.communicate(input=data, timeout=0.15)
                 except subprocess.TimeoutExpired:
                     data = None
                     continue
                 if proc.returncode:
+                    # No matching item exits silently. Never display a tool diagnostic.
+                    if diagnostic or proc.returncode != 1:
+                        raise OSError
                     return None
                 return True if save or remove else output.decode().strip() or None
             proc.kill()
-            return None
+            raise OSError
     except (OSError, subprocess.SubprocessError, UnicodeError):
+        if not save and not remove:
+            raise OSError("Could not read Secret Service. Unlock your wallet and try again.") from None
         return None
 
 
 def pulled():
     conn = HTTPConnection("127.0.0.1", 11434, timeout=1)
+
+    # The socket timeout alone restarts with each byte from a slow server.
+    def interrupt(sock):
+        try:
+            sock.shutdown(SHUT_RDWR)
+        except OSError:
+            pass
+
+    deadline = None
     try:
+        conn.connect()
+        deadline = Timer(1, interrupt, args=(conn.sock,))
+        deadline.start()
         conn.request("GET", "/api/tags")
         return [
             m["name"] for m in json.loads(conn.getresponse().read(1048576))["models"] if isinstance(m.get("name"), str)
         ]
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError):
         return []
     finally:
+        if deadline:
+            deadline.cancel()
         conn.close()
 
 
 def discover():
-    saved = {v for v, k in KEYS.items() if secret(k)}
+    try:
+        saved = {v for v, k in KEYS.items() if secret(k)}
+    except OSError:
+        saved = set()
     if QThread.currentThread().isInterruptionRequested():
         return None
     states = accounts.detect(env=clean_env())
@@ -253,10 +277,13 @@ class Preferences:
             summary += "\nVoice stays on this computer. Live is off."
         return summary
 
-    def keys(self):
+    def key_vendors(self):
         vendors = {self["provider"]}
         if not self.voice_local:
             vendors.add("openai")
         if not self.voice_local and self["live_provider"].startswith("gemini"):
             vendors.add("gemini")
-        return {k: value for v, k in KEYS.items() if v in vendors and (value := secret(k))}
+        return vendors & KEYS.keys()
+
+    def keys(self):
+        return {KEYS[v]: value for v in self.key_vendors() if (value := secret(KEYS[v]))}

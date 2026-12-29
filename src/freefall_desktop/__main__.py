@@ -22,6 +22,7 @@ class Desktop:
         self.runtime = Runtime(app, self.p)
         self.settings = Settings(self.p, self.changed, self.connect)
         self.panel = Panel(self.p, self.runtime, self.settings.open_page, self.changed, self.connect)
+        self.runtime.wallet.connect(self.settings.wallet_result)
         self.menu = QMenu()
         self.tray = QSystemTrayIcon(app.windowIcon(), app)
         self.tray.setToolTip("Freefall")
@@ -42,8 +43,7 @@ class Desktop:
         self.restart.timeout.connect(self.connect)
         app.aboutToQuit.connect(self.close)
         self.panel.state("Connecting")
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            self.panel.present()
+        self.panel.present()
         Job(self.runtime, lambda: (discover(), microphones()), self.initial).start()
 
     def activate(self, reason):
@@ -64,7 +64,7 @@ class Desktop:
             box.setWindowTitle("Freefall")
             box.setText("Freefall works in Drive")
             box.setInformativeText(
-                "It uses your real mouse and keyboard while it acts.\nWhile it acts, its pill with Stop stays on screen.\nUse Stop or the Plasma stop shortcut to stop it.\nBackground works behind your windows and never moves your pointer."
+                "It uses your real mouse and keyboard while it acts.\nWhile it acts, its pill with Stop stays on screen.\nUse Stop or the Plasma stop shortcut to stop it.\nBackground opens apps, folders and links without moving your pointer. Other actions need a verified Private app."
             )
             drive = box.addButton("Use Drive", QMessageBox.ActionRole)
             background = box.addButton("Use Background instead", QMessageBox.RejectRole)

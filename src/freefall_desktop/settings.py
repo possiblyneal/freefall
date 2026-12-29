@@ -145,6 +145,8 @@ class Settings(QWidget):
         self.login = None
         self.download = None
         self.model_error = ""
+        self.wallet_busy = False
+        self.wallet_failed = False
         self.sidebar.setCurrentRow(0)
 
     def open_page(self, page="General"):
@@ -191,7 +193,9 @@ class Settings(QWidget):
         speed.setEnabled(False)
         f.addRow("Speed", speed)
         f.addRow(
-            label("Speed adjustments are unavailable on Linux. Background actions require a verified Private app.")
+            label(
+                "Speed adjustments are unavailable on Linux. Background opens apps, folders and links. Other actions need a verified Private app."
+            )
         )
         f = self.group("Startup")
         path = (
@@ -255,6 +259,11 @@ class Settings(QWidget):
     def privacy(self):
         f = self.group("What leaves your computer")
         self.toggle(f, "Private mode: one app", "private", True)
+        f.addRow(
+            label(
+                "Private mode needs proof of the selected window’s owner. Plasma’s current portal cannot provide it. Freefall stops instead of sharing the whole screen."
+            )
+        )
         if self.p["private"]:
             names = applications()
             if self.p["app"] and self.p["app"] not in names:
@@ -308,7 +317,12 @@ class Settings(QWidget):
             edit.setClearButtonEnabled(k != "talk_shortcut")
             edit.editingFinished.connect(lambda key=k, w=edit: record(key, w))
             f.addRow(name, edit)
-        f.addRow("Confirm / cancel", label("Return / Esc"))
+        f.addRow(
+            "Confirm / cancel",
+            label(
+                "Rest the pointer on Now, then click to approve. Choose Cancel to decline. Esc cancels in the command box."
+            ),
+        )
         f.addRow(label("Plasma confirms which global shortcuts are available."))
 
     def provider(self, vendor):
@@ -430,6 +444,11 @@ class Settings(QWidget):
 
         Job(self, lambda: accounts.find(accounts.CLIS[0]), start).start()
 
+    def wallet_result(self, ok):
+        self.wallet_failed = not ok
+        if self.sidebar.currentItem().text() == "Models" and not self.wallet_busy:
+            self.render()
+
     def models(self):
         self.brain()
         f = self.group("API keys")
@@ -437,7 +456,7 @@ class Settings(QWidget):
         f.addRow("Key", key)
         draft = QLineEdit(placeholderText="Paste the key")
         draft.setEchoMode(QLineEdit.Password)
-        failed = label("Could not update Secret Service. Unlock your wallet and try again.")
+        failed = label("Could not access Secret Service. Unlock your wallet and try again.")
         saved = row(
             label("Saved in Secret Service"),
             button("Replace", lambda: reset(True)),
@@ -445,6 +464,8 @@ class Settings(QWidget):
         )
 
         def save(remove=False):
+            if self.wallet_busy:
+                return
             vendor = key.currentData()
             value = draft.text().strip()
             if remove:
@@ -461,26 +482,18 @@ class Settings(QWidget):
                     return
             elif not value:
                 return
-            saved.setEnabled(False)
-            editing.setEnabled(False)
-            key.setEnabled(False)
+            self.wallet_busy = True
+            draft.clear()
+            f.parentWidget().setEnabled(False)
 
             def done(ok):
+                self.wallet_busy = False
                 if ok:
                     (self.p.saved.discard if remove else self.p.saved.add)(vendor)
                     if not remove and self.p["provider"] == "fake":
                         self.p.select(vendor)
                     self.changed()
-                if not isValid(editing):
-                    return
-                saved.setEnabled(True)
-                editing.setEnabled(True)
-                key.setEnabled(True)
-                if ok:
-                    draft.clear()
-                    self.render()
-                else:
-                    failed.show()
+                self.wallet_result(ok)
 
             Job(self, lambda: secret(KEYS[vendor], None if remove else value, remove=remove), done).start()
 
@@ -492,7 +505,7 @@ class Settings(QWidget):
             self.account = key.currentData()
             draft.clear()
             submit.setEnabled(False)
-            failed.hide()
+            failed.setVisible(self.wallet_failed)
             stored = key.currentData() in self.p.saved and not replace
             saved.setVisible(stored)
             editing.setVisible(not stored)
@@ -500,6 +513,7 @@ class Settings(QWidget):
         f.addRow(saved)
         f.addRow(editing)
         f.addRow(failed)
+        f.parentWidget().setEnabled(not self.wallet_busy)
         reset()
         f.addRow(
             label(

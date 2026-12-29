@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal, QThread
 
-from .config import clean_env
+from .config import KEYS, clean_env
 
 
 class Job(QThread):
@@ -56,6 +56,7 @@ def endpoint(url, auto):
 
 class Runtime(QObject):
     event = Signal(dict)
+    wallet = Signal(bool)
 
     def __init__(self, parent, prefs, client=None):
         super().__init__(parent)
@@ -104,10 +105,18 @@ class Runtime(QObject):
             )
 
     def run_brain(self, keys):
-        if keys is None:
-            self.fail("Could not read Secret Service.")
-            return
         p = self.prefs
+        if keys is None:
+            self.wallet.emit(False)
+            if p["provider"] in KEYS:
+                self.fail("Could not read Secret Service. Unlock your wallet and try again.")
+                return
+            # Local, Demo and CLI accounts can work without voice credentials.
+            keys = {}
+        else:
+            for vendor in p.key_vendors():
+                (p.saved.add if KEYS[vendor] in keys else p.saved.discard)(vendor)
+            self.wallet.emit(True)
         args = [
             "-I",
             "-m",
