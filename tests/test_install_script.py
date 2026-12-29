@@ -319,3 +319,40 @@ def test_unrendered_template_refuses_to_guess_a_repo(tmp_path):
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "FREEFALL_OS": "Linux"}
     r = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode != 0 and "unrendered template" in r.stderr
+
+
+@pytest.mark.parametrize("digest", [None, "", "a", "z" * 64, hashlib.sha256(b"").hexdigest()])
+def test_linux_checks_metadata_before_downloading(tmp_path, linux_release, digest):
+    write_sums(linux_release, {} if digest is None else {APPIMAGE: digest})
+    (linux_release / APPIMAGE).unlink()
+    dest = tmp_path / "bin"
+    result = run(tmp_path, linux_release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
+    assert result.returncode != 0 and "SHA256SUMS" in result.stderr
+    assert "could not download" not in result.stderr
+    assert not dest.exists() and not leftovers(tmp_path)
+
+
+@pytest.mark.parametrize("data", [b"", b"wrong package"])
+def test_linux_bad_download_keeps_previous_install(tmp_path, linux_release, data):
+    write_sums(linux_release, {APPIMAGE: sha256(linux_release / APPIMAGE)})
+    (linux_release / APPIMAGE).write_bytes(data)
+    dest = tmp_path / "bin"
+    dest.mkdir()
+    installed = dest / "freefall"
+    installed.write_bytes(b"previous version")
+    result = run(tmp_path, linux_release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
+    assert result.returncode != 0
+    assert ("checksum mismatch" if data else "empty") in result.stderr
+    assert installed.read_bytes() == b"previous version" and not leftovers(tmp_path)
+
+
+def test_linux_empty_appimage_with_matching_checksum_keeps_previous_install(tmp_path, linux_release):
+    (linux_release / APPIMAGE).write_bytes(b"")
+    write_sums(linux_release, {APPIMAGE: sha256(linux_release / APPIMAGE)})
+    dest = tmp_path / "bin"
+    dest.mkdir()
+    installed = dest / "freefall"
+    installed.write_bytes(b"previous version")
+    result = run(tmp_path, linux_release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
+    assert result.returncode != 0 and "empty" in result.stderr
+    assert installed.read_bytes() == b"previous version" and not leftovers(tmp_path)
