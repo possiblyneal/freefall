@@ -237,6 +237,11 @@ pub fn start_with<S>(
     let saved = store.and_then(|s| s.load(key));
     let mut restored = saved.is_some();
     let result = match attempt(saved.as_deref()) {
+        // Losing the portal or timing out in CreateSession closes the bus
+        // connection. Neither means the portal rejected the saved choice.
+        Err(err) if err == crate::portal::PORTAL_GONE || err.starts_with(crate::portal::RESPONSE_TIMED_OUT) => {
+            return Err(err);
+        }
         Err(err) if saved.is_some() => {
             if let Some(s) = store {
                 s.forget(key);
@@ -493,6 +498,14 @@ mod tests {
         let store = Store::at(d.join(DIR));
         let key = Key::new(false, Some("gedit"));
         store.save(&key, "stale").unwrap();
+        let timeout = format!("{} CreateSession within 120 s", crate::portal::RESPONSE_TIMED_OUT);
+        for error in [timeout.as_str(), crate::portal::PORTAL_GONE] {
+            let (r, sent) = run(Some(&store), &key, &[Err(error)]);
+            assert_eq!(r.unwrap_err(), error);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(store.load(&key).as_deref(), Some("stale"));
+        }
+
         let (r, sent) = run(
             Some(&store),
             &key,

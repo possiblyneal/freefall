@@ -83,6 +83,10 @@ checks that a Qt field supports AT-SPI `EditableText` before typing.
 For Chromium controls, it tries `doDefault` only when no more specific
 press action is available.
 
+If the Wayland stop shortcut is removed or loses its keys, the shortcut
+session closes, or the portal restarts, the monitor stops the run. Rebinding
+the shortcut to another key combination keeps the session alive.
+
 Every run prints at its start which stops are active, for example
 `stop: press the stop shortcut (Super+Escape); or run freefall-linux stop ...;
 or run kill -USR1 4242`, and, on its own line, why one that usually works is
@@ -108,8 +112,10 @@ client's process id (printed at start) does the same. A stop file left from
 before a run is removed when the run starts, so it never stops a new run.
 Ctrl+C in the client's terminal also ends the run. Esc twice on X11 and the
 stop shortcut on Wayland keep working as before, next to it, and if any of
-these watchers ends, the run stops. The Linux client sends no voice, so a
-spoken stop word does not apply to it.
+these watchers ends, the run stops. If the client loses permission to check
+the stop file or a directory blocks its path, it prints the error and stops
+the run. The Linux client sends no voice, so a spoken stop word does not
+apply to it.
 
 Background mode needs at least one working stop (Esc twice, a bound stop
 shortcut, or the stop file): without any, only dry-run and guide run, and
@@ -125,7 +131,9 @@ picker within 60 s`, without opening the picker again. Drive mode on
 Wayland needs the portal's RemoteDesktop interface; on a desktop whose
 portal has none (xdg-desktop-portal-hyprland) the client says so before any
 picker opens, and dry-run, guide and background (with `--private`) still
-work there.
+work there. Freefall requests a cursor in the stream only when the portal
+advertises that option. A portal disconnect or a timeout while creating
+the session ends the attempt and leaves the saved sharing choice intact.
 The screen-share dialog is remembered (public #2608): Freefall asks the
 portal to keep the choice until revoked (`persist_mode` 2, on SelectSources
 for a screencast, on SelectDevices for screencast plus remote desktop) and
