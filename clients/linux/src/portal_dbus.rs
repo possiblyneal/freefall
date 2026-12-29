@@ -434,6 +434,7 @@ pub struct PortalSession {
     pub fd: Option<OwnedFd>,
 }
 
+pub(crate) const WAITING_FOR_FRAME: &str = "Screen paused. Waiting for a fresh frame from the compositor.";
 pub(crate) const SHARING_REVOKED: &str = "The desktop stopped sharing or revoked permission";
 
 impl PortalSession {
@@ -628,6 +629,13 @@ impl Capture for PortalCapture {
     fn set_see_freefall(&mut self, see: bool) {
         self.see = see;
     }
+    fn request_fresh_frame(&mut self) {
+        // Start a new verification interval. The next refresh discards
+        // cached pixels and requests a repaint, even on an idle screen.
+        self.before = None;
+        self.pending = None;
+        self.hold = Some(WAITING_FOR_FRAME);
+    }
     fn unchanged(&self) -> bool {
         self.hold.is_none() && self.pending.is_none()
     }
@@ -689,7 +697,7 @@ impl Capture for PortalCapture {
                 if was_ready && self.guard.verify().is_ok() {
                     self.hold = None;
                 } else {
-                    self.hold = Some("Screen paused. Waiting for a fresh frame from the compositor.");
+                    self.hold = Some(WAITING_FOR_FRAME);
                     // Retain the lower bound. A one-off frame may arrive
                     // between refreshes while the display is otherwise idle.
                     if was_ready {
@@ -733,7 +741,7 @@ impl Capture for PortalCapture {
         let (f, presented) = match self.pending.take() {
             Some(res) => res?,
             None => {
-                self.hold = Some("Screen paused. Waiting for a fresh frame from the compositor.");
+                self.hold = Some(WAITING_FOR_FRAME);
                 self.before = Some(before);
                 return Err(UNKNOWN.into());
             }
@@ -782,7 +790,7 @@ impl Capture for PortalCapture {
             let before_stamp = before.presented;
             self.before = Some(retry_baseline(before, after));
             self.hold = Some(if presented <= before_stamp {
-                "Screen paused. Waiting for a fresh frame from the compositor."
+                WAITING_FOR_FRAME
             } else {
                 reason
             });

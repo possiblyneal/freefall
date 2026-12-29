@@ -185,15 +185,25 @@ impl Runtime {
         if c.poll_user()? == Decision::KillAll || self.stopping.load(Ordering::Acquire) > 0 {
             return Ok(());
         }
+        let mut waiting = Instant::now();
         while !c.capture_once()? {
             if c.capture_revoked() {
                 return Err("No screen frame was shared".into());
             }
             // An idle Wayland stream can have no damage since the previous
             // socket. Wait for a fresh verified frame before accepting work.
-            let held = c.capture_hold().is_some();
-            if held {
+            let held = match first_frame(c.capture_hold(), waiting.elapsed()) {
+                Ok(held) => held,
+                Err(reason) => {
+                    self.cancel(c)?;
+                    return Err(reason.into());
+                }
+            };
+            if c.capture_hold().is_some() {
                 self.report_hold(c)?;
+            }
+            if held {
+                waiting = Instant::now();
                 self.pending.clear();
             }
             for _ in 0..25 {
@@ -515,6 +525,18 @@ impl Runtime {
     }
 }
 
+// A privacy hold waits for recovery. A compositor that cannot deliver
+// its first buffer must not strand a new session or its queued requests.
+fn first_frame(hold: Option<&str>, elapsed: Duration) -> Result<bool, &'static str> {
+    match hold {
+        None | Some(crate::portal_dbus::WAITING_FOR_FRAME) if elapsed >= crate::portal::FIRST_FRAME_TIMEOUT => {
+            Err("No screen frame was shared")
+        }
+        None | Some(crate::portal_dbus::WAITING_FOR_FRAME) => Ok(false),
+        Some(_) => Ok(true),
+    }
+}
+
 // AnswerText.forInsert strips Unicode Cc and Cf, normalizes whitespace,
 // then limits the number of Unicode scalars, just as the command parser does.
 fn insert_text(text: &str) -> String {
@@ -533,6 +555,15 @@ fn insert_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_frame_timeout_keeps_privacy_holds_resumable() {
+        let limit = crate::portal::FIRST_FRAME_TIMEOUT;
+        assert!(first_frame(None, limit).is_err());
+        assert!(first_frame(Some(crate::portal_dbus::WAITING_FOR_FRAME), limit).is_err());
+        assert_eq!(first_frame(None, Duration::ZERO), Ok(false));
+        assert_eq!(first_frame(Some("Private field"), limit), Ok(true));
+    }
+
     #[test]
     fn answer_insert_strips_bidi_and_control_characters_and_limits_scalars() {
         assert_eq!(insert_text(" a\n\u{200b} b\u{ad}\u{1}\u{202c} "), "a b");

@@ -24,6 +24,7 @@ impl<T: Transport> Client<T> {
     /// socket drop. Leave inert backends for Drop's unconditional release.
     pub fn into_backends(mut self) -> Backends {
         self.release_input();
+        self.b.capture.request_fresh_frame();
         std::mem::replace(&mut self.b, crate::fakes::backends(None).0)
     }
 
