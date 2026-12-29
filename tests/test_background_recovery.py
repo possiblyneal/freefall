@@ -159,6 +159,7 @@ def test_linux_background_hint_and_elements_only_refusal_recovers(monkeypatch):
     # Only this refusal is recoverable: other bad_command errors, and Drive
     # mode, still stop the task.
     assert recoverable(refusal, "background", "linux") == LINUX_BACKGROUND_RECOVERY
+    assert recoverable(refusal, "background") == LINUX_BACKGROUND_RECOVERY
     assert recoverable(refusal, "dry-run", "linux") is None
     assert recoverable(refusal, "background", "macos") is None
     assert recoverable("bad_command: nothing to copy in that region", "background") is None
@@ -169,6 +170,7 @@ def test_linux_background_hint_and_elements_only_refusal_recovers(monkeypatch):
     focus = "background_focus: focusing would steal the foreground in Background mode"
     linux_focus = recoverable(focus, "background", "linux")
     assert linux_focus == LINUX_BACKGROUND_FOCUS_RECOVERY
+    assert recoverable(focus, "background") == linux_focus
     assert "type #N" in linux_focus and "Click it by its position" not in linux_focus
     assert recoverable(focus, "background", "windows") == RECOVERY_HINTS["background_focus"]
     assert "focus #N" not in LINUX_BACKGROUND_HINT
@@ -272,7 +274,7 @@ def test_recoverable_table_and_prompts():
     assert recoverable("off_target_app", "background") and recoverable("open_not_found", "dry-run")
     assert recoverable("element_disabled: Save", "background") == RECOVERY_HINTS["element_disabled"]
     assert (
-        recoverable("background_focus: focusing would steal the foreground", "background")
+        recoverable("background_focus: focusing would steal the foreground", "background", "macos")
         == (RECOVERY_HINTS["background_focus"])
     )
     assert recoverable("background_focus: x", "drive") is None  # never in Drive: fail closed

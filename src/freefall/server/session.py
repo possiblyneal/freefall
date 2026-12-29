@@ -2489,12 +2489,7 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                if (
-                    intent.kind == "type"
-                    and self.platform == "linux"
-                    and self.mode == "background"
-                    and intent.element is None
-                ):
+                if linux_type and self.mode == "background" and intent.element is None:
                     # A focus hint is for the planner. It cannot identify the
                     # destination of a background write on its own.
                     raise instant.InstantError('Linux Background needs a listed text field. Use type #N "text".')

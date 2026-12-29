@@ -988,10 +988,11 @@ def recoverable(error, mode, platform=None):
         if code in DRIVE_RECOVERABLE:
             return DRIVE_HINTS.get(code)
         return RECOVERY_HINTS.get(code) if code in DRIVE_RETRYABLE else None
-    if mode == "background" and platform == "linux" and error.startswith(LINUX_BACKGROUND_REFUSAL):
-        return LINUX_BACKGROUND_RECOVERY
-    if code == "background_focus" and mode == "background" and platform == "linux":
-        return LINUX_BACKGROUND_FOCUS_RECOVERY
+    if mode == "background" and resolve_platform(platform) == "linux":
+        if error.startswith(LINUX_BACKGROUND_REFUSAL):
+            return LINUX_BACKGROUND_RECOVERY
+        if code == "background_focus":
+            return LINUX_BACKGROUND_FOCUS_RECOVERY
     return RECOVERY_HINTS.get(code)
 
 

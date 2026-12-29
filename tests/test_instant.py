@@ -509,6 +509,7 @@ def test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network(monk
 
 
 def test_instant_runs_through_gate_and_mode(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     NoNetwork(monkeypatch)
 
     async def run():
@@ -575,6 +576,7 @@ def test_background_type_that_never_arrived_is_reported_not_done(monkeypatch):
     """Public #214: a Background `type` whose text did not reach the field
     comes back type_not_delivered; the instant task ends with a plain reason
     instead of a done check."""
+    as_brain_host(monkeypatch, "macos")
     NoNetwork(monkeypatch)
 
     async def run():
@@ -608,6 +610,7 @@ def test_background_type_the_client_could_not_confirm_is_unconfirmed_not_ok_or_f
     the text or never got it. The client acks ok with observed.confirm
     "unconfirmed": the line is recorded as unconfirmed (never plain ok), and
     the task is not failed."""
+    as_brain_host(monkeypatch, "macos")
     NoNetwork(monkeypatch)
 
     async def run():
@@ -723,6 +726,21 @@ def test_linux_type_keeps_the_element_id_out_of_the_text(text):
     intent = instant.match(text, platform="linux")
     assert intent == instant.Intent("type", text="hello", element=8)
     assert instant.plan(intent, 128, 96) == ['type #8 "hello"']
+
+
+def test_linux_background_type_without_a_client_platform_needs_a_field(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+    network = NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("background") as (ws, s):
+            assert s.platform is None
+            await send(ws, "input.text.append", text="type hello")
+            result = await until(ws, "error", code="instant")
+            assert "needs a listed text field" in result["message"]
+            assert not network.calls
+
+    asyncio.run(run())
 
 
 def test_linux_background_type_uses_the_listed_field_without_a_model(monkeypatch):
