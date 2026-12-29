@@ -13,11 +13,18 @@ from types import SimpleNamespace
 
 import pytest
 
+from brain_host import as_brain_host
 from coarse_clock import TICK_S, as_windows_clock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "bench_speed.py"
 pytestmark = pytest.mark.skipif(not SCRIPT.exists(), reason="needs scripts/bench_speed.py")
+
+
+@pytest.fixture(autouse=True)
+def simulated_mac_on_linux(monkeypatch):
+    # Exercise the simulator on a host that cannot scroll in Background.
+    as_brain_host(monkeypatch, "linux")
 
 
 @pytest.fixture(scope="module")
