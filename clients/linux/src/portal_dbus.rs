@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -1193,14 +1194,39 @@ fn activation(msg: &zbus::Message, owner: &str, session: &OwnedObjectPath) -> Op
     }
 }
 
-// A non-Drive panel can still use Talk or Open if Stop is unbound.
-// The caller independently enforces a bound Stop for Drive.
-fn keep_shortcuts(keys: &[(String, String)], desktop: bool) -> bool {
-    monitor::bound_trigger(keys).is_ok()
-        || (desktop
+// The binding response and subsequent portal signals arrive on different
+// threads. Once either sees Stop, losing it must end the session.
+struct BindingPolicy {
+    require_stop: AtomicBool,
+}
+
+impl BindingPolicy {
+    fn new(require_stop: bool) -> Self {
+        Self {
+            require_stop: require_stop.into(),
+        }
+    }
+
+    fn retain(&self, keys: &[(String, String)]) -> bool {
+        if monitor::bound_trigger(keys).is_ok() {
+            self.require_stop.store(true, Ordering::Release);
+            return true;
+        }
+        !self.require_stop.load(Ordering::Acquire)
             && keys
                 .iter()
-                .any(|(id, key)| matches!(id.as_str(), "freefall-talk" | "freefall-open") && !key.trim().is_empty()))
+                .any(|(id, key)| matches!(id.as_str(), "freefall-talk" | "freefall-open") && !key.trim().is_empty())
+    }
+}
+
+fn deliver_key(key: Shortcut, panel: impl FnOnce(Shortcut) -> bool, tx: &Sender<monitor::Signal>) -> bool {
+    let sent = panel(key);
+    if key == Shortcut::Stop {
+        // A panel launched without Stop has no separate stop monitor.
+        // Its shortcut event still immediately interrupts input and audio.
+        let _ = tx.send(monitor::Signal::Stop);
+    }
+    sent
 }
 
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
@@ -1254,6 +1280,8 @@ pub(crate) fn bind_shortcuts(tx: Sender<monitor::Signal>, desktop: Option<Shortc
     let events = desktop.as_ref().map(|d| d.events.clone());
     // Drain the bounded message queue while the dialog is open. The
     // iterator keeps this dedicated connection alive after binding.
+    let policy = std::sync::Arc::new(BindingPolicy::new(desktop.as_ref().is_none_or(|d| d.require_stop)));
+    let changes = policy.clone();
     let watched = session.clone();
     let (bound_tx, bound_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -1263,8 +1291,7 @@ pub(crate) fn bind_shortcuts(tx: Sender<monitor::Signal>, desktop: Option<Shortc
                 let Ok(msg) = message else { break };
                 if let Some(events) = &events {
                     if let Some(key) = activation(&msg, &owner, &watched) {
-                        events.shortcut(key);
-                        if key == Shortcut::Stop && tx.send(monitor::Signal::Stop).is_err() {
+                        if !deliver_key(key, |key| events.shortcut(key), &tx) {
                             break;
                         }
                         continue;
@@ -1291,6 +1318,10 @@ pub(crate) fn bind_shortcuts(tx: Sender<monitor::Signal>, desktop: Option<Shortc
                             .collect::<Vec<_>>();
                         events.shortcut(Shortcut::Changed);
                         Shortcuts::report(&bindings);
+                        if !changes.retain(&bindings) {
+                            break;
+                        }
+                        continue;
                     }
                 }
                 if shortcut_stop(&msg, &owner, &watched) {
@@ -1330,9 +1361,7 @@ pub(crate) fn bind_shortcuts(tx: Sender<monitor::Signal>, desktop: Option<Shortc
         )
         .map(|results| results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default())
     };
-    let keep = result
-        .as_ref()
-        .is_ok_and(|keys| keep_shortcuts(keys, desktop.is_some()));
+    let keep = result.as_ref().is_ok_and(|keys| policy.retain(keys));
     let bound = result.and_then(|keys| {
         if desktop.is_some() {
             Shortcuts::report(&keys);
@@ -1365,9 +1394,47 @@ mod tests {
             (monitor::STOP_SHORTCUT_ID.into(), "".into()),
         ];
         assert!(monitor::bound_trigger(&keys).is_err());
-        assert!(!keep_shortcuts(&keys, false));
-        assert!(keep_shortcuts(&keys, true));
-        assert!(!keep_shortcuts(&[("freefall-talk".into(), " ".into())], true));
+        assert!(!BindingPolicy::new(true).retain(&keys));
+        assert!(BindingPolicy::new(false).retain(&keys));
+        assert!(!BindingPolicy::new(false).retain(&[("freefall-talk".into(), " ".into())]));
+    }
+
+    #[test]
+    fn partial_talk_rebind_preserves_session_until_stop_is_lost() {
+        let mut keys = [
+            ("freefall-talk".into(), "Ctrl+Space".into()),
+            (monitor::STOP_SHORTCUT_ID.into(), "".into()),
+        ];
+        let panel = BindingPolicy::new(false);
+        let drive = BindingPolicy::new(true);
+        assert!(panel.retain(&keys));
+        assert!(!drive.retain(&keys));
+        keys[0].1 = "Meta+Shift+T".into();
+        assert!(panel.retain(&keys));
+        assert!(!drive.retain(&keys));
+        keys[1].1 = "Meta+Escape".into();
+        assert!(panel.retain(&keys));
+        let bound = BindingPolicy::new(false);
+        assert!(bound.retain(&keys));
+        keys[1].1.clear();
+        assert!(!panel.retain(&keys));
+        assert!(!bound.retain(&keys));
+        assert!(!drive.retain(&keys));
+    }
+
+    #[test]
+    fn stop_added_after_partial_binding_reaches_the_panel() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut keys = Vec::new();
+        let mut send = |key| {
+            keys.push(key);
+            true
+        };
+        assert!(deliver_key(Shortcut::Stop, &mut send, &tx));
+        assert_eq!(rx.try_recv(), Ok(monitor::Signal::Stop));
+        drop(rx);
+        assert!(deliver_key(Shortcut::Stop, &mut send, &tx));
+        assert!(keys == [Shortcut::Stop, Shortcut::Stop]);
     }
 
     fn stops(msg: Message) -> bool {

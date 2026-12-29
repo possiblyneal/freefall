@@ -86,6 +86,7 @@ pub(crate) struct Shortcuts {
     pub talk: String,
     pub open: String,
     pub stop: String,
+    pub require_stop: bool,
     pub events: Events,
 }
 
@@ -119,8 +120,8 @@ pub(crate) struct Events {
 }
 
 impl Events {
-    pub fn shortcut(&self, key: Shortcut) {
-        self.send(Command::Key(key));
+    pub fn shortcut(&self, key: Shortcut) -> bool {
+        self.send(Command::Key(key))
     }
 
     fn send(&self, cmd: Command) -> bool {
@@ -226,6 +227,7 @@ fn run(args: &[String]) -> Result<(), String> {
             return Err("The desktop session needs Wayland".into());
         }
         let shortcuts = Shortcuts {
+            require_stop: cfg.mode == Mode::Drive,
             talk: settings.talk_shortcut.clone().unwrap_or_else(|| "CTRL+space".into()),
             open: settings
                 .open_shortcut
