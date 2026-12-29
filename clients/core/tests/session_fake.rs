@@ -582,6 +582,7 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
     assert!(!c.capture_once().unwrap());
     h.alive.borrow_mut().insert(APP.pid, APP.start_time);
     assert!(!c.capture_once().unwrap(), "latched");
+    assert!(c.capture_revoked(), "a reconnect must not clear the guard");
     assert!(brain.idle(), "nothing sent after the guard tripped");
     assert_eq!(*h.grabs.borrow(), 2);
     assert!(c.log.iter().any(|l| l.contains("pid was reused")));
@@ -1981,6 +1982,7 @@ fn drive_takeover_while_planning_blocks_delayed_work_and_disconnect_releases() {
     while !brain.idle() {}
     brain.say("computer.label.updated", json!({"label":"Thinking"}));
     c.pump(T).unwrap();
+    c.clear_history(); // Desktop drains local history after every event.
     let e = UserEvent {
         kind: UserEventKind::MouseDown,
         t: 1.,
@@ -2036,4 +2038,64 @@ fn takeover_between_approval_and_working_consumes_the_decision() {
     let cmds = json!([{"cmd_id":"c","line":"type hidden","mode":"drive","frame_seq":1,"confirmed":true}]);
     assert_eq!(command(&mut brain, &mut c, cmds)[0]["ok"], false);
     assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn desktop_resume_rejects_a_late_click_based_on_a_cancelled_frame() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    c.user_stop().unwrap();
+    brain.expect("computer.input.nack");
+    c.resume_input();
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    let delayed = json!([{"cmd_id":"old","mode":"drive","line":"click 15 15","frame_seq":1}]);
+    assert_eq!(command(&mut brain, &mut c, delayed)[0]["ok"], false);
+    assert!(h.posted.borrow().is_empty());
+    let fresh = json!([{"cmd_id":"new","mode":"drive","line":"click 15 15","frame_seq":2}]);
+    assert_eq!(command(&mut brain, &mut c, fresh)[0]["ok"], true);
+}
+
+#[test]
+fn static_screen_gets_fresh_damage_on_a_new_desktop_connection() {
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::CapturePlan;
+
+    struct Idle(fakes::FakeCapture, bool);
+    impl Capture for Idle {
+        fn request_fresh_frame(&mut self) {
+            self.1 = true;
+        }
+        fn unchanged(&self) -> bool {
+            !self.1
+        }
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.0.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.0.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            vec![]
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            self.1 = false;
+            self.0.grab(display, plan)
+        }
+    }
+    let (mut backends, _) = fakes::backends(None);
+    backends.capture = Box::new(Idle(fakes::FakeCapture::new(), true));
+    for _ in 0..2 {
+        let (socket, peer) = mem_pair();
+        let mut brain = Brain(peer);
+        brain.say("session.created", json!({"session":"s_1","brain":"test"}));
+        let mut c = Client::new(ClientConfig::new("freefall-linux/0.1"), socket, backends);
+        c.start_desktop(true, || false).unwrap();
+        assert!(c.capture_once().unwrap());
+        assert!(!c.capture_once().unwrap());
+        backends = c.into_backends();
+    }
 }

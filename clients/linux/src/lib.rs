@@ -55,6 +55,8 @@ pub mod atspi_dbus;
 #[cfg(target_os = "linux")]
 mod bus;
 #[cfg(target_os = "linux")]
+mod desktop;
+#[cfg(target_os = "linux")]
 pub mod gpu;
 #[cfg(target_os = "linux")]
 mod guard;
@@ -233,6 +235,10 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("desktop") {
+        return desktop::main(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("stop") {
         return stop_command(&args[1..], stopfile::default_path(), &mut |line| println!("{line}"));
     }
@@ -305,7 +311,7 @@ pub fn stop_command(rest: &[String], path: Option<std::path::PathBuf>, output: &
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode, private, None)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -346,7 +352,7 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    pub fn build(mode: Mode, private: Option<&str>, shortcuts: Option<desktop::Shortcuts>) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (keys_monitor, tx) = ChannelMonitor::new();
@@ -426,7 +432,7 @@ mod linux {
                 // The stop shortcut where the compositor binds one; the stop
                 // file and SIGUSR1 everywhere (GNOME without an app id or
                 // before 48, Hyprland). With neither, acting modes are refused.
-                match portal_dbus::start_shortcut_monitor(tx) {
+                match portal_dbus::bind_shortcuts(tx, shortcuts) {
                     Ok(keys) => {
                         stops.esc_twice = true;
                         stops.shortcut = Some(keys);
