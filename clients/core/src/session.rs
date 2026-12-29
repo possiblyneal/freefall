@@ -1033,7 +1033,16 @@ impl<T: Transport> Client<T> {
                 && (e.w - el.w).abs() <= 1
                 && (e.h - el.h).abs() <= 1
         };
-        let current = now.into_iter().find(same).ok_or("stale_target")?;
+        // A one-pixel shift is safe only when it identifies a single row
+        // in both snapshots. A neighboring field may have disappeared.
+        if table.iter().any(|row| row.n != el.n && same(row)) {
+            return Err("stale_target".into());
+        }
+        let mut candidates = now.into_iter().filter(same);
+        let current = candidates.next().ok_or("stale_target")?;
+        if candidates.next().is_some() {
+            return Err("stale_target".into());
+        }
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,

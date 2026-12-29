@@ -390,6 +390,47 @@ fn private_query_maps_target_windows_from_the_last_frame() {
 }
 
 #[test]
+fn background_writes_require_a_unique_field_within_the_position_tolerance() {
+    for (original, refreshed, allowed) in [
+        (vec![201, 202], vec![201, 202], false),
+        (vec![201, 202], vec![201], false),
+        (vec![202], vec![201, 203], false),
+        (vec![202], vec![201], true),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        let fields = |xs: Vec<i64>| {
+            xs.into_iter()
+                .map(|x| AxNode {
+                    role: "field".into(),
+                    ..button("Search", [x, 200, 100, 20], true)
+                })
+                .collect()
+        };
+        let n = original.len();
+        *h.tree.borrow_mut() = fields(original);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        *h.tree.borrow_mut() = fields(refreshed);
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{
+                "cmd_id": "write", "line": format!("type #{n} \"hello\""), "frame_seq": 1,
+                "mode": "background", "element": {"table": table["table"], "n": n}
+            }]),
+        );
+        if allowed {
+            assert_eq!(r[0]["observed"]["via"], "ax-insert");
+        } else {
+            assert_eq!(r[0]["error"], "stale_target", "{r:?}");
+        }
+        assert_eq!(h.acted.borrow().len(), usize::from(allowed));
+    }
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([
