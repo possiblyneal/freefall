@@ -140,6 +140,9 @@ apply to it.
 Background mode needs at least one working stop (Esc twice, a bound stop
 shortcut, or the stop file): without any, only dry-run and guide run, and
 the refusal names each reason.
+
+### Wayland capture
+
 Portal calls time out (10 s for a call, 120 s for a dialog answer). The
 screen-share picker gets one wait of 60 s for all its steps (each later
 step still gets at least 10 s): before it may open, the client prints what
@@ -176,18 +179,26 @@ holds and let go of them on Esc twice, a takeover, a failed post and exit (a
 held button goes back to where it went down first); `computer.input.nack`
 names what was released, and a hold counts as busy for takeover. With `--private NAME` on X11 the session starts on the monitor
 that shows most of the app's top window, as on Windows.
+
+#### Frame timing
+
 After the Wayland portal opens the stream, Freefall waits up to 5 seconds
 for the first usable PipeWire frame. If the portal omits the stream size
 or reports an empty size, Freefall uses the frame dimensions. A pause or
 an unreadable frame clears the previous image. A cached frame keeps the
 presentation time when it falls within the minute before dequeue on the
 monotonic clock. For missing or incompatible timestamps, Freefall uses
-the dequeue time. Rereading that image cannot verify a later action.
+the dequeue time. That fallback cannot detect a delay before dequeue.
+Rereading a frame already in the client cannot verify a later action.
+
 A Background control read has its own timestamp. When
 the image stays unchanged, a fresh change to the targeted control can
 still reach verification. Each refresh waits up to
 2 seconds for a usable frame. If that wait expires, the run ends and
 you need to restart it.
+
+#### Stream selection
+
 The capture links only to the portal's own stream: by its `pipewire-serial`
 (ScreenCast v6), or, from an older portal, by the node id that session
 returned, and only when the portal's PipeWire remote lists that node. If it
@@ -199,12 +210,14 @@ CPU reads directly. Tiled DMA-BUF layouts are not offered. If the compositor
 and Freefall find no format in common, PipeWire's error ("no more input
 formats") stops capture at once instead of after the 5 seconds.
 
+### Selecting a private application
+
 `--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
 AT-SPI application name; two running instances are refused (use `pid:N`).
 The client sends `platform: "linux"` in session.create (the core derives it
 from the client name).
 
-What has run where:
+### Linux test environments
 
 - macOS: every pure part (pixels and JPEG, window ownership, paint tracking,
   the AT-SPI walk over a scripted bus, key maps, XInput2 mapping, portal
@@ -243,6 +256,8 @@ What has run where:
   session fails if none is drawn in 5 s. The portal still does not say which
   process owns the picked window, so the binding is the user's pick in the
   dialog.
+
+### AppImage packaging and connections
 
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in
@@ -302,6 +317,8 @@ matches, the client acts on nothing the brain sends. A brain started with a
 token serves only the Freefall that started it, so a second launch while it
 runs (a second AppImage, Start menu entry or terminal run) is refused: the
 client says another Freefall is running and to close it first, and exits 3.
+
+## Dependencies
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
