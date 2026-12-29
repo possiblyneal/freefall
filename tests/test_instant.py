@@ -1049,3 +1049,31 @@ def test_linux_preview_does_not_publish_open_receipts_as_notes(monkeypatch):
             assert not done["notes"]
 
     asyncio.run(run())
+
+
+def test_unhandled_job_error_stops_the_list_before_any_more_commands(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, session):
+            session.cfg.max_seconds = 0.1
+            emit = session.emit
+            entered = asyncio.Event()
+
+            async def broken_send(kind, **data):
+                if kind == "task.updated" and not entered.is_set():
+                    entered.set()
+                    await asyncio.Event().wait()
+                if kind == "error":
+                    raise ConnectionError("cannot report timeout")
+                await emit(kind, **data)
+
+            monkeypatch.setattr(session, "emit", broken_send)
+            await send(ws, "input.text.append", text="1. scroll down\n2. scroll up\nkeep going if one fails")
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(session.list_job, 2)
+            assert session.sent_cmd_id is None
+            assert session.current is None
+            assert [session.describe(t)["state"] for t in session.tasks.list()] == ["stopped", "stopped"]
+
+    asyncio.run(run())

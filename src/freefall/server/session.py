@@ -1882,8 +1882,17 @@ class Session:
                     log(f"task {tid} refused at start: {message}")
                     await self.emit("error", code="task", message=message)
                     return "failed"
-            if self.job is not None:
-                await asyncio.wait([self.job])  # a stop cancels the job; it ends this list too (stop())
+            job = self.job
+            if job is not None:
+                await asyncio.wait([job])  # a stop cancels the job; it ends this list too (stop())
+                # A normal failure has a reported outcome. An uncaught error
+                # (for example, losing the connection while reporting it)
+                # cannot safely continue even when keep-going was requested.
+                if not job.cancelled() and job.exception() is not None:
+                    if self.current == tid:
+                        self.current = None
+                    self.end_list_tasks(entries[i:])
+                    return "stopped"
             return self.list_status(tid)
 
         try:
