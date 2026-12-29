@@ -990,3 +990,22 @@ def test_local_list_repeats_the_preceding_scroll(monkeypatch, followup):
 
     asyncio.run(run())
     assert net.calls == []
+
+
+def test_failed_first_preview_announces_the_queue_before_stopping(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, session):
+            # A click without a pointer fails during planning, before any command.
+            await send(ws, "input.text.append", text="1. click\n2. scroll up\nkeep going if one fails")
+            for title, state in [("click", "active"), ("scroll up", "queued"), ("click", "stopped")]:
+                update = await until(ws, "task.updated")
+                assert (update["title"], update["state"]) == (title, state)
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"].startswith("scroll ")
+            await ack(ws, cmd)
+            await until(ws, "task.updated", title="scroll up", state="done")
+            await asyncio.wait_for(session.list_job, 1)
+
+    asyncio.run(run())

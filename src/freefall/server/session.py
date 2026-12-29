@@ -2518,6 +2518,9 @@ class Session:
         handoff = None  # the planner brain an instant open that found no app goes on with
         not_front = None  # why an opened app is not shown in front
         try:
+            # Announce queued siblings before even a planning failure can
+            # make the first update terminal and end the CLI session.
+            await self.publish_tasks()
             self._log_task_start(t.id, instant=intent.kind)
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
@@ -2535,7 +2538,6 @@ class Session:
                     raise instant.InstantError('Linux Background needs a listed text field. Use type #N "text".')
                 point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
                 lines = instant.plan(intent, frame.width, frame.height, point)
-                await self.publish_tasks()
                 opens_app = intent.kind == "open" and self.plain_name(intent) and not b.cfg.dry_run
                 # Background: the whole task is opening the app, so its one
                 # line brings it forward (`activate`, docs/PROTOCOL.md).
