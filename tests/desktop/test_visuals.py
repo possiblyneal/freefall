@@ -38,3 +38,33 @@ def test_layer_lifecycle_on_debian_qt(app):
     assert window.flags() & Qt.WindowDoesNotAcceptFocus
     assert not layers.target(dict(event, region=[-1200, 0, 1200, 800]))
     assert not window.isVisible() and not layers.windows
+
+
+def test_guide_layer_shapes_avoid_stop_and_expire_together(app):
+    if not os.getenv("FREEFALL_TEST_LAYER"):
+        pytest.skip("requires the Debian LayerShellQt QML module")
+    layers = Layers(app)
+    screen = app.screens()[-1]
+    bounds = screen.geometry()
+    x, y = bounds.x() + 100, bounds.y() + 120
+    for shape, coords in [
+        ("point", [x, y]),
+        ("highlight", [x, y, 120, 50]),
+        ("circle", [x, y, 40, 40]),
+        ("arrow", [x, y, x + 160, y + 120]),
+    ]:
+        event = dict(
+            shape=shape, region=bounds.getRect(), coords=coords, label="Search" if shape == "point" else "", avoid=[]
+        )
+        assert not layers.guide(dict(event, avoid=[[x - 4, y - 4, 32, 32]]))
+        assert layers.guide(event)
+        app.processEvents()
+        assert layers.windows[-1].screen() == screen
+        assert layers.windows[-1].flags() & Qt.WindowTransparentForInput
+    assert len(layers.windows) == 4
+    from PySide6.QtTest import QTest
+
+    QTest.qWait(100)
+    layers.expiry.start(1)
+    QTest.qWait(50)
+    assert not layers.windows

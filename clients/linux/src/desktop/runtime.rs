@@ -26,6 +26,7 @@ pub(super) struct Runtime {
     insert: Option<String>,
     confirmation: Option<String>,
     hold: Option<String>,
+    visual: Option<u32>,
 }
 
 impl Runtime {
@@ -50,6 +51,7 @@ impl Runtime {
             insert: None,
             confirmation: None,
             hold: None,
+            visual: None,
         }
     }
 
@@ -293,6 +295,10 @@ impl Runtime {
             if frame.elapsed() >= Duration::from_millis(250) && !c.stopped() {
                 frame = Instant::now();
                 c.capture_once()?;
+                if self.visual.is_some_and(|seq| !c.visual_current(seq)) {
+                    self.visual = None;
+                    emit(json!({"type":"visual_clear"}));
+                }
                 self.report_hold(c)?;
                 if c.capture_revoked() {
                     return Err("Screen sharing stopped".into());
@@ -347,6 +353,7 @@ impl Runtime {
 
     fn cancel(&mut self, c: &mut Session) -> Result<(), String> {
         self.halted = true;
+        self.visual = None;
         self.insert = None;
         self.voice.interrupted();
         if !c.stopped() {
@@ -399,7 +406,7 @@ impl Runtime {
                 c.resume_input();
                 c.send_text(&text)?;
             }
-            Command::Insert { text } => {
+            Command::Insert { text } if c.cfg.mode != Mode::Guide => {
                 let text = insert_text(&text);
                 if !text.is_empty() {
                     Session::reset_input_interrupt();
@@ -462,7 +469,25 @@ impl Runtime {
                 {
                     self.insert = Some(cmd.cmd_id.clone());
                 }
-                if !self.halted && self.stopping.load(Ordering::Acquire) == 0 && c.cfg.mode == Mode::Drive {
+                let active =
+                    !self.halted && !c.stopped() && self.stopping.load(Ordering::Acquire) == 0 && self.hold.is_none();
+                if active && c.cfg.mode == Mode::Guide {
+                    for cmd in &batch.cmds {
+                        if cmd.mode.is_none_or(|mode| mode == Mode::Guide)
+                            && let Some(mark) = freefall_client_core::lines::guide(&cmd.line)
+                        {
+                            let seq = cmd.frame_seq.or(cmd.seq).or(batch.frame_seq);
+                            let instruction = guide::instruction(mark, seq.and_then(|s| c.visual_frame(s)));
+                            if instruction.get("region").is_some() {
+                                self.visual = seq;
+                            } else {
+                                self.visual = None;
+                            }
+                            emit(instruction);
+                        }
+                    }
+                }
+                if active && c.cfg.mode == Mode::Drive {
                     for cmd in &batch.cmds {
                         if cmd.mode.is_none_or(|mode| mode == Mode::Drive)
                             && let Some((x, y)) = freefall_client_core::lines::parse(&cmd.line)
@@ -471,6 +496,7 @@ impl Runtime {
                             && let Some((map, avoid)) = cmd.frame_seq.or(cmd.seq).and_then(|seq| c.visual_frame(seq))
                             && let Ok(point) = map.to_global(x, y)
                         {
+                            self.visual = cmd.frame_seq.or(cmd.seq);
                             emit(json!({"type":"companion","region":map.region,"avoid":avoid,"point":point}));
                             break;
                         }

@@ -676,13 +676,21 @@ fn guide_mode_refuses_every_acting_command_and_posts_nothing() {
             {"cmd_id": "c5", "line": "focus #1", "frame_seq": 1, "mode": "guide", "element": el},
             {"cmd_id": "c6", "line": "scroll 10 10 0 3", "frame_seq": 1, "mode": "guide"},
             {"cmd_id": "c7", "line": "say \"It is the blue button\"", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "c8", "line": "point 50 30 \"Search\"", "frame_seq":1},
+            {"cmd_id": "c9", "line": "arrow 20 40 60 80", "frame_seq":1},
+            {"cmd_id": "c10", "line": "highlight 30 50 60 20", "frame_seq":1},
+            {"cmd_id": "c11", "line": "circle 50 50 30", "frame_seq":1},
+            {"cmd_id": "c12", "line": "clear", "frame_seq":1},
         ]),
     );
+    assert_eq!(r.len(), 12);
     for res in &r[..6] {
         assert_eq!(res["ok"], json!(false), "{res}");
         assert_eq!(res["error"], json!("bad_command: guide mode never acts"), "{res}");
     }
-    assert_eq!(r[6]["observed"]["via"], json!("noop"), "say is not input");
+    for res in &r[6..] {
+        assert_eq!(res["observed"]["via"], json!("noop"), "{res}");
+    }
     assert!(h.posted.borrow().is_empty(), "nothing posted in guide");
     assert!(h.acted.borrow().is_empty(), "no accessibility action in guide");
 }
@@ -2246,7 +2254,10 @@ fn visual_targets_require_the_original_focus_and_shared_frame() {
     let (map, _) = c.visual_frame(1).unwrap();
     assert_eq!(map.to_global(7, 5).unwrap(), (7.5, 5.5));
     assert!(c.visual_frame(2).is_none());
+    assert!(c.visual_current(1));
     *h.focus.borrow_mut() = Some("moved".into());
     assert!(c.visual_frame(1).is_none());
+    assert!(c.capture_once().unwrap());
+    assert!(!c.visual_current(1));
     assert!(h.posted.borrow().is_empty());
 }

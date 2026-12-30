@@ -60,6 +60,28 @@ For on-screen markers install Debian’s matching Qt packages
 Without the layer module, controls still show status. Freefall masks its
 own surfaces unless **Let the model see Freefall** is enabled.
 
+## Guide
+
+Guide never sends input. The panel shows the answer and a plain text
+direction. On a verified shared display, the client can also show a
+labeled pointer, arrow, highlight or circle. It keeps the original v1
+command set and does not request the extended drawing protocol. The
+companion preference controls the Drop independently of Guide.
+
+Marks expire together after eight seconds without new ink. Stop,
+a sharing pause, loss of the source or disconnect clears them. An
+unverified frame gets no placement. If a mark would cover Stop or
+the layer module is unavailable, follow the direction in the panel.
+
+The design adapts upstream Freefall ideas for
+[vector marks](https://github.com/walidboulanouar/freefall/pull/3022),
+[frame-bound pointers](https://github.com/walidboulanouar/freefall/pull/2405),
+[click-through overlays](https://github.com/walidboulanouar/freefall/pull/1706),
+[text directions](https://github.com/walidboulanouar/freefall/pull/2806)
+and [v1 no-input tests](https://github.com/walidboulanouar/freefall/pull/879).
+The [spring animation](https://github.com/walidboulanouar/freefall/pull/3621)
+was reviewed for placement. The KDE marker is stationary.
+
 ## Session boundary
 
 Qt owns one local brain when automatic startup is on. It starts the

@@ -1,7 +1,7 @@
 """The Drop from BuddyViews.swift, drawn in logical points with the desktop palette."""
 
-from PySide6.QtCore import QBuffer, QIODevice, QObject, QPointF, QRectF, Qt, QTimer, QUrl
-from PySide6.QtGui import QImage, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QBuffer, QIODevice, QLineF, QObject, QPointF, QRectF, Qt, QTimer, QUrl
+from PySide6.QtGui import QFontMetrics, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
 
@@ -88,12 +88,16 @@ class Layers(QObject):
         self.expiry = QTimer(self, singleShot=True)
         self.expiry.timeout.connect(self.clear)
         app = QApplication.instance()
-        app.screenAdded.connect(self.clear)
+        app.screenAdded.connect(self.watch)
         app.screenRemoved.connect(self.clear)
         app.aboutToQuit.connect(self.clear)
         for screen in app.screens():
-            screen.geometryChanged.connect(self.clear)
-            screen.logicalDotsPerInchChanged.connect(self.clear)
+            self.watch(screen)
+
+    def watch(self, screen):
+        self.clear()
+        screen.geometryChanged.connect(self.clear)
+        screen.logicalDotsPerInchChanged.connect(self.clear)
 
     def clear(self):
         self.expiry.stop()
@@ -160,3 +164,58 @@ class Layers(QObject):
             return False
         box = beside(region, point, avoid, 28, 28)
         return self.show(region, box, lambda p, palette: drop(p, palette, "Working"), 1200)
+
+    def guide(self, event):
+        if len(self.windows) >= 6 or "region" not in event:
+            return False
+        region = QRectF(*event["region"])
+        avoid = [QRectF(*r) for r in event["avoid"]]
+        x, y, *args = event["coords"]
+        start = QPointF(x, y)
+        shape = event["shape"]
+        path = QPainterPath()
+        label = None
+        if shape == "point":
+            path.addEllipse(start, 9, 9)
+            if event["label"]:
+                metrics = QFontMetrics(QApplication.font())
+                text = metrics.elidedText(event["label"], Qt.ElideRight, 240)
+                label = beside(region, start, avoid, metrics.horizontalAdvance(text) + 20, metrics.height() + 10)
+        elif shape == "highlight":
+            path.addRoundedRect(QRectF(x, y, *args), 4, 4)
+        elif shape == "circle":
+            path.addEllipse(start, *args)
+        elif shape == "arrow":
+            tip = QPointF(*args)
+            shaft = QLineF(tip, start)
+            shaft.setLength(min(14, shaft.length() / 2))
+            path.moveTo(start)
+            path.lineTo(tip)
+            for angle in (-30, 30):
+                wing = QLineF(shaft)
+                wing.setAngle(shaft.angle() + angle)
+                path.moveTo(tip)
+                path.lineTo(wing.p2())
+        else:
+            return False
+
+        bounds = path.boundingRect().adjusted(-4, -4, 4, 4)
+        if label:
+            bounds = bounds.united(label)
+        box = QRectF(bounds.toAlignedRect()).intersected(region)
+        if box.isEmpty() or any(box.intersects(r) for r in avoid):
+            return False
+
+        def draw(p, palette):
+            p.setRenderHint(QPainter.Antialiasing)
+            p.translate(-box.topLeft())
+            for color, width in ((palette.highlightedText(), 7), (palette.highlight(), 3)):
+                p.setPen(QPen(color, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPath(path)
+            if label:
+                p.setBrush(palette.highlight())
+                p.setPen(QPen(palette.highlightedText(), 1))
+                p.drawRoundedRect(label, 6, 6)
+                p.drawText(label, Qt.AlignCenter, text)
+
+        return self.show(region, box, draw, 8000)

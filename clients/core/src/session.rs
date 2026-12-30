@@ -626,6 +626,16 @@ impl<T: Transport> Client<T> {
         (original == &focus).then_some((*map, reserved))
     }
 
+    /// Discard displayed marks when a new capture loses their source.
+    pub fn visual_current(&self, seq: u32) -> bool {
+        self.frames
+            .back()
+            .zip(self.frame_focus.back())
+            .is_some_and(|((latest, _), (s, focus))| {
+                latest == s && self.frame_focus.iter().any(|(n, f)| *n == seq && f == focus)
+            })
+    }
+
     fn invalidate_mappings(&mut self) {
         self.frames.clear();
         self.frame_focus.clear();

@@ -753,6 +753,12 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.grab_checked(plan, 0)
+    }
+}
+
+impl PortalCapture {
+    fn grab_checked(&mut self, plan: &CapturePlan, retries: u8) -> Result<Frame, String> {
         let before = self.before.take().ok_or(UNKNOWN)?;
         self.hold = None;
         let (f, presented) = match self.pending.take() {
@@ -795,15 +801,23 @@ impl Capture for PortalCapture {
         self.hold = Some(UNKNOWN);
         self.session.active()?;
         let after = self.guard.probe().inspect_err(|reason| self.hold = Some(*reason))?;
+        let previous = self.guard.frame.borrow().clone();
         if let Err(reason) = mask(
             &mut canvas,
             plan,
             self.see,
             &before,
             &after,
-            self.guard.frame.borrow().as_ref(),
+            previous.as_ref(),
             presented,
         ) {
+            // Mapping a Freefall layer changes KWin's scene. Discard that
+            // buffer and allow a repaint and a page flip before pausing.
+            // Every replacement still needs two stable probes and masking.
+            let retry = retries < 2
+                && before.focus == after.focus
+                && !after.secure
+                && (before.own != after.own || (retries > 0 && same_scene(&before, &after)));
             let before_stamp = before.presented;
             self.before = Some(retry_baseline(before, after));
             self.hold = Some(if presented <= before_stamp {
@@ -811,6 +825,15 @@ impl Capture for PortalCapture {
             } else {
                 reason
             });
+            if retry {
+                self.frames.discard_cached();
+                self.refresh();
+                if let Some(Ok((frame, _))) = &self.pending
+                    && [frame.width, frame.height] == [f.width, f.height]
+                {
+                    return self.grab_checked(plan, retries + 1);
+                }
+            }
             return Err(reason.into());
         }
         let now = Instant::now();

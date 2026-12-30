@@ -479,3 +479,26 @@ def test_companion_tracks_session_and_hiding_keeps_stop(panel):
     view.receive(dict(type="reconnecting"))
     assert not buddy.isVisible()
     assert not sent
+
+
+def test_guide_text_stays_through_done_and_clears_on_stop_hold_disconnect(panel):
+    view, sent = panel
+    view.p.set("mode", "guide")
+    view.p.set("companion", False)
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="say", text="Select Search"))
+    assert view.insert_button.isHidden()
+    view.insert()
+    assert not sent
+    for end in (
+        dict(type="visual_clear"),
+        dict(type="cancelled"),
+        dict(type="capture_hold", message="Paused"),
+        dict(type="reconnecting"),
+    ):
+        view.receive(dict(type="capture_hold", message=""))
+        view.receive(dict(type="guide", direction="Look for Search near the top left."))
+        view.receive(dict(type="computer.label.updated", label="Done"))
+        assert view.direction.text().startswith("Look for Search") and not view.direction.isHidden()
+        view.receive(end)
+        assert view.direction.isHidden() and not view.direction.text()

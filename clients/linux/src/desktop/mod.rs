@@ -1,6 +1,7 @@
 //! Private, newline-delimited desktop IPC. The parent owns the UI and the
 //! brain process. This child alone owns the microphone, portal and socket.
 mod audio;
+mod guide;
 #[cfg(feature = "pipewire")]
 mod microphone;
 mod runtime;

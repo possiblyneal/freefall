@@ -196,6 +196,10 @@ class Panel(QWidget):
         )
         self.answer.hide()
         area.addWidget(self.answer)
+        self.direction = label()
+        self.direction.setAccessibleName("Guide directions")
+        self.direction.hide()
+        area.addWidget(self.direction)
         self.now = QGroupBox("Now")
         now = QVBoxLayout(self.now)
         self.title, self.elapsed, self.steps = label(), label(), label()
@@ -225,8 +229,8 @@ class Panel(QWidget):
         runtime.event.connect(self.receive)
 
     def update_activity(self):
-        if not self.connected or self.held or not self.p["companion"]:
-            self.layers.clear()
+        if not self.connected or self.held or (self.p.mode != "guide" and not self.p["companion"]):
+            self.clear_visuals()
         self.activity.change(
             self.status.text(), self.connected and self.p.mode == "drive", self.connected and self.p["companion"]
         )
@@ -239,7 +243,7 @@ class Panel(QWidget):
         enabled = self.connected and not self.held
         self.live.setEnabled(enabled and not (p.voice_local or self.local_voice))
         self.mic.setEnabled(enabled)
-        self.insert_button.setEnabled(enabled)
+        self.insert_button.setEnabled(enabled and p.mode != "guide")
         self.ask.setEnabled(not self.pending and not self.held)
         for mode, b in zip(MODES, self.mode_box.group.buttons()):
             b.setEnabled(mode != "drive" or (p["drive_consent"] and ConfirmPill is not None))
@@ -333,6 +337,8 @@ class Panel(QWidget):
         self.copy_text("\n".join(lines))
 
     def insert(self):
+        if self.p.mode == "guide":
+            return
         if not self.connected:
             self.copy_note.setText("Not connected to the brain.")
             return
@@ -386,8 +392,13 @@ class Panel(QWidget):
         self.reset_task()
         self.runtime.send("cancel")
 
-    def reset_task(self):
+    def clear_visuals(self):
         self.layers.clear()
+        self.direction.clear()
+        self.direction.hide()
+
+    def reset_task(self):
+        self.clear_visuals()
         self.activity.cancel()
         if self.consent:
             self.consent.reject()
@@ -413,8 +424,10 @@ class Panel(QWidget):
             status = "Paused"
         self.last_status += 1
         sequence = self.last_status
-        if status in ("Error", "Paused", "Done", "Ready"):
-            self.layers.clear()
+        if status in ("Error", "Paused", "Thinking", "Listening") or (
+            self.p.mode != "guide" and status in ("Done", "Ready")
+        ):
+            self.clear_visuals()
         self.status.setText(status)
         self.update_activity()
         if status in ("Done", "Error"):
@@ -427,7 +440,7 @@ class Panel(QWidget):
             self.text.setText(text.strip())
             self.copy_note.clear()
             self.answer.setTitle("What happened" if problem else "Answer")
-            self.insert_button.setVisible(not problem and not partial)
+            self.insert_button.setVisible(not problem and not partial and self.p.mode != "guide")
             self.report_button.setVisible(problem)
             self.answer.show()
             self.scroll.verticalScrollBar().setValue(0)
@@ -460,7 +473,9 @@ class Panel(QWidget):
         elif self.current is t:
             self.current = None
             self.activity.cancel()
-            self.state("Done" if t["state"] == "done" else "Ready")
+            if t["state"] != "done":
+                self.clear_visuals()
+            self.state({"done": "Done", "failed": "Error"}.get(t["state"], "Ready"))
         finished = [k for k, v in self.tasks.items() if v["state"] != "active"]
         for old in finished[:-200]:
             del self.tasks[old]
@@ -559,6 +574,14 @@ class Panel(QWidget):
             self.refresh()
             self.message.setText(message or "")
             self.state("Working" if self.current else "Ready")
+        elif kind == "visual_clear":
+            self.clear_visuals()
+        elif kind == "guide" and self.p.mode == "guide" and self.connected and not self.held:
+            if "region" not in event:
+                self.clear_visuals()
+            self.direction.setText(event["direction"])
+            self.direction.show()
+            self.layers.guide(event)
         elif kind == "companion":
             if (
                 self.connected
@@ -569,7 +592,7 @@ class Panel(QWidget):
             ):
                 self.layers.target(event)
         elif kind == "confirm":
-            self.layers.clear()
+            self.clear_visuals()
             self.activity.confirm(event, self.p["countdown_s"])
         elif kind == "task.updated":
             self.task(data)
