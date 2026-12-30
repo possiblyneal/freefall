@@ -27,6 +27,11 @@ pub struct DesktopContext {
     pub hit: Option<(String, [f64; 4])>,
 }
 pub trait Capture {
+    /// Optional compositor evidence for routing ordinary web links locally.
+    fn foreground_process(&self) -> Option<TargetBinding> {
+        None
+    }
+
     /// Local comparison only. Re-read before insertion, including after returning from the panel.
     fn editable_focus_identity(&mut self) -> Result<Option<String>, String> {
         Ok(None)
@@ -169,17 +174,22 @@ pub type Opener = fn(
     bool,
     Option<TargetBinding>,
     &mut Option<String>,
-    &dyn Fn() -> Result<(), String>,
+    &dyn Fn() -> Option<TargetBinding>,
+    &dyn Fn(std::time::Instant) -> Result<(), String>,
 ) -> Result<&'static str, String>;
 
 pub trait Input {
     /// Recheck desktop-specific authority after lookup and before dispatch.
-    fn check_open(&self, _mode: Mode) -> Result<(), String> {
+    fn check_open(&self, _mode: Mode, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 
     fn opener(&self) -> Option<Opener> {
         None
+    }
+    /// An accessibility-only backend may offer a narrower route for a bound process.
+    fn opener_for(&self, _target: Option<TargetBinding>, _name: &str) -> Option<Opener> {
+        self.opener()
     }
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;

@@ -443,6 +443,10 @@ mod linux {
                         return Err("Private Background cannot control a password manager".into());
                     }
                     let window = crate::window::Window::resolve(&mut src, owner, &probe)?;
+                    let input = crate::window::NoDesktopInput {
+                        window: window.clone(),
+                        src: src.clone(),
+                    };
                     let mut ax = ax::AtspiAx::new(src, Box::new(probe));
                     ax.window = Some(window.clone());
                     (
@@ -450,7 +454,7 @@ mod linux {
                         Backends {
                             capture: Box::new(crate::window::Controls::new(window)?),
                             ax: Box::new(ax),
-                            input: Box::new(crate::window::NoDesktopInput),
+                            input: Box::new(input),
                             probe: Box::new(ProcProbe),
                         },
                     )

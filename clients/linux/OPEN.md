@@ -10,16 +10,24 @@ directory, or dispatches a validated HTTP, HTTPS or mail draft URI.
 - Private mode requires a visible window belonging to the bound process
   instance. Only a unique matching desktop entry can receive a web URL,
   and it must advertise that scheme. Freefall addresses the existing
-  D-Bus owner directly through `org.freedesktop.Application.Open` after
-  verifying its process ID. A foreground request to open the bound
-  application also requires that owner for `Activate`. Browsers without that interface cannot
-  receive Private links. Folders and drafts are refused.
-  Wrapper scripts and multiple launchers for the same executable can
-  prevent verification.
-- The last app opened in the task takes precedence if it handles the web
-  scheme. Opening a folder clears that choice.
-  Plasma controls focus. The adapter cannot identify the frontmost Wayland
-  browser. A timeout after five seconds means a handler could still open.
+  D-Bus owner directly after checking its PID and process start time.
+  Freefall inspects the owner's interfaces before sending the URL. It
+  prefers `org.freedesktop.Application.Open` and also supports
+  `org.gtk.Application.Open` with an empty hint. A foreground request to
+  open the bound application still requires the freedesktop `Activate`
+  method. Wayland Private Background rechecks its single accessible
+  window before dispatch and never requests app activation.
+  Wrapper scripts, duplicate launchers and unsupported interfaces
+  can prevent verification. Private links never go to a substitute
+  handler. Folders and drafts are refused.
+- For ordinary web links, Freefall prefers the last app opened in the
+  task if it handles the scheme. Opening a folder clears that choice.
+  Otherwise Freefall checks the front window on the shared Plasma display.
+  Its process must match a single visible compatible launcher by executable.
+  Freefall checks the PID and start time again before launch. Without a
+  verified match, it uses the desktop default. Plasma controls focus.
+- A failed dispatch never triggers a second launch. After a five-second
+  timeout a handler could still open.
 
 KDE aliases and desktop ID matching adapt
 [upstream PR 1916](https://github.com/walidboulanouar/freefall/pull/1916).

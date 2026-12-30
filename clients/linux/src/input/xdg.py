@@ -147,12 +147,35 @@ def bound(app, identity):
     )
 
 
+def open_interface(bus, owner, path, gio, glib):
+    # Choose the signature without sending the URI. Never retry an Open:
+    # a handler can receive the link even if its reply is lost.
+    xml = bus.call_sync(
+        owner,
+        path,
+        "org.freedesktop.DBus.Introspectable",
+        "Introspect",
+        None,
+        None,
+        gio.DBusCallFlags.NO_AUTO_START,
+        1000,
+        None,
+    )[0]
+    node = gio.DBusNodeInfo.new_for_xml(xml)
+    for name, signature in (("org.freedesktop.Application", "asa{sv}"), ("org.gtk.Application", "assa{sv}")):
+        interface = node.lookup_interface(name)
+        method = interface and interface.lookup_method("Open")
+        if method and "".join(arg.signature for arg in method.in_args) == signature and not method.out_args:
+            return name
+    raise SystemExit(24)
+
+
 def private_open(app, identity, uri, dry, gio, glib, authorize):
     # An interpreter or a profile can serve multiple desktop apps. Deliver
     # only to an already running, unique bus owner with the bound PID.
     service = app.get_id().removesuffix(".desktop")
     if not re.fullmatch(r"[a-zA-Z_][\w-]*(?:\.[a-zA-Z_][\w-]*)+", service, re.ASCII):
-        raise SystemExit(22)
+        raise SystemExit(24 if uri else 22)
     try:
         bus = gio.bus_get_sync(gio.BusType.SESSION, None)
 
@@ -172,17 +195,26 @@ def private_open(app, identity, uri, dry, gio, glib, authorize):
         owner = lookup("GetNameOwner", service)
         if lookup("GetConnectionUnixProcessID", owner) != int(identity[0]) or not bound(app, identity):
             raise SystemExit(22)
-    except glib.Error:
-        raise SystemExit(22) from None
-    if not dry:
-        authorize()
         path = "/" + service.replace(".", "/").replace("-", "_")
+        interface = open_interface(bus, owner, path, gio, glib) if uri else "org.freedesktop.Application"
+    except glib.Error:
+        raise SystemExit(24 if uri else 22) from None
+    if not dry:
+        if not bound(app, identity):
+            raise SystemExit(22)
+        authorize()
+        if not uri:
+            args = glib.Variant("(a{sv})", ({},))
+        elif interface == "org.gtk.Application":
+            args = glib.Variant("(assa{sv})", ([uri], "", {}))
+        else:
+            args = glib.Variant("(asa{sv})", ([uri], {}))
         bus.call_sync(
             owner,
             path,
-            "org.freedesktop.Application",
+            interface,
             "Open" if uri else "Activate",
-            glib.Variant("(asa{sv})", ([uri], {})) if uri else glib.Variant("(a{sv})", ({},)),
+            args,
             None,
             gio.DBusCallFlags.NO_AUTO_START,
             2000,
@@ -190,15 +222,29 @@ def private_open(app, identity, uri, dry, gio, glib, authorize):
         )
 
 
-def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=False, authorize=lambda: None):
+def dispatch(
+    name,
+    previous,
+    dry,
+    identity,
+    gio,
+    glib,
+    *,
+    drive=False,
+    activate=False,
+    authorize=lambda: None,
+    foreground=None,
+    confirm_front=lambda: True,
+):
     name = name.strip()
     scheme = link(name)
+    using_front = False
     installed = gio.AppInfo.get_all()
     apps = [a for a in installed if a.should_show() and a.get_id()]
     if identity:
         matches = [a for a in installed if bound(a, identity)]
         if len(matches) != 1:
-            raise SystemExit(22)
+            raise SystemExit(24 if scheme in ("http", "https") else 22)
         target = matches[0]
     if scheme:
         kind, app, uri = 13 if scheme == "mailto" else 12, None, name
@@ -210,11 +256,19 @@ def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=
             ]
             if identity:
                 if target not in browsers:
-                    raise SystemExit(22)
+                    raise SystemExit(24)
                 private_open(target, identity, uri, dry, gio, glib, authorize)
                 return kind, ""
             else:
                 app = next((a for a in browsers if a.get_id() == previous), None)
+                if not app and foreground:
+                    try:
+                        matches = [a for a in browsers if bound(a, foreground)]
+                    except OSError:
+                        matches = []
+                    if len(matches) == 1:
+                        app = matches[0]
+                        using_front = True
     else:
         kind, app, uri = resolve(name, apps, glib)
         if identity and (kind != 10 or app != target):
@@ -248,6 +302,8 @@ def dispatch(name, previous, dry, identity, gio, glib, *, drive=False, activate=
                 # handshake before returning its ID on the same socket.
                 authorize()
             ok = True
+        elif using_front:
+            ok = app.launch_uris([uri], None) if confirm_front() else gio.AppInfo.launch_default_for_uri(uri, None)
         elif app:
             authorize()
             ok = app.launch_uris([uri], None) if uri else app.launch([], None)
@@ -270,7 +326,7 @@ if __name__ == "__main__":
             sys.exit(1)
     from gi.repository import Gio, GLib
 
-    name, previous = sys.stdin.read().split("\0")
+    name, previous, *foreground = sys.stdin.read().split("\0")
     # Applications must never inherit the result pipe.
     result = os.dup(1)
     os.dup2(2, 1)
@@ -281,10 +337,14 @@ if __name__ == "__main__":
     if mode == "background" and (not activate or link(name.strip())):
         os.environ["DESKTOP_STARTUP_ID"] = "0"
 
-    def recheck():
-        os.write(result, b"?")
-        if os.read(result, 1) != b"+":
+    def recheck(front=False):
+        os.write(result, b"!" if front else b"?")
+        answer = os.read(result, 1)
+        if front and answer == b"0":
+            return False
+        if answer != b"+":
             sys.exit(1)
+        return True
 
     kind, app_id = dispatch(
         name,
@@ -296,6 +356,8 @@ if __name__ == "__main__":
         drive=mode == "drive",
         activate=activate,
         authorize=recheck,
+        foreground=foreground,
+        confirm_front=lambda: recheck(True),
     )
     if mode != "dry-run":
         os.write(result, app_id.encode())

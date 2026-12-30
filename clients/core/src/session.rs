@@ -1542,7 +1542,11 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target, c.activate.unwrap_or(false));
+            let observed = self.open(target, c.activate.unwrap_or(false))?;
+            if self.linux_background() && observed.get("open").and_then(Value::as_str) == Some("url") {
+                self.dispatched.insert(c.cmd_id.clone());
+            }
+            return Ok(observed);
         }
         let mapping = if plan::needs_mapping(&line) {
             let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
@@ -1724,8 +1728,8 @@ impl<T: Transport> Client<T> {
     }
 
     fn open(&mut self, name: &str, activate: bool) -> Result<Value, String> {
-        if let Some(open) = self.b.input.opener() {
-            let binding = self.binding();
+        let binding = self.binding();
+        if let Some(open) = self.b.input.opener_for(binding, name) {
             if let Some(target) = binding {
                 if self.b.probe.start_time(target.pid) != Some(target.start_time) {
                     return Err("target_exited".into());
@@ -1740,9 +1744,15 @@ impl<T: Transport> Client<T> {
                     return Err("target_not_shown".into());
                 }
             }
-            let kind = open(name, self.cfg.mode, activate, binding, &mut self.opened_app, &|| {
-                self.b.input.check_open(self.cfg.mode)
-            })?;
+            let kind = open(
+                name,
+                self.cfg.mode,
+                activate,
+                binding,
+                &mut self.opened_app,
+                &|| self.b.capture.foreground_process(),
+                &|deadline| self.b.input.check_open(self.cfg.mode, deadline),
+            )?;
             let via = if self.cfg.mode == Mode::DryRun {
                 "dry-run"
             } else {

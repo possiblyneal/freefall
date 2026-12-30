@@ -120,10 +120,30 @@ impl Capture for Controls {
 }
 /// An accessibility-only grant does not authorize launching or activating apps.
 #[cfg(target_os = "linux")]
-pub(crate) struct NoDesktopInput;
+pub(crate) struct NoDesktopInput {
+    pub window: Window,
+    pub src: crate::atspi_dbus::DbusSource,
+}
 
 #[cfg(target_os = "linux")]
 impl freefall_client_core::backend::Input for NoDesktopInput {
+    fn opener_for(&self, target: Option<TargetBinding>, name: &str) -> Option<freefall_client_core::backend::Opener> {
+        if target == Some(self.window.owner) && crate::input::opener::web_link(name) {
+            Some(crate::input::opener::open)
+        } else {
+            None
+        }
+    }
+
+    fn check_open(
+        &self,
+        _mode: freefall_client_core::protocol::Mode,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        self.window
+            .check(&mut self.src.reader(deadline), &crate::proc::ProcProbe)
+    }
+
     fn name(&self) -> &'static str {
         "at-spi"
     }
@@ -142,6 +162,59 @@ mod tests {
     use super::*;
     use crate::atspi::tests::{Alive, FakeBus, obj};
     use std::collections::HashMap;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn private_controls_only_offer_web_links_for_the_bound_owner() {
+        use freefall_client_core::backend::Input;
+        let owner = TargetBinding { pid: 10, start_time: 7 };
+        let bus = crate::test_bus::TestBus::start();
+        let input = NoDesktopInput {
+            window: Window {
+                owner,
+                root: obj(":1.5", "/w"),
+                size: [400, 300],
+            },
+            src: crate::atspi_dbus::DbusSource::fixture(bus.connect()),
+        };
+        assert!(input.opener().is_none());
+        assert!(input.opener_for(Some(owner), "https://example.org").is_some());
+        assert!(input.opener_for(None, "https://example.org").is_none());
+        assert!(
+            input
+                .opener_for(Some(TargetBinding { start_time: 8, ..owner }), "https://example.org")
+                .is_none()
+        );
+        for other in ["Kate", "/home", "mailto:a@example.org"] {
+            assert!(input.opener_for(Some(owner), other).is_none());
+        }
+        use std::time::{Duration, Instant};
+        struct SlowRegistry;
+        #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+        impl SlowRegistry {
+            fn get_children(&self) -> Vec<(String, zbus::zvariant::OwnedObjectPath)> {
+                std::thread::sleep(Duration::from_secs(2));
+                vec![]
+            }
+        }
+        let registry = bus.connect();
+        registry
+            .object_server()
+            .at("/org/a11y/atspi/accessible/root", SlowRegistry)
+            .unwrap();
+        registry.request_name("org.a11y.atspi.Registry").unwrap();
+        let start = Instant::now();
+        assert!(
+            input
+                .check_open(
+                    freefall_client_core::protocol::Mode::Background,
+                    start + Duration::from_millis(100)
+                )
+                .is_err()
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn one_window_only_and_no_rebinding_by_size_or_name() {

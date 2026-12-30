@@ -2208,6 +2208,7 @@ class Session:
         "open_scheme_refused": "only HTTP, HTTPS and mailto drafts are supported",
         "open_invalid_url": "check the link or mail address",
         "open_not_found": "no app or folder by that name",
+        "private_link_unverified": "Private links need a single compatible handler verified for the shared process. No link was sent.",
         "off_target_app": "this session only acts in its target app",
         "stale_target": "the screen changed; try again",
         "type_not_delivered": "the text did not reach a text field; click the field and try again",
