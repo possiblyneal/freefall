@@ -318,6 +318,10 @@ def test_resident_session(tmp_path, monkeypatch):
 
     from websockets.asyncio.server import serve
     from brain_host import as_brain_host
+    from pathlib import Path
+    from ws_test_server import socket_dir
+    from freefall import mcp
+    from freefall.server import _start_unix_control
 
     from freefall.config import Config
     from freefall.providers.fake import FakeProvider
@@ -356,6 +360,21 @@ def test_resident_session(tmp_path, monkeypatch):
                 view.consent.accept()
                 await until(lambda: view.connected)
                 assert "started separately" not in view.message.text()
+                assert str(runtime.port) in view.message.text()
+                assert "MCP" in p.consent_summary()
+                with socket_dir() as directory:
+                    path = Path(directory) / "control.sock"
+                    monkeypatch.setattr(mcp, "socket_path", lambda port: path if port == runtime.port else None)
+                    async with await _start_unix_control(hub, path):
+                        bridge = mcp.Bridge(port=runtime.port)
+                        observed = await bridge.call("observe")
+                        assert observed["mode"] == "dry-run"
+                        action = asyncio.create_task(
+                            bridge.call("act", lines=["press tab"], observation=observed["observation"])
+                        )
+                        await until(action.done)
+                        assert "simulated" in action.result()[0]
+                        assert bridge.local is None
                 view.present()
                 view.ask.setText("fixture request")
                 QTest.keyClick(view.ask, Qt.Key_Return)

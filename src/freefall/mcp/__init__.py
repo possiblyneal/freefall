@@ -55,7 +55,11 @@ QUERY_TIMEOUT = 10.0
 
 
 class Bridge:
-    def __init__(self):
+    def __init__(self, *, require_app=False, port=None):
+        self.require_app = require_app or port is not None
+        self.port = port
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("Invalid brain port")
         self.local = None
 
     async def close(self):
@@ -92,7 +96,9 @@ class Bridge:
         return reader, writer, token
 
     async def call(self, op, **args):
-        path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
+        if self.require_app and op == "act" and not args.get("observation"):
+            raise ValueError("Observe the selected app first and pass its observation to act")
+        path = socket_path(self.port or int(os.getenv("FREEFALL_PORT", "8765")))
         if sys.platform == "win32":
             conn = await self._open_windows(path)
         else:
@@ -100,6 +106,8 @@ class Bridge:
         if conn is not None:
             reader, writer, token = conn
             request = dict(op=op, **args)
+            if self.require_app and op == "run_task":
+                request["require_app"] = True
             request["token"] = token
             # A mutating request may wait for the user. Bound only read-only queries.
             deadline = asyncio.timeout(QUERY_TIMEOUT if op in {"observe", "tasks", "task_status"} else None)
@@ -129,6 +137,8 @@ class Bridge:
             if "value" in response:
                 await self.close()
                 return response["value"]
+        if self.require_app or args.get("observation"):
+            raise ValueError("No authorized app connected to the selected brain")
         if not self.local:
             cfg = load_config()
             if notice := gate_profile_notice(cfg):
@@ -160,7 +170,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
+        """Return the latest JPEG, frame sequence, mode, label and tasks. Pass observation to act or point."""
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [
@@ -201,24 +211,25 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str]) -> list[str]:
+    async def freefall_act(lines: list[str], observation: str | None = None) -> list[str]:
         """Run validated command lines in order through safety in the current mode. Coordinates are
-        JPEG pixels. At most 12 lines per call (the shared act cap); a longer batch is refused
+        JPEG pixels. App-only connections require the latest observation. At most 12 lines per call
+        (the shared act cap); a longer batch is refused
         whole and no line runs."""
-        return await bridge.call("act", lines=lines)
+        return await bridge.call("act", observation=observation, lines=lines)
 
     @m.tool()
-    async def freefall_point(instruction: str) -> list[str]:
+    async def freefall_point(instruction: str, observation: str | None = None) -> list[str]:
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
-        and a client capturing one target app."""
+        and a client capturing one target app. Pass the observation returned by observe."""
         if not isinstance(instruction, str) or not instruction.strip() or not instruction.isprintable():
             # Otherwise the line reaches the command parser and comes back as
             # "invalid command batch", which names neither the tool nor the argument.
             raise ValueError("point instruction must be a single printable line, e.g. 'Click the \"Apply\" button'")
         instruction = instruction.strip()
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
-        return await bridge.call("act", lines=[f'point "{quoted}"'])
+        return await bridge.call("act", observation=observation, lines=[f'point "{quoted}"'])
 
     @m.tool()
     async def freefall_decide(questions: list[Decision]) -> list[dict]:
@@ -238,9 +249,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     return m
 
 
-def run(http):
+def run(http, *, require_app=False, port=None):
+    selected = Bridge(require_app=require_app, port=port) if require_app or port is not None else None
     if not http:
-        return build().run()
+        return build(selected).run()
     if ":" not in http:
         raise ValueError("MCP HTTP listen address must be 127.0.0.1:PORT")
     host, port_str = http.rsplit(":", 1)
@@ -255,7 +267,7 @@ def run(http):
 
     async def serve_http():
         # A shared local brain must survive individual stateless HTTP requests.
-        bridge = Bridge()
+        bridge = selected or Bridge()
         try:
             await build(bridge, host, port, http=True).run_streamable_http_async()
         finally:

@@ -1946,6 +1946,8 @@ def build_parser() -> argparse.ArgumentParser:
     speech.set_defaults(func=cmd_speech_model)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
+    mcp.add_argument("--require-app", action="store_true", help="refuse local capture when the app disconnects")
+    mcp.add_argument("--brain-port", type=int, help="select a running app by brain port (implies --require-app)")
     mcp.set_defaults(func=cmd_mcp)
     from .update import add_parser as add_update_parser
 
@@ -2400,7 +2402,7 @@ def cmd_speech_model(args):
 def cmd_mcp(args):
     from .mcp import run
 
-    run(args.http)
+    run(args.http, require_app=args.require_app, port=args.brain_port)
 
 
 def main(argv: list[str] | None = None) -> int:

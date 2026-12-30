@@ -605,6 +605,8 @@ class Panel(QWidget):
                 message += " The brain was started separately."
             if self.local_voice:
                 message += " Voice stays on this computer. Live is off."
+            if data.get("verified") and hasattr(self.runtime, "port"):
+                message += f" MCP brain port: {self.runtime.port}."
             self.message.setText(message.strip())
             self.retry_button.hide()
             self.state("Ready")
