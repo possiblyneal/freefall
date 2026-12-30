@@ -1232,3 +1232,17 @@ def test_background_insert_needs_a_verified_final_answer(panel, interrupt):
     assert QApplication.clipboard().text() == "unrelated"
     if interrupt == "hold":
         assert view.insert_button.isHidden()
+
+
+def test_remote_voice_is_local_to_the_server(panel):
+    view, _ = panel
+    view.p.set("auto", False)
+    view.p.set("brain", "wss://brain.example.org/v1/session")
+    view.receive(dict(type="ready", voice_local=True, missing_key_env="OPENAI_API_KEY"))
+    assert "remote brain" in view.message.text()
+    assert "this computer" not in view.message.text()
+    assert "Settings > Models" not in view.message.text()
+    assert view.mic.isEnabled() and not view.live.isEnabled()
+    view.p.set("voice_local", True)
+    view.refresh()
+    assert not view.mic.isEnabled()

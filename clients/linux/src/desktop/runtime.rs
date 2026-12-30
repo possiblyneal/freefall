@@ -77,7 +77,7 @@ impl Runtime {
         let monitor = Rc::new(RefCell::new(monitor));
         let mut attempt = 0;
         loop {
-            let result = match WsTransport::connect_with(url, Duration::from_secs(5), Duration::from_secs(2)) {
+            let result = match WsTransport::connect_desktop(url, Duration::from_secs(5), Duration::from_secs(2)) {
                 Ok(socket) => {
                     let mut client = Client::new(cfg.clone(), socket, backends);
                     let input = monitor.clone();
@@ -159,18 +159,25 @@ impl Runtime {
             Err(_) if stopping() => return Ok(()),
             value => value?,
         };
-        let recipients = disclosure::recipients_for(&created, &disclosure::env_base_url, url);
-        let summary = disclosure::line_for(&created, &disclosure::env_base_url, url);
+        let remote = url.starts_with("wss://");
+        let base_url: fn(&str) -> Option<String> = if remote { |_| None } else { disclosure::env_base_url };
+        let recipients = disclosure::recipients_for(&created, &base_url, url);
+        let summary = disclosure::line_for(&created, &base_url, url);
         let verified = c.cfg.owner_token.is_some();
-        let message = if verified {
+        let message = if remote {
+            format!(
+                "Remote brain: {url}\nThis server receives shared data and controls its own providers and MCP access. Reported recipients: {summary}"
+            )
+        } else if verified {
             summary
         } else {
             format!("Brain not verified. {summary}")
         };
-        if !self
-            .accepted
-            .as_ref()
-            .is_some_and(|old| recipients.iter().all(|r| old.contains(r)))
+        if remote
+            || !self
+                .accepted
+                .as_ref()
+                .is_some_and(|old| recipients.iter().all(|r| old.contains(r)))
         {
             let prompt = owner::random_hex()?;
             let asked = Instant::now();
@@ -320,7 +327,7 @@ impl Runtime {
                 ) {
                     frame = Instant::now();
                 }
-                if !self.command(c, &created, cmd, when)? {
+                if !self.command(c, &created, remote, cmd, when)? {
                     return Ok(());
                 }
                 if deciding {
@@ -449,6 +456,7 @@ impl Runtime {
         &mut self,
         c: &mut Session,
         created: &SessionCreated,
+        remote: bool,
         cmd: Command,
         when: Instant,
     ) -> Result<bool, String> {
@@ -551,7 +559,7 @@ impl Runtime {
             }
             Command::Ptt { down, pointer } => {
                 if down {
-                    if self.settings.voice_local && created.voice_local != Some(true) {
+                    if self.settings.voice_local && (remote || created.voice_local != Some(true)) {
                         error("The brain does not keep voice local. Check Settings > Voice.");
                         return Ok(true);
                     }

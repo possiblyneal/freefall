@@ -803,3 +803,38 @@ def test_private_background_window_instructions(prefs):
                         assert field.height() >= field.heightForWidth(field.width()), field.text()
     finally:
         settings.close()
+
+
+def test_manual_remote_brain_is_distinct_from_provider(monkeypatch, prefs):
+    from freefall_desktop.runtime import Runtime
+
+    app = QApplication.instance() or QApplication([])
+    prefs.set("auto", False)
+    prefs.set("brain", "wss://brain.example.org:9443/v1/session")
+    with pytest.raises(ValueError):
+        endpoint(prefs["brain"], True)
+    with pytest.raises(ValueError):
+        endpoint("ws://brain.example.org:9443/v1/session", False)
+    prefs.set("mode", "guide")
+    worker = Runtime(None, prefs)
+    launched = []
+    monkeypatch.setattr(worker, "run_client", lambda: launched.append((worker.url, worker.owner, worker.start)))
+    monkeypatch.setattr(prefs, "keys", lambda: pytest.fail("manual brain must not read local keys"))
+    worker.launch()
+    assert launched[0][:2] == (prefs["brain"], {})
+    assert "brain.example.org:9443" in prefs.consent_summary()
+    prefs.set("brain", "wss://other.example.org:9443/v1/session")
+    worker.launch()
+    assert launched[1][0] == prefs["brain"]
+    assert "other.example.org:9443" in prefs.consent_summary()
+    assert "brain.example.org" not in prefs.consent_summary()
+    worker.shutdown()
+    app.processEvents()
+
+
+@pytest.mark.parametrize(
+    "host", ["bad host", "me@brain", "brain:0", "brain:65536", "brain?x", "brain#x", "-bad", "127.1", "brain/other"]
+)
+def test_invalid_remote_brain(host):
+    with pytest.raises(ValueError):
+        endpoint(f"wss://{host}/v1/session", False)
