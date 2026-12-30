@@ -182,18 +182,17 @@ BACKGROUND_HINT = (
     "the front), and keys go to it all the same: never open it again to bring it forward."
 )
 
-# On Linux the background client posts nothing itself: it acts on the app's
-# accessibility elements only and refuses pointer and key lines (#2113), so
-# the hint above (click inside a window, press keys) steers the planner into
-# a refusal. Say what actually works there instead.
+# Linux translates supported gestures into actions on individual accessible controls.
 LINUX_BACKGROUND_HINT = (
     "Mode: background on Linux. You act inside app windows while the user keeps their own pointer and "
     "keyboard focus. Use press #N on controls and type #N to insert in a field. To replace the entire "
     "value of an editable field, write focus #N, press ctrl+a, then type #N on consecutive lines for "
     "the same field. Focus and Select All only prepare a replacement locally. "
     "For standalone focus or selection, ask the user to do it manually. "
-    "Coordinates, clicks and other keys (including "
-    "Return) are unavailable. If the task needs one, ask the user with say."
+    "Use click X Y only at a listed actionable control. On a scrollbar or slider, scroll X Y DX DY "
+    "along its axis in value units, drag X Y X2 Y2 within that control, or use focus #N immediately "
+    "followed by press home or press end for the minimum or maximum. "
+    "For other gestures or keys (including Return), ask the user with say."
 )
 
 _LINUX_BACKGROUND = """You are Freefall operating the user's selected Linux app.

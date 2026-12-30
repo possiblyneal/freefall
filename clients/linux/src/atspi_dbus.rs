@@ -333,6 +333,56 @@ impl Source for DbusSource {
         }
     }
 
+    fn adjust(&mut self, o: &ObjRef, edit: freefall_client_core::backend::RangeEdit) -> Result<(), String> {
+        use crate::atspi::{has_state, state};
+        use freefall_client_core::backend::RangeEdit;
+        const VALUE: &str = "org.a11y.atspi.Value";
+        let info = self.info(o)?;
+        if !matches!(info.role_name.as_str(), "slider" | "scroll bar")
+            || info.secure()
+            || !info.has("Value")
+            || !has_state(&info.states, state::ENABLED)
+            || !has_state(&info.states, state::SHOWING)
+        {
+            return Err("bad_command: requires an enabled scrollbar or slider".into());
+        }
+        let get = |this: &Self, name: &str| this.prop::<f64>(&o.bus, &o.path, VALUE, name);
+        let min = get(self, "MinimumValue")?;
+        let max = get(self, "MaximumValue")?;
+        let old = get(self, "CurrentValue")?;
+        if !(max - min).is_finite() || min >= max || !(min..=max).contains(&old) {
+            return Err("stale_target".into());
+        }
+        let next = match edit {
+            RangeEdit::Scroll(delta) => (old + delta as f64).clamp(min, max),
+            RangeEdit::Position(0.) => min,
+            RangeEdit::Position(1.) => max,
+            RangeEdit::Position(f) if min.fract() != 0. || max.fract() != 0. || max - min <= 1. => {
+                min + (max - min) * f
+            }
+            RangeEdit::Position(f) => (min + (max - min) * f).round().clamp(min, max),
+        };
+        if !next.is_finite() || next == old {
+            return Err("bad_command: no range change".into());
+        }
+        if self.info(o)? != info || get(self, "CurrentValue")? != old {
+            return Err("stale_target".into());
+        }
+        check_stop()?;
+        self.call::<_, ()>(
+            &o.bus,
+            &o.path,
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            &(VALUE, "CurrentValue", Value::from(next)),
+        )
+        .map_err(|_| "action_unverified: delivery")?;
+        if get(self, "CurrentValue").ok() != Some(next) {
+            return Err("action_unverified: readback".into());
+        }
+        Ok(())
+    }
+
     fn grab_focus(&mut self, o: &ObjRef) -> Result<(), String> {
         let ok: bool = self.call(&o.bus, &o.path, COMPONENT, "GrabFocus", &())?;
         if ok {
