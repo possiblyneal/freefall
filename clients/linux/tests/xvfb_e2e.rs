@@ -74,7 +74,9 @@ fn background_replace(target: TargetBinding, status_file: &str) {
     };
     wait_for("foreground selection", || primary() != x11rb::NONE);
     let keys = || conn.query_keymap().unwrap().reply().unwrap().keys;
-    let before = (stack(), x.pointer().unwrap(), primary(), keys());
+    let clipboard = conn.intern_atom(false, b"CLIPBOARD").unwrap().reply().unwrap().atom;
+    let owner = || conn.get_selection_owner(clipboard).unwrap().reply().unwrap().owner;
+    let before = (stack(), x.pointer().unwrap(), primary(), keys(), owner());
     let (mut b, h) = fakes::backends(Some(target));
     h.windows.borrow_mut()[0].rect = [0., 0., 1280., 800.];
     // Change process lifetime or request Stop during the fresh accessibility walk.
@@ -113,6 +115,7 @@ fn background_replace(target: TargetBinding, status_file: &str) {
             }
         }
     }
+    let initial = c.editable_field().expect("only one editable destination");
     let control = |title: &str| controls.iter().find(|e| e["title"] == title).unwrap();
     let n = control("Name")["n"].as_u64().unwrap();
     let button = control("Press me");
@@ -181,11 +184,68 @@ fn background_replace(target: TargetBinding, status_file: &str) {
     assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
     assert!(h.posted.borrow().is_empty());
     wait_for("replacement", || status(status_file)["name"] == "新月🙂");
+    assert!(!c.insert_answer("Reply", Some(initial)).unwrap(), "field changed");
+    c.capture_once().unwrap();
+    let original = c.editable_field().expect("fresh destination");
+    assert!(c.insert_answer("Reply", Some(original.clone())).unwrap());
+    assert!(!c.insert_answer("Reply", Some(original)).unwrap());
+    let reference = loop {
+        if let Incoming::Text(line) = brain.recv(Duration::ZERO).unwrap().expect("answer request") {
+            let e: Value = serde_json::from_str(&line).unwrap();
+            if e["type"] == "answer.insert" {
+                break e["data"]["element"].clone();
+            }
+        }
+    };
+    assert_eq!(reference["n"], n);
+    c.enable_interactive_confirmations();
+    brain
+        .send_text(
+            json!({"type":"confirm.request","id":"ask","session":"s_1","ts":1.0,
+        "data":{"confirm_id":"decision","cmd_id":"insert_1","summary":"Type","countdown_s":60}})
+            .to_string(),
+        )
+        .unwrap();
+    c.pump(Duration::from_millis(200)).unwrap();
+    assert_eq!(c.pending_confirmation_id(), Some("decision"));
+    std::thread::sleep(Duration::from_secs(1));
+    c.answer_confirmation("decision", true).unwrap();
+    for id in ["insert_1", "insert_2"] {
+        let command = json!({"cmd_id":id,"line":format!(r#"type #{n} "Reply""#),"element":reference,"mode":"background","confirmed":true});
+        brain
+            .send_text(
+                json!({"type":"computer.commands","id":"event","session":"s_1","ts":1.0,"data":{"cmds":[command]}})
+                    .to_string(),
+            )
+            .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        assert_eq!(c.results.last().unwrap().ok, id == "insert_1", "{:?}", c.results);
+    }
+    let value = status(status_file)["name"].as_str().unwrap().to_owned();
+    assert_eq!(value.matches("Reply").count(), 1);
+    assert_eq!(value.replace("Reply", ""), "新月🙂");
+    assert!(h.posted.borrow().is_empty());
+    // Leave the same starting contents for the independent Drive fixture.
+    let mut restore = AtspiAx::new(DbusSource::connect().unwrap(), Box::new(ProcProbe));
+    let size = [1280, 800];
+    let tree = restore.tree(target, [0., 0., 1280., 800.], size).unwrap();
+    let (rows, _) = element_table(&tree, target, size);
+    let field = rows.iter().find(|e| e.title.as_deref() == Some("Name")).unwrap();
+    restore
+        .edit_field(
+            target,
+            field,
+            freefall_client_core::backend::FieldEdit::Replace("新月🙂"),
+        )
+        .unwrap();
+    wait_for("restored text", || status(status_file)["name"] == "新月🙂");
+    c.user_stop().unwrap();
+    assert!(c.editable_field().is_none());
     assert_eq!(conn.get_input_focus().unwrap().reply().unwrap().focus, foreground);
     while let Some(event) = conn.poll_for_event().unwrap() {
         assert!(!matches!(event, x11rb::protocol::Event::FocusOut(_)), "lost focus");
     }
-    assert_eq!((stack(), x.pointer().unwrap(), primary(), keys()), before);
+    assert_eq!((stack(), x.pointer().unwrap(), primary(), keys(), owner()), before);
 }
 
 fn enabled() -> bool {

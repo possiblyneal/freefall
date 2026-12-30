@@ -326,6 +326,7 @@ pub struct Client<T: Transport> {
     refresh_before_capture: bool,
     frame_focus: VecDeque<(u32, String)>,
     pending_insert: Option<(String, String)>,
+    insert_approval: Option<(String, Instant)>,
     asked: std::collections::HashSet<String>,
     pub cfg: ClientConfig,
     t: T,
@@ -422,6 +423,7 @@ impl<T: Transport> Client<T> {
             refresh_before_capture: false,
             frame_focus: VecDeque::new(),
             pending_insert: None,
+            insert_approval: None,
             asked: Default::default(),
             cfg,
             t,
@@ -1042,6 +1044,13 @@ impl<T: Transport> Client<T> {
         if !approved {
             self.pending_insert = None;
         }
+        if self.cfg.mode == Mode::Background && self.pending_insert.is_some() {
+            self.insert_approval = q
+                .command
+                .clone()
+                .filter(|id| approved && id.starts_with("insert_"))
+                .map(|id| (id, q.start));
+        }
         if approved && self.cfg.mode == Mode::Drive {
             // Let the overlay resize. The next capture tick publishes
             // the pixels the brain needs for its stale-target check.
@@ -1451,7 +1460,7 @@ impl<T: Transport> Client<T> {
         }
         // An insertion is a one-shot capability. A later command cannot
         // reuse it, even under a new id or after an approval.
-        if self.cfg.mode == Mode::Drive
+        if (self.cfg.mode == Mode::Drive || self.linux_background())
             && (self.pending_insert.is_some() || c.cmd_id.starts_with("insert_"))
             && !matches!(&line, Line::Release { key } if key == "all")
         {
@@ -1459,10 +1468,32 @@ impl<T: Transport> Client<T> {
                 return Err("stale_target".into());
             };
             if !c.cmd_id.starts_with("insert_")
-                || !matches!(&line, Line::Type {text} if *text == answer)
-                || self.editable_field().as_ref() != Some(&original)
+                || (self.cfg.mode == Mode::Drive
+                    && (!matches!(&line, Line::Type {text} if *text == answer)
+                        || self.editable_field().as_ref() != Some(&original)))
             {
                 return Err("stale_target".into());
+            }
+            if self.linux_background() {
+                let approval = self.insert_approval.take();
+                if (approval.is_some() || self.requires_decision.contains(&c.cmd_id) || c.confirmed == Some(true))
+                    && !approval.is_some_and(|(id, t)| id == c.cmd_id && t.elapsed() < CONFIRM_TIMEOUT)
+                {
+                    return Err("stale_target".into());
+                }
+                let (token, target, row) = self.background_destination().ok_or("stale_target")?;
+                let reference = c.element.as_ref().ok_or("stale_target")?;
+                if token != original
+                    || row.n != Some(reference.n)
+                    || self.tables.back().is_none_or(|(id, _)| id != &reference.table)
+                    || !matches!(&line,Line::TypeElement{n,text} if *n==reference.n && *text==answer)
+                    || !self.dispatched.insert(c.cmd_id.clone())
+                {
+                    return Err("stale_target".into());
+                }
+                self.b.ax.edit_field(target, &row, FieldEdit::Answer(&answer))?;
+                self.record_action();
+                return Ok(json!({"via":"ax-insert","verified":true}));
             }
         }
         if self.linux_background() && matches!(&line,Line::Press{keys} if keys==&["ctrl","a"] || keys==&["control","a"])
