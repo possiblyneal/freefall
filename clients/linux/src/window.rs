@@ -135,8 +135,13 @@ impl freefall_client_core::backend::Input for NoDesktopInput {
         }
     }
 
-    fn check_open(&self, _mode: freefall_client_core::protocol::Mode) -> Result<(), String> {
-        self.window.check(&mut self.src.clone(), &crate::proc::ProcProbe)
+    fn check_open(
+        &self,
+        _mode: freefall_client_core::protocol::Mode,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        self.window
+            .check(&mut self.src.reader(deadline), &crate::proc::ProcProbe)
     }
 
     fn name(&self) -> &'static str {
@@ -184,11 +189,31 @@ mod tests {
         for other in ["Kate", "/home", "mailto:a@example.org"] {
             assert!(input.opener_for(Some(owner), other).is_none());
         }
+        use std::time::{Duration, Instant};
+        struct SlowRegistry;
+        #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+        impl SlowRegistry {
+            fn get_children(&self) -> Vec<(String, zbus::zvariant::OwnedObjectPath)> {
+                std::thread::sleep(Duration::from_secs(2));
+                vec![]
+            }
+        }
+        let registry = bus.connect();
+        registry
+            .object_server()
+            .at("/org/a11y/atspi/accessible/root", SlowRegistry)
+            .unwrap();
+        registry.request_name("org.a11y.atspi.Registry").unwrap();
+        let start = Instant::now();
         assert!(
             input
-                .check_open(freefall_client_core::protocol::Mode::Background)
+                .check_open(
+                    freefall_client_core::protocol::Mode::Background,
+                    start + Duration::from_millis(100)
+                )
                 .is_err()
         );
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

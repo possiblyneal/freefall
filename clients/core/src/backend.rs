@@ -175,12 +175,12 @@ pub type Opener = fn(
     Option<TargetBinding>,
     &mut Option<String>,
     &dyn Fn() -> Option<TargetBinding>,
-    &dyn Fn() -> Result<(), String>,
+    &dyn Fn(std::time::Instant) -> Result<(), String>,
 ) -> Result<&'static str, String>;
 
 pub trait Input {
     /// Recheck desktop-specific authority after lookup and before dispatch.
-    fn check_open(&self, _mode: Mode) -> Result<(), String> {
+    fn check_open(&self, _mode: Mode, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 

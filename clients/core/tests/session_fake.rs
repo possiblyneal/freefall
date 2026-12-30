@@ -1132,7 +1132,13 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
 
         fn opener(&self) -> Option<freefall_client_core::backend::Opener> {
             Some(|name, mode, activate, target, _, _, check| {
-                check()?;
+                check(std::time::Instant::now() + T)?;
+                if name == "https://example.org/success" {
+                    return Ok("url");
+                }
+                if name == "https://example.org" {
+                    return Err("action_unverified: delivery".into());
+                }
                 assert_eq!(name, "Kate");
                 assert_eq!(mode, Mode::Background);
                 assert!(activate);
@@ -1141,7 +1147,7 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
             })
         }
 
-        fn check_open(&self, mode: Mode) -> Result<(), String> {
+        fn check_open(&self, mode: Mode, _deadline: std::time::Instant) -> Result<(), String> {
             if mode == Mode::Drive {
                 return Err("overlay_missing".into());
             }
@@ -1159,6 +1165,7 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
         backends.input = Box::new(Desktop);
         let mut cfg = ClientConfig::new("freefall-linux/0.4");
         cfg.mode = mode;
+        cfg.platform = Some("linux".into());
         cfg.drive_consent = true;
         let mut brain = Brain(brain_end);
         brain.say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
@@ -1171,6 +1178,21 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
             assert_eq!(result[0]["error"], "overlay_missing");
         } else {
             assert_eq!(result[0]["observed"], json!({"via":"workspace", "open":"app"}));
+            let link = json!([{"cmd_id":"web","line":"open \"https://example.org\"","mode":"background"}]);
+            assert_eq!(
+                command(&mut brain, &mut c, link.clone())[0]["observed"]["unverified"],
+                "delivery"
+            );
+            assert_eq!(
+                command(&mut brain, &mut c, link)[0]["error"],
+                "bad_command: action already attempted"
+            );
+            let sent = json!([{"cmd_id":"sent","line":"open \"https://example.org/success\"","mode":"background"}]);
+            assert_eq!(command(&mut brain, &mut c, sent.clone())[0]["ok"], true);
+            assert_eq!(
+                command(&mut brain, &mut c, sent)[0]["error"],
+                "bad_command: action already attempted"
+            );
             let press = json!([{"cmd_id":"c2","line":"press a","mode":"background"}]);
             assert_eq!(command(&mut brain, &mut c, press)[0]["ok"], false);
         }

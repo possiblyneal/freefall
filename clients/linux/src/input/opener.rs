@@ -20,7 +20,7 @@ pub fn open(
     target: Option<TargetBinding>,
     previous: &mut Option<String>,
     foreground: &dyn Fn() -> Option<TargetBinding>,
-    check: &dyn Fn() -> Result<(), String>,
+    check: &dyn Fn(Instant) -> Result<(), String>,
 ) -> Result<&'static str, String> {
     if mode == Mode::Guide || name.contains('\0') {
         return Err("bad_command".into());
@@ -62,11 +62,12 @@ pub fn open(
         wait_for_open(
             &mut child,
             &mut pipe,
-            &|using_front| {
+            &|using_front, deadline| {
                 let current = !using_front || (front.is_some() && foreground() == front);
-                check()?;
+                check(deadline)?;
                 Ok(current)
             },
+            web_link(name),
             Duration::from_secs(5),
         )
     });
@@ -103,17 +104,30 @@ pub fn open(
 fn wait_for_open(
     child: &mut Child,
     pipe: &mut UnixStream,
-    check: &dyn Fn(bool) -> Result<bool, String>,
+    check: &dyn Fn(bool, Instant) -> Result<bool, String>,
+    web: bool,
     timeout: Duration,
 ) -> Result<ExitStatus, String> {
     let end = Instant::now() + timeout;
     pipe.set_nonblocking(true).map_err(|_| "open_failed")?;
     let mut sent = false;
+    // After granting a web dispatch we cannot tell whether a failed helper
+    // delivered the URI. The session records uncertain command IDs.
+    let failure = |sent: bool, reason: &str| {
+        if sent && web {
+            String::from("action_unverified: delivery")
+        } else {
+            reason.to_string()
+        }
+    };
     while Instant::now() < end {
         if freefall_client_core::session::input_interrupted() {
-            return Err("bad_command: input paused".into());
+            return Err(failure(sent, "bad_command: input paused"));
         }
-        if let Some(status) = child.try_wait().map_err(|_| "open_failed")? {
+        if let Some(status) = child.try_wait().map_err(|_| failure(sent, "open_failed"))? {
+            if sent && web && status.code() != Some(12) {
+                return Err(failure(sent, "open_failed"));
+            }
             return Ok(status);
         }
         if !sent {
@@ -121,7 +135,7 @@ fn wait_for_open(
             match pipe.read(&mut byte) {
                 Ok(1) if matches!(byte[0], b'?' | b'!') => {
                     // A changed foreground permits only the ordinary desktop default.
-                    let current = check(byte[0] == b'!')?;
+                    let current = check(byte[0] == b'!', end)?;
                     if Instant::now() >= end {
                         break;
                     }
@@ -139,7 +153,7 @@ fn wait_for_open(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Err("open_timeout".into())
+    Err(failure(sent, "open_timeout"))
 }
 
 #[cfg(test)]
@@ -156,11 +170,12 @@ mod tests {
             let result = wait_for_open(
                 &mut child,
                 &mut pipe,
-                &|front| {
+                &|front, _| {
                     assert!(front);
                     freefall_client_core::session::interrupt_input();
                     Ok(current)
                 },
+                true,
                 Duration::from_millis(500),
             );
             freefall_client_core::Client::<freefall_client_core::transport::WsTransport>::reset_input_interrupt();
@@ -170,6 +185,21 @@ mod tests {
             assert_eq!(result.unwrap_err(), "bad_command: input paused");
             assert_eq!(peer.read(&mut [0]).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn lost_reply_after_permission_is_uncertain() {
+        let (mut pipe, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"?").unwrap();
+        let mut child = Command::new("/usr/bin/sleep").arg("3").spawn().unwrap();
+        let result = wait_for_open(&mut child, &mut pipe, &|_, _| Ok(true), true, Duration::from_millis(80));
+        let _ = child.kill();
+        child.wait().unwrap();
+        drop(pipe);
+        let mut answer = Vec::new();
+        peer.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer, b"+");
+        assert_eq!(result.unwrap_err(), "action_unverified: delivery");
     }
 
     #[test]
@@ -183,7 +213,8 @@ mod tests {
             let err = wait_for_open(
                 &mut child,
                 &mut pipe,
-                &|_| Err("stopped".into()),
+                &|_, _| Err("stopped".into()),
+                true,
                 Duration::from_millis(60),
             )
             .unwrap_err();
@@ -199,7 +230,7 @@ mod tests {
     fn guide_and_invalid_destinations_never_launch() {
         let mut previous = None;
         assert_eq!(
-            open("home", Mode::Guide, false, None, &mut previous, &|| None, &|| Ok(())).unwrap_err(),
+            open("home", Mode::Guide, false, None, &mut previous, &|| None, &|_| Ok(())).unwrap_err(),
             "bad_command"
         );
         if !Command::new("/usr/bin/python3")
@@ -217,7 +248,7 @@ mod tests {
                 None,
                 &mut previous,
                 &|| None,
-                &|| Ok(())
+                &|_| Ok(())
             )
             .unwrap_err(),
             "open_scheme_refused"
@@ -230,7 +261,7 @@ mod tests {
                 None,
                 &mut previous,
                 &|| None,
-                &|| Ok(())
+                &|_| Ok(())
             )
             .unwrap(),
             "url"
@@ -243,7 +274,7 @@ mod tests {
                 None,
                 &mut previous,
                 &|| None,
-                &|| Ok(())
+                &|_| Ok(())
             )
             .unwrap_err(),
             "open_not_found"

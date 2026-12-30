@@ -1177,7 +1177,7 @@ fn guarded_post(
 }
 
 impl Input for RemoteInput {
-    fn check_open(&self, mode: Mode) -> Result<(), String> {
+    fn check_open(&self, mode: Mode, _deadline: std::time::Instant) -> Result<(), String> {
         if mode == Mode::Drive {
             self.verify_drive()?;
         }

@@ -1532,7 +1532,11 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target, c.activate.unwrap_or(false));
+            let observed = self.open(target, c.activate.unwrap_or(false))?;
+            if self.linux_background() && observed.get("open").and_then(Value::as_str) == Some("url") {
+                self.dispatched.insert(c.cmd_id.clone());
+            }
+            return Ok(observed);
         }
         let mapping = if plan::needs_mapping(&line) {
             let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
@@ -1737,7 +1741,7 @@ impl<T: Transport> Client<T> {
                 binding,
                 &mut self.opened_app,
                 &|| self.b.capture.foreground_process(),
-                &|| self.b.input.check_open(self.cfg.mode),
+                &|deadline| self.b.input.check_open(self.cfg.mode, deadline),
             )?;
             let via = if self.cfg.mode == Mode::DryRun {
                 "dry-run"

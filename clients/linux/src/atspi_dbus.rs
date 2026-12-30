@@ -124,7 +124,7 @@ fn check_stop() -> Result<(), String> {
 
 impl DbusSource {
     // All reads that verify one write share the same remaining time.
-    fn reader(&self, deadline: Instant) -> Self {
+    pub(crate) fn reader(&self, deadline: Instant) -> Self {
         Self {
             conn: self.conn.clone(),
             coordinates: self.coordinates,
