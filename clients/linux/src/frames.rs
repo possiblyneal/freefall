@@ -29,6 +29,15 @@ pub struct RawFrame {
     pub data: Vec<u8>,
 }
 
+/// A damaged buffer is distinct from an idle stream. KWin can send a
+/// cursor-only update marked corrupted without providing new video.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrameRead {
+    Video(RawFrame, i64),
+    Quiet,
+    NeedsRepaint,
+}
+
 /// Why a buffer from the compositor did not become a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skip {
@@ -217,6 +226,7 @@ impl FrameSlot {
         {
             s.frame = None;
             s.skipped = Some(why);
+            self.changed.notify_all();
         }
     }
 
@@ -261,19 +271,27 @@ impl FrameSlot {
 
     /// Consume a frame once. Damage-only streams can be quiet after a
     /// single change. An unreadable buffer never counts as quiet.
-    pub fn take_frame(&self, timeout: Duration) -> Result<Option<(RawFrame, i64)>, String> {
+    pub fn take_frame(&self, timeout: Duration) -> Result<FrameRead, String> {
         let state = self.state.lock().map_err(|_| "frame slot poisoned")?;
         let (mut s, _) = self
             .changed
-            .wait_timeout_while(state, timeout, |s| s.frame.is_none() && s.error.is_none())
+            .wait_timeout_while(state, timeout, |s| {
+                s.frame.is_none() && s.error.is_none() && s.skipped != Some(Skip::Corrupted)
+            })
             .map_err(|_| "frame slot poisoned")?;
         if let Some(reason) = &s.error {
             return Err(reason.clone());
         }
+        if s.skipped == Some(Skip::Corrupted) {
+            s.skipped = None;
+            return Ok(FrameRead::NeedsRepaint);
+        }
         if let Some(skipped) = s.skipped {
             return Err(skipped.explain().into());
         }
-        Ok(s.frame.take().map(|f| (f, s.presented)))
+        Ok(s.frame
+            .take()
+            .map_or(FrameRead::Quiet, |f| FrameRead::Video(f, s.presented)))
     }
 
     /// Wait until a valid frame is available or the stream fails, for at most `timeout`.
@@ -564,11 +582,30 @@ mod tests {
     #[test]
     fn a_single_damage_frame_survives_until_consumed_once() {
         let slot = FrameSlot::new();
-        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), None);
+        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), FrameRead::Quiet);
         slot.put_timed(sample_frame(2, 2), 12);
-        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), Some((sample_frame(2, 2), 12)));
-        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), None);
+        assert_eq!(
+            slot.take_frame(Duration::ZERO).unwrap(),
+            FrameRead::Video(sample_frame(2, 2), 12)
+        );
+        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), FrameRead::Quiet);
         slot.skip(Skip::Undrawn);
+        assert!(slot.take_frame(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn cursor_only_damage_invalidates_video_and_requires_repaint() {
+        let slot = FrameSlot::new();
+        slot.put_timed(sample_frame(2, 2), 12);
+        slot.skip(Skip::Corrupted);
+        assert_eq!(slot.take_frame(Duration::ZERO).unwrap(), FrameRead::NeedsRepaint);
+        assert_eq!(slot.latest().unwrap(), None);
+        slot.put_timed(sample_frame(2, 2), 13);
+        assert_eq!(
+            slot.take_frame(Duration::ZERO).unwrap(),
+            FrameRead::Video(sample_frame(2, 2), 13)
+        );
+        slot.fail("revoked");
         assert!(slot.take_frame(Duration::ZERO).is_err());
     }
 

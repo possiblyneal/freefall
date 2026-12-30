@@ -33,6 +33,7 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
     void observe(Window* w)
     {
         changed();
+        connect(w, &Window::clientGeometryChanged, this, &Guard::changed);
         connect(w, &Window::frameGeometryChanged, this, &Guard::changed);
         connect(w, &Window::windowClassChanged, this, &Guard::changed);
         connect(w, &Window::desktopFileNameChanged, this, &Guard::changed);
@@ -50,8 +51,25 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
     qint64 released = 0;
     static bool controls(Window* w)
     {
-        return w && w->isShown() && w->caption() == QStringLiteral("Freefall Controls") && w->opacity() >= 0.5
-            && input()->findToplevel(w->frameGeometry().center()) == w;
+        if (!w || !w->isShown() || w->caption() != QStringLiteral("Freefall Controls") || w->opacity() < 0.5)
+            return false;
+        // Stop can be at either edge. Require the entire client on screen
+        // and reject even partial overlap above it in the stacking order.
+        const auto area = w->clientGeometry();
+        auto* output = workspace()->activeOutput();
+        if (!output || !output->isEnabled() || area.isEmpty() || !QRectF(output->geometry()).contains(area)
+            || input()->findToplevel(area.center()) != w)
+            return false;
+        const auto stack = workspace()->stackingOrder();
+        for (auto it = stack.crbegin(); it != stack.crend(); ++it) {
+            auto* other = *it;
+            if (other == w)
+                return true;
+            if (other->isShown() && other->isOnCurrentDesktop() && other->isOnCurrentActivity()
+                && other->frameGeometry().intersects(area))
+                return false;
+        }
+        return false;
     }
     static bool genuine(InputDevice* device) { return device && device->inherits("KWin::LibInput::Device"); }
     bool authorized() const
@@ -218,7 +236,7 @@ public Q_SLOTS:
         return boxes;
     }
 
-    Q_SCRIPTABLE QStringList snapshot(double x, double y, uint kind)
+    Q_SCRIPTABLE QStringList snapshotV2(double x, double y, uint kind)
     {
         if (!authorized())
             return {};
@@ -237,7 +255,9 @@ public Q_SLOTS:
             return {};
         // KWin's OutputScreenCastSource uses this clock for SPA_META_Header.
         const auto presented = output->renderLoop()->lastPresentationTimestamp().count();
-        QStringList result { QString::number(scene), QString::number(presented),
+        const auto client = front->clientGeometry().toRect();
+        QStringList result { QString::number(client.x()), QString::number(client.y()),
+            QString::number(client.width()), QString::number(client.height()), QString::number(scene), QString::number(presented),
             QString::number(int(input()->pointer()->buttons())), QString::number(activity), QString::number(stop),
             front->internalId().toString() + QString::number(generation),
             hit && hit->surface() ? hit->internalId().toString() + QString::number(generation) : QString(),
