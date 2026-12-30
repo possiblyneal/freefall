@@ -539,7 +539,8 @@ def test_missing_speaker_preserves_written_answer(panel, monkeypatch, tmp_path):
     assert view.text.text() == "Written"
 
 
-def test_hosted_voice_stream_is_private_and_interruptible(panel, monkeypatch, tmp_path):
+@pytest.mark.parametrize("condition", ["stop", "missing_player", "timeout", "partial_timeout"])
+def test_hosted_voice_stream_is_private_and_interruptible(panel, monkeypatch, tmp_path, condition):
     import json
     from PySide6.QtCore import QObject, Signal
     from PySide6.QtNetwork import QNetworkRequest
@@ -552,6 +553,9 @@ def test_hosted_voice_stream_is_private_and_interruptible(panel, monkeypatch, tm
 
         def attribute(self, attr):
             return 200
+
+        def error(self):
+            return speech.QNetworkReply.TimeoutError
 
         def readAll(self):
             return bytes(4800)
@@ -592,12 +596,36 @@ def test_hosted_voice_stream_is_private_and_interruptible(panel, monkeypatch, tm
     assert payload == dict(
         model="gpt-4o-mini-tts", voice="coral", response_format="pcm", speed=1, input=speech.TEST_REPLY
     )
+    fallbacks = []
+    monkeypatch.setattr(player, "local", lambda: fallbacks.append(player.text))
+    assert request.transferTimeout() == 20000
+    if condition == "timeout":
+        stream.finished.emit()
+        assert fallbacks == [speech.TEST_REPLY] and not player.busy
+        return
+    if condition == "missing_player":
+        script.unlink()
     stream.readyRead.emit()
     for _ in range(100):
         QTest.qWait(10)
-        if output.exists() and output.stat().st_size:
+        if fallbacks or (output.exists() and output.stat().st_size):
             break
+    if condition == "missing_player":
+        assert stream.aborted and fallbacks == [speech.TEST_REPLY]
+        return
+    assert not fallbacks
     assert output.read_bytes() == bytes(4800)
+    if condition == "partial_timeout":
+        notices = []
+        player.status.connect(notices.append)
+        stream.finished.emit()
+        for _ in range(100):
+            QTest.qWait(10)
+            if not player.busy:
+                break
+        assert not fallbacks and not player.busy
+        assert "OpenAI speech interrupted." in notices
+        return
     view.stop()
     assert stream.aborted and not player.busy
 
@@ -670,3 +698,25 @@ def test_live_shutdown_never_forwards_an_inflight_answer(panel, monkeypatch, sub
     view.receive(dict(type="microphone", on=False))
     view.receive(dict(type="say", id="next", data=dict(text="Talk answer")))
     assert len(requests) == 1
+
+
+def test_stalled_player_releases_next_reply(panel, monkeypatch, tmp_path):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    script = tmp_path / "speaker"
+    log = tmp_path / "received"
+    script.write_text(f'#!/bin/sh\ncat >>"{log}"\nexec sleep 60\n')
+    script.chmod(0o700)
+    monkeypatch.setattr(speech, "ESPEAK", str(script))
+    monkeypatch.setattr(speech, "PLAYBACK_MS", 300, raising=False)
+    view.p.set("speak", True)
+    view.receive(dict(type="ready"))
+    for text in ("one", "two"):
+        view.receive(dict(type="say", id=text, data=dict(text=text)))
+    for _ in range(200):
+        QTest.qWait(10)
+        if not view.runtime.speech.busy:
+            break
+    assert not view.runtime.speech.busy
+    assert log.read_text() == "onetwo"

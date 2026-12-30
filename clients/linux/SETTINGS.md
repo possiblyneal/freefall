@@ -56,10 +56,11 @@ available if audio fails.
 - **On this computer** uses Debian’s `espeak-ng`. Text travels through
   standard input to a private process.
 - **OpenAI** asks before enabling cloud speech. It sends reply text
-  (up to 4,000 characters per line) or the fixed preview to OpenAI,
+  (the first 4,000 characters of each final reply) or the fixed preview to OpenAI,
   even with local recognition. It uses the OpenAI key from Secret
   Service and streams audio through `pacat` from `pulseaudio-utils`.
-  A missing key or failure before playback falls back to local speech.
+  Freefall uses local speech if the key is missing, OpenAI returns no
+  audio or `pacat` cannot start. It never replays interrupted audio.
 
 The panel adapts the opt-in and stdin approach in
 [PR 1770](https://github.com/walidboulanouar/freefall/pull/1770),

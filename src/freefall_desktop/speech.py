@@ -3,13 +3,14 @@
 import json
 from collections import deque
 
-from PySide6.QtCore import QObject, QProcess, Signal, Slot, QUrl
+from PySide6.QtCore import QObject, QProcess, Signal, Slot, QUrl, QTimer
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkProxy, QNetworkReply
 
 from freefall.audio.languages import LANGUAGES
 from .config import clean_env, secret
 from .runtime import Job, environment
 
+PLAYBACK_MS = 600_000
 ESPEAK = "/usr/bin/espeak-ng"
 PACAT = "/usr/bin/pacat"
 TEST_REPLY = "Hi, I'm Freefall. Hold the talk keys and tell me what to do."
@@ -27,6 +28,8 @@ class Speech(QObject):
         self.seen = deque(maxlen=256)
         self.process = self.lookup = self.reply = self.network = None
         self.recording = False
+        self.watchdog = QTimer(self, singleShot=True)
+        self.watchdog.timeout.connect(self.expire)
 
     @property
     def busy(self):
@@ -34,6 +37,15 @@ class Speech(QObject):
 
     def stop(self):
         self.pending.clear()
+        self.stop_current()
+
+    def expire(self):
+        self.stop_current()
+        self.status.emit("Speech timed out.")
+        self.advance()
+
+    def stop_current(self):
+        self.watchdog.stop()
         if self.lookup:
             self.lookup.requestInterruption()
             self.lookup = None
@@ -77,6 +89,7 @@ class Speech(QObject):
     def advance(self):
         if self.busy or not self.pending:
             return
+        self.watchdog.start(PLAYBACK_MS)
         self.status.emit("")
         self.text = self.pending.popleft()
         self.speed = round(2 ** (max(0, min(100, self.p["voice_rate"])) / 50 - 1), 2)
@@ -107,6 +120,12 @@ class Speech(QObject):
                 return
             self.process = None
             proc.deleteLater()
+            if program == PACAT and proc.error() == QProcess.FailedToStart:
+                self.abort_request()
+                self.status.emit("Audio player unavailable. Using the system voice.")
+                self.local()
+                return
+            self.watchdog.stop()
             if not ok or self.reply:
                 self.abort_request()
                 self.status.emit("Speech unavailable. Check eSpeak NG, pacat and Plasma Sound settings.")
