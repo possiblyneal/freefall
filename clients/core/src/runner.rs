@@ -351,7 +351,8 @@ pub fn run_with_output(
     }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let mut own = OwnTasks::default();
+    let outcome = wait_for_task(&mut c, &mut own, Duration::from_secs(a.seconds), || start.elapsed());
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -367,8 +368,9 @@ pub fn run_with_output(
             output(result_line(r));
         }
     }
-    for s in &c.said {
-        output(format!("say: {s}"));
+    own.print_answers(&c.said, &mut output);
+    if let Some(progress) = own.unfinished_list() {
+        output(progress);
     }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
@@ -472,34 +474,113 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
-/// The task this run's request became: the first task the brain announces
-/// after the request that the user started. A task the model added while it
-/// planned (`task add ...`) is never it, so its done does not end the run.
-/// A brain that sends no origin: the first task announced, as before.
+/// The brain publishes the request's active task and queued siblings in
+/// submission order before finishing the first one. Older brains omit origin.
 #[derive(Default)]
-struct OwnTask(Option<serde_json::Value>);
+struct OwnTasks(Vec<TrackedTask>);
 
-impl OwnTask {
-    /// Whether `t` is the request's own task (and remember it if it is the first).
-    fn is_own(&mut self, t: &crate::protocol::TaskUpdated) -> bool {
-        match &self.0 {
-            Some(id) => *id == t.task_id,
-            None if t.origin.as_deref() == Some("model") => false,
-            None => {
-                self.0 = Some(t.task_id.clone());
-                true
-            }
+struct TrackedTask {
+    update: crate::protocol::TaskUpdated,
+    spoken_through: usize,
+}
+
+impl OwnTasks {
+    fn unfinished_list(&self) -> Option<String> {
+        if self.0.len() < 2 || self.finished() {
+            return None;
         }
+        let states = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, task)| {
+                let state = match task.update.state.as_str() {
+                    known @ ("active" | "queued" | "done" | "stopped") => known,
+                    _ => "unknown",
+                };
+                format!("{} {state}", i + 1)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("unfinished list (last reported): {states}"))
+    }
+
+    fn finished(&self) -> bool {
+        self.0
+            .iter()
+            .all(|t| matches!(t.update.state.as_str(), "done" | "stopped"))
+    }
+
+    fn print_answers(&self, said: &[String], output: &mut impl FnMut(String)) {
+        use crate::typed::without_typed_text;
+        let mut start = 0;
+        for task in &self.0 {
+            if !matches!(task.update.state.as_str(), "done" | "stopped") {
+                continue;
+            }
+            let end = start.max(task.spoken_through);
+            let spoken = &said[start..end];
+            for line in spoken {
+                output(format!("say: {}", without_typed_text(line)));
+            }
+            if task.update.state == "done"
+                && let Some(note) = task
+                    .update
+                    .notes
+                    .as_ref()
+                    .and_then(|notes| notes.last_note())
+                    .map(str::trim)
+                && !note.is_empty()
+                // Older brains include raw open targets in command receipts.
+                && !note.starts_with(r#"instant: open ""#)
+                && !spoken.iter().any(|line| line.trim() == note)
+            {
+                output(format!("answer: {}", without_typed_text(note)));
+            }
+            start = end;
+        }
+        for line in &said[start..] {
+            output(format!("say: {}", without_typed_text(line)));
+        }
+    }
+
+    fn update(&mut self, task: crate::protocol::TaskUpdated, spoken_through: usize) -> Option<Result<(), String>> {
+        if let Some(previous) = self.0.iter_mut().find(|t| t.update.task_id == task.task_id) {
+            if !matches!(previous.update.state.as_str(), "done" | "stopped") {
+                *previous = TrackedTask {
+                    update: task,
+                    spoken_through,
+                };
+            }
+        } else if (self.0.is_empty() && task.origin.as_deref() != Some("model"))
+            || (matches!(task.origin.as_deref(), Some("user") | None) && task.state == "queued")
+        {
+            self.0.push(TrackedTask {
+                update: task,
+                spoken_through,
+            });
+        } else {
+            return None;
+        }
+        if !self.finished() {
+            return None;
+        }
+        Some(if self.0.iter().any(|t| t.update.state == "stopped") {
+            Err("task stopped".into())
+        } else {
+            Ok(())
+        })
     }
 }
 
-/// Answer the brain until the request's own task ends. `Ok` when it is done
+/// Answer the brain until the request's tasks end. `Ok` when it is done
 /// or the user pressed Esc twice (their own stop, reported as a line); an
 /// error when the brain stopped it or `budget` ran out. Another task's done
 /// or stop never ends the run. Polls take the remaining budget, so a huge
 /// `--seconds` never overflows an `Instant`.
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
+    own: &mut OwnTasks,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
@@ -509,7 +590,6 @@ fn wait_for_task<T: Transport>(
     let mut response: Option<Duration> = None;
     let mut regular = PERIOD;
     let mut last_frame = Duration::ZERO;
-    let mut own = OwnTask::default();
     loop {
         let now = elapsed();
         let remaining = budget.saturating_sub(now);
@@ -534,11 +614,11 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
+            Some(BrainEvent::TaskUpdated(t)) => {
+                if let Some(result) = own.update(t, c.said.len()) {
+                    return result;
+                }
+            }
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
@@ -726,12 +806,18 @@ mod tests {
     /// A WebSocket brain on a free loopback port that answers
     /// `session.created` with `created` and ends any task at once.
     fn stub_brain(created: serde_json::Value) -> (String, std::thread::JoinHandle<Received>) {
-        stub_with_commands(created, None)
+        scripted_brain(
+            created,
+            vec![(
+                crate::protocol::ev::TASK_UPDATED,
+                serde_json::json!({"task_id":1,"state":"done","title":"t"}),
+            )],
+        )
     }
 
-    fn stub_with_commands(
+    fn scripted_brain(
         created: serde_json::Value,
-        commands: Option<serde_json::Value>,
+        replies: Vec<(&'static str, serde_json::Value)>,
     ) -> (String, std::thread::JoinHandle<Received>) {
         use crate::protocol::{encode, ev};
         use tungstenite::Message;
@@ -755,12 +841,12 @@ mod tests {
                         let reply = match kind.as_str() {
                             ev::SESSION_CREATE => Some(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)),
                             ev::INPUT_TEXT_APPEND => {
-                                if let Some(batch) = &commands {
-                                    ws.send(Message::text(encode(ev::COMMANDS, Some("s_1"), 0.5, 2, batch)))
+                                for (i, (event, data)) in replies.iter().enumerate() {
+                                    ws.send(Message::text(encode(event, Some("s_1"), 1., i as u64 + 2, data)))
                                         .unwrap();
                                 }
-                                let task = serde_json::json!({"task_id": 1, "state": "done", "title": "t"});
-                                Some(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task))
+                                ws.close(None).unwrap();
+                                None
                             }
                             _ => None,
                         };
@@ -776,6 +862,98 @@ mod tests {
             got
         });
         (url, handle)
+    }
+
+    #[test]
+    fn instant_receipts_do_not_reveal_open_targets_as_answers() {
+        use crate::protocol::ev::TASK_UPDATED;
+        let done = serde_json::json!({
+            "task_id": 1, "state": "done", "title": "open",
+            "notes": [r#"instant: open "https://example.org/private" (ok)"#]
+        });
+        let (url, brain) = scripted_brain(anthropic_brain(), vec![(TASK_UPDATED, done)]);
+        let a = parse_args(&s(&["--brain", &url, "--fake", "--text", "open"])).unwrap();
+        let out = run("freefall-linux/0.1", &a, fakes::backends(None).0).unwrap();
+        brain.join().unwrap();
+        assert!(!out.join("\n").contains("example.org/private"));
+    }
+
+    #[test]
+    fn terminal_answers_are_ordered_unique_and_scrubbed() {
+        use crate::protocol::ev::{SAY, TASK_UPDATED};
+        use serde_json::json;
+        let (url, brain) = scripted_brain(
+            anthropic_brain(),
+            vec![
+                (
+                    TASK_UPDATED,
+                    json!({"task_id":1,"state":"active","title":"first","origin":"user"}),
+                ),
+                (
+                    TASK_UPDATED,
+                    json!({"task_id":2,"state":"queued","title":"next","origin":"user"}),
+                ),
+                (
+                    TASK_UPDATED,
+                    json!({"task_id":1,"state":"done","title":"first","notes":["draft","instant: Two invoices. type \"hidden\""]}),
+                ),
+                (SAY, json!({"text":"All filed"})),
+                (
+                    TASK_UPDATED,
+                    json!({"task_id":2,"state":"done","title":"next","notes":"All filed"}),
+                ),
+            ],
+        );
+        let a = parse_args(&s(&["--brain", &url, "--fake", "--text", "1. count\n2. file"])).unwrap();
+        let out = run("freefall-linux/0.1", &a, fakes::backends(None).0)
+            .unwrap()
+            .join("\n");
+        brain.join().unwrap();
+        assert_eq!(out.matches("instant: Two invoices").count(), 1);
+        assert_eq!(out.matches("All filed").count(), 1);
+        assert!(out.find("Two invoices") < out.find("All filed"));
+        assert!(!out.contains("hidden") && !out.contains("draft"));
+    }
+
+    #[test]
+    fn disconnect_reports_last_known_states_without_task_content() {
+        use crate::protocol::ev::{INPUT_TEXT_APPEND, TASK_UPDATED};
+        use serde_json::json;
+        let update = |id, state, origin| {
+            (
+                TASK_UPDATED,
+                json!({"task_id":id,"state":state,"title":"private","origin":origin,"notes":["private"]}),
+            )
+        };
+        let (url, brain) = scripted_brain(
+            anthropic_brain(),
+            vec![
+                update(41, "active", "user"),
+                update(82, "queued", "user"),
+                update(94, "active", "model"),
+                update(41, "queued", "user"),
+                update(82, "active", "user"),
+            ],
+        );
+        let a = parse_args(&s(&["--brain", &url, "--fake", "--text", "1. first\n2. next"])).unwrap();
+        let mut out = Vec::new();
+        let err = run_with_output(
+            "freefall-linux/0.1",
+            &a,
+            fakes::backends(None).0,
+            RunHooks::fake(),
+            |line| out.push(line),
+        )
+        .unwrap_err();
+        let got = brain.join().unwrap();
+        assert_eq!(got.kinds.iter().filter(|k| k.as_str() == INPUT_TEXT_APPEND).count(), 1);
+        assert!(err.contains("closed"), "{err}");
+        assert!(
+            out.iter()
+                .any(|l| l == "unfinished list (last reported): 1 queued, 2 active"),
+            "{out:?}"
+        );
+        assert!(!out.join(" ").contains("private"));
     }
 
     fn anthropic_brain() -> serde_json::Value {
@@ -1186,7 +1364,16 @@ mod tests {
             {"cmd_id":"c_4", "mode":"dry-run", "line":"press secret-token"},
             {"cmd_id":"c_5", "mode":"dry-run", "line":"open \"https://user:password@example.com\""}
         ]});
-        let (url, brain) = stub_with_commands(anthropic_brain(), Some(batch));
+        let (url, brain) = scripted_brain(
+            anthropic_brain(),
+            vec![
+                (crate::protocol::ev::COMMANDS, batch),
+                (
+                    crate::protocol::ev::TASK_UPDATED,
+                    serde_json::json!({"task_id":1,"state":"done","title":"t"}),
+                ),
+            ],
+        );
         let a = parse_args(&s(&["--brain", &url, "--text", "preview", "--seconds", "5"])).unwrap();
         let (backends, h) = fakes::backends(None);
         let out = run("freefall-linux/0.2", &a, backends).unwrap();
@@ -1302,7 +1489,9 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, &mut OwnTasks::default(), budget, || {
+                clock.next().unwrap_or(budget)
+            });
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -1338,7 +1527,9 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, &mut OwnTasks::default(), budget, || {
+                clock.next().unwrap_or(budget)
+            });
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -1380,11 +1571,33 @@ mod tests {
             // then the budget runs out.
             let budget = Duration::from_secs(30);
             let mut clock = std::iter::repeat_n(Duration::ZERO, 2 * events.len() + 4);
-            wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget))
+            wait_for_task(&mut c, &mut OwnTasks::default(), budget, || {
+                clock.next().unwrap_or(budget)
+            })
         };
         let user = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t", "origin": "user"});
         let model = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "m", "origin": "model"});
         let bare = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t"});
+
+        assert_eq!(
+            run(&[bare(1, "active"), bare(2, "queued"), bare(1, "done")], None),
+            Err(TASK_TIMEOUT.into())
+        );
+
+        // Both a skipped tail and a keep-going tail must be accounted for.
+        let mut list = vec![
+            user(1, "active"),
+            user(2, "queued"),
+            user(3, "queued"),
+            model(4, "done"),
+            user(1, "done"),
+            user(2, "stopped"),
+        ];
+        assert_eq!(run(&list, None), Err(TASK_TIMEOUT.into()));
+        list.push(user(3, "stopped"));
+        assert_eq!(run(&list, None), Err("task stopped".into()));
+        *list.last_mut().unwrap() = user(3, "done");
+        assert_eq!(run(&list, None), Err("task stopped".into()));
 
         // Another task's done does not end the request.
         let other_done = [user(1, "active"), model(2, "active"), model(2, "done")];
@@ -1511,7 +1724,7 @@ mod tests {
         let mut c = Client::new(cfg, t, backends);
         c.start(Duration::from_secs(1)).unwrap();
         c.capture_once().unwrap();
-        wait_for_task(&mut c, Duration::from_secs(2), || now.get()).unwrap();
+        wait_for_task(&mut c, &mut OwnTasks::default(), Duration::from_secs(2), || now.get()).unwrap();
         drop(c);
         frames
     }

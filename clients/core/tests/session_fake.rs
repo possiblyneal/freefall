@@ -1990,6 +1990,38 @@ fn a_target_hidden_from_the_first_capture_is_reported_too() {
 }
 
 #[test]
+fn linux_repeat_presses_wait_only_for_the_same_button_and_can_be_stopped() {
+    let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| cfg.platform = Some("linux".into()));
+    h.tree
+        .borrow_mut()
+        .extend([button("8", [10, 10, 40, 40], true), button("0", [70, 10, 40, 40], true)]);
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    h.tree.borrow_mut()[1].rect[0] += 1; // live bounds jitter after capture
+    let press = |id, n| json!({"cmd_id":format!("c{id}"),"line":format!("press #{n}"),"frame_seq":1,"mode":"background","element":{"table":"t1","n":n}});
+    let start = Instant::now();
+    let first = command(
+        &mut brain,
+        &mut c,
+        json!([press(1, 1), press(2, 2), press(3, 2), press(4, 1), press(5, 1)]),
+    );
+    assert_eq!(first.len(), 2);
+    assert_eq!(h.acted.borrow().len(), 2);
+    while h.acted.borrow().len() < 4 && start.elapsed() < Duration::from_secs(2) {
+        c.pump(T).unwrap();
+    }
+    assert!(start.elapsed() >= Duration::from_millis(250));
+    assert_eq!(h.acted.borrow().len(), 4);
+    c.set_user_monitor(monitor(vec![vec![esc(1.), esc(1.1)]]));
+    c.poll_user().unwrap();
+    c.pump(Duration::ZERO).unwrap();
+    assert!(c.stopped());
+    assert_eq!(h.acted.borrow().len(), 4);
+}
+
+#[test]
 fn interactive_decisions_are_single_use_and_pending_input_cannot_act() {
     let (mut c, mut brain, _) = session(Mode::DryRun, false);
     c.enable_interactive_confirmations();

@@ -34,9 +34,10 @@ impl<S: Source> AtspiAx<S> {
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.last_target = None;
         let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
         self.registered = !apps.is_empty();
-        let (roots, listed) = atspi::read_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps);
+        let (roots, listed) = atspi::read_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps)?;
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)
@@ -99,6 +100,31 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn wayland_maps_logical_window_positions_into_the_shared_frame() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        bus.window_relative = true;
+        let second = obj(":1.5", "/again");
+        bus.add(second.clone(), "button", 43, "Go", [0, 30, 200, 30], vec![], None);
+        bus.nodes.get_mut(&obj(":1.5", "/go")).unwrap().0.extents = Some([0, 0, 200, 30]);
+        let window = bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap();
+        window.0.extents = Some([0, 0, 200, 146]);
+        window.1.push(second.clone());
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        for scale in [1, 2] {
+            let size = [200 * scale, 146 * scale];
+            let roots = ax.tree(target, [-800., 50., 400., 292.], size).unwrap();
+            let (rows, _) = element_table(&roots, target, size);
+            let buttons: Vec<_> = rows.iter().filter(|e| e.title.as_deref() == Some("Go")).collect();
+            assert_eq!(buttons.len(), 2);
+            assert_eq!((buttons[0].x, buttons[0].y), (0, 0));
+            assert_eq!((buttons[1].x, buttons[1].y), (0, 30 * i64::from(scale)));
+            ax.act(target, buttons[1], &AxAction::Press).unwrap();
+            assert_eq!(ax.src.acted.last().unwrap().1, second);
+        }
+    }
+
+    #[test]
     fn background_task_needs_a_registered_target_with_usable_controls() {
         use freefall_client_core::privacy::CaptureScope;
         use freefall_client_core::protocol::Mode;
@@ -143,6 +169,21 @@ mod tests {
             assert_eq!(submitted, hint.is_none());
             assert!(handles.posted.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn wayland_refuses_unverified_windows_and_padded_frames() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        bus.window_relative = true;
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        let region = [0., 0., 400., 300.];
+        assert!(ax.tree(target, region, [1280, 800]).is_err());
+        let root = obj(":1.5", "/org/a11y/atspi/accessible/root");
+        ax.src.nodes.get_mut(&root).unwrap().1.push(obj(":1.5", "/unknown"));
+        assert!(ax.tree(target, region, [400, 300]).is_err());
+        ax.src.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1 = vec![obj(":1.5", "/go"); 3000];
+        assert!(ax.tree(target, region, [400, 300]).is_err());
     }
 
     #[test]

@@ -23,15 +23,15 @@ pub fn role(name: &str) -> (&'static str, bool) {
     match name {
         "password text" => ("field", true),
         "push button" | "toggle button" | "button" => ("button", false),
-        "text" | "entry" | "editbar" => ("field", false),
+        "text" | "entry" | "editbar" | "search box" | "text box" => ("field", false),
         "terminal" => ("terminal", false), // not a text field for the focus floor: Return runs a command
         "link" => ("link", false),
-        "page tab" => ("tab", false),
+        "page tab" | "tab" => ("tab", false),
         "menu item" | "check menu item" | "radio menu item" => ("menuitem", false),
         "table cell" => ("cell", false),
         "list item" | "table row" | "tree item" => ("row", false),
-        "check box" => ("checkbox", false),
-        "radio button" => ("radio", false),
+        "check box" | "checkbox" | "switch" => ("checkbox", false),
+        "radio button" | "radio" => ("radio", false),
         "combo box" => ("combobox", false),
         "slider" | "spin button" => ("slider", false),
         "label" | "static" | "paragraph" | "heading" | "caption" => ("text", false),
@@ -147,7 +147,7 @@ pub struct NodeInfo {
     pub description: String,
     pub states: Vec<u32>,
     pub interfaces: Vec<String>,
-    /// Component.GetExtents in screen coordinates, when it has Component.
+    /// Component.GetExtents in the source coordinate system, when it has Component.
     pub extents: Option<[i32; 4]>,
 }
 
@@ -165,6 +165,10 @@ impl NodeInfo {
 /// The D-Bus side of AT-SPI. The walk calls `text` only for nodes that are
 /// not password text.
 pub trait Source {
+    /// Wayland exposes only window-relative positions for a shared window.
+    fn window_relative(&self) -> bool {
+        false
+    }
     /// Applications registered with the AT-SPI registry (their root objects).
     fn apps(&mut self) -> Result<Vec<ObjRef>, String>;
     /// Unix pid of the D-Bus connection that owns `bus`.
@@ -280,6 +284,8 @@ struct Walk<'a> {
     region: [f64; 4],
     frame: [u32; 2],
     nodes: usize,
+    windows: usize,
+    incomplete_windows: bool,
     listed: Vec<Listed>,
 }
 
@@ -298,15 +304,40 @@ impl Walk<'_> {
     }
 
     fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
+        // A large first window must not hide a second one from the
+        // ambiguity check, even if we hit the traversal budget.
         if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
+            self.incomplete_windows |= depth <= 1;
             return None;
         }
         self.nodes += 1;
-        let info = self.src.info(obj).ok()?;
+        let Ok(info) = self.src.info(obj) else {
+            self.incomplete_windows |= depth <= 1;
+            return None;
+        };
         // The application root has no SHOWING state; below it, hidden
         // subtrees (other tabs, closed menus) are skipped.
         if depth > 0 && !has_state(&info.states, state::SHOWING) {
             return None;
+        }
+        if depth == 1 && self.src.window_relative() {
+            // The portal may report physical pixels or omit its size.
+            // Scale from the logical top-level allocation instead.
+            self.windows += 1;
+            let [_, _, w, h] = info.extents.unwrap_or_default();
+            let [fw, fh] = self.frame.map(f64::from);
+            // Allow pixel rounding at fractional scale, but never stretch
+            // a window across a differently proportioned video buffer.
+            if w <= 0
+                || h <= 0
+                || fw == 0.
+                || fh == 0.
+                || (fw * f64::from(h) - fh * f64::from(w)).abs() > f64::from(w.max(h))
+            {
+                self.incomplete_windows = true;
+                return None;
+            }
+            self.region = [0., 0., w.into(), h.into()];
         }
         let secure = info.secure();
         let rect = info
@@ -356,7 +387,11 @@ impl Walk<'_> {
             rect,
             obj: obj.clone(),
         });
-        for child in self.src.children(obj).unwrap_or_default() {
+        let children = self.src.children(obj).unwrap_or_else(|_| {
+            self.incomplete_windows |= depth == 0;
+            Vec::new()
+        });
+        for child in children {
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
             }
@@ -378,7 +413,7 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
-    Ok(read_apps(src, target, probe, region, frame, &apps))
+    read_apps(src, target, probe, region, frame, &apps)
 }
 
 pub(crate) fn read_apps(
@@ -388,7 +423,7 @@ pub(crate) fn read_apps(
     region: [f64; 4],
     frame: [u32; 2],
     apps: &[ObjRef],
-) -> (Vec<AxNode>, Vec<Listed>) {
+) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
         src,
@@ -398,6 +433,8 @@ pub(crate) fn read_apps(
         region,
         frame,
         nodes: 0,
+        windows: 0,
+        incomplete_windows: false,
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
@@ -406,7 +443,10 @@ pub(crate) fn read_apps(
             roots.push(to_ax(&a, target));
         }
     }
-    (roots, w.listed)
+    if !apps.is_empty() && w.src.window_relative() && (w.windows != 1 || w.incomplete_windows) {
+        return Err("ambiguous target: share an app with a single visible window on Wayland".into());
+    }
+    Ok((roots, w.listed))
 }
 
 /// The listed object an element of the table refers to (same role, title,
@@ -630,6 +670,7 @@ pub mod tests {
     /// A scripted AT-SPI bus: two applications, one of them the target.
     #[derive(Default)]
     pub struct FakeBus {
+        pub window_relative: bool,
         pub pids: HashMap<String, u32>,
         pub nodes: HashMap<ObjRef, (NodeInfo, Vec<ObjRef>, Option<String>)>,
         pub text_reads: Vec<ObjRef>,
@@ -808,6 +849,9 @@ pub mod tests {
     }
 
     impl Source for FakeBus {
+        fn window_relative(&self) -> bool {
+            self.window_relative
+        }
         fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
             let root = "/org/a11y/atspi/accessible/root";
             let mut apps: Vec<ObjRef> = self
@@ -852,6 +896,45 @@ pub mod tests {
         fn start_time(&self, pid: u32) -> Option<u64> {
             self.0.get(&pid).copied()
         }
+    }
+
+    #[test]
+    fn gtk4_roles_preserve_labels_and_bounds_without_reading_passwords() {
+        let mut bus = FakeBus::fixture();
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        bus.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.role_name = "text box".into();
+        let cases = [
+            ("checkbox", "checkbox"),
+            ("radio", "radio"),
+            ("tab", "tab"),
+            ("search box", "field"),
+            ("text box", "field"),
+            ("switch", "checkbox"),
+        ];
+        for (i, (role, _)) in cases.iter().enumerate() {
+            let id = obj(":1.5", &format!("/gtk{i}"));
+            bus.add(
+                id.clone(),
+                role,
+                0,
+                role,
+                [110, 200 + 25 * i as i32, 100, 22],
+                vec![],
+                None,
+            );
+            bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.push(id);
+        }
+        let (roots, _) = read_tree(&mut bus, target, &probe, [100., 100., 400., 300.], [400, 300]).unwrap();
+        let (rows, _) = element_table(&roots, target, [400, 300]);
+        for (i, (name, role)) in cases.into_iter().enumerate() {
+            let row = rows.iter().find(|e| e.title.as_deref() == Some(name)).unwrap();
+            assert_eq!(row.role, role);
+            assert_eq!([row.x, row.y, row.w, row.h], [10, 100 + 25 * i as i64, 100, 22]);
+        }
+        assert!(rows.iter().any(|e| e.role == SECURE_ROLE && e.value.is_none()));
+        assert!(!bus.text_reads.contains(&obj(":1.5", "/pw")));
+        assert!(!format!("{rows:?}").contains("hunter2"));
     }
 
     #[test]

@@ -889,7 +889,7 @@ def test_a_closing_session_starts_no_next_task():
     async def body(s):
         hold = asyncio.Event()
         scripted(s, ["hold", "done"], log, hold)
-        await s.start(user=True, text="1. open Notes\n2. open Safari")
+        await s.start(user=True, text="1. open Notes\n2. summarize the invoices")
         await asyncio.sleep(0.05)
         s.closing = True  # close() is waiting for the provider warm-up
         hold.set()

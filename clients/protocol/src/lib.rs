@@ -496,7 +496,25 @@ pub struct AxQuery {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum TaskNotes {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl TaskNotes {
+    pub fn last_note(&self) -> Option<&str> {
+        match self {
+            Self::One(note) => Some(note),
+            Self::Many(notes) => notes.last().map(String::as_str),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<TaskNotes>,
     pub task_id: Value,
     pub state: String,
     pub title: String,

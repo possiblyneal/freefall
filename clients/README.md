@@ -62,6 +62,19 @@ twice, the run stops with an error instead of dropping the first one. For
 several tasks, put them in one `--text` as a numbered list, one task per line.
 Indent list entries under a task ending in a colon to keep them in its text.
 
+The client waits for the queued tasks to finish. A stopped item makes
+the run fail even when you ask it to keep going after a failure.
+For completed tasks, the client prints the planner’s final note as
+`answer` when it differs from what the task already said.
+
+### Dry runs and planner keys
+
+A dry run of local commands such as `scroll down` followed by `scroll up`
+needs no planner key. If any item requires a planner, the server checks
+for its key before starting the list.
+
+### Screen capture and input
+
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
 `--max-width N` (320 to 7680) sets another cap. Both orientations also stay
 within the server limit of 16 million pixels. A vision model on this
@@ -89,9 +102,14 @@ enable accessibility and restart the app. If it registered but the control
 list is empty, open the view you want and retry. In both cases Freefall
 stops before submitting the task.
 
+On Wayland, keep one window visible in the shared app. Freefall maps
+window-relative AT-SPI positions to the shared frame.
+
 **Pressing a button** uses its listed action. For Chromium controls,
 Freefall tries `doDefault` only when no more specific press action is
-available.
+available. Linux waits at least 300 ms between accessibility
+presses on the same listed button so GTK can finish the previous
+activation. You can still stop the run during that wait.
 
 **Typing** with `type #8 "hello"` runs the offline safety check and
 writes to field 8 only while the same list still applies. Check the number

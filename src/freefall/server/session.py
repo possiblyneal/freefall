@@ -782,11 +782,8 @@ class Session:
         # own key screen. Report the variable name, never its value.
         startup = {}
         if platform in ("windows", "linux"):
-            load_task_modules()  # MissingKey
-            try:
-                self.require_key(self.cfg.provider)
-            except MissingKey as exc:
-                startup["missing_key_env"] = exc.env
+            if missing := self.missing_key(self.cfg.provider):
+                startup["missing_key_env"] = missing[1]
         await self.emit(
             "session.created",
             **startup,
@@ -1420,6 +1417,10 @@ class Session:
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
                 data = self.describe(t)
+                if self.platform in ("linux", "windows"):
+                    # The CLI prints final notes. A note can repeat a typed
+                    # value without including the original type command.
+                    data["notes"] = [scrub_typed(note) for note in data["notes"]]
                 if routine and data["state"] == "done":
                     # Always sent, even when "done" already went out without it.
                     data["routine"] = candidate.payload()
@@ -1598,8 +1599,8 @@ class Session:
         if self.turn_busy():
             raise ValueError("busy, stop the active task first")
 
-    def require_key(self, spec):
-        """Raise MissingKey when `spec` needs an API key that is not set."""
+    def missing_key(self, spec) -> tuple[str, str] | None:
+        """Check credentials without importing the task path before session.created."""
         from ..cli import _key_vendor
 
         vendor = _key_vendor(spec)
@@ -1613,7 +1614,12 @@ class Session:
             )
         if vendor is not None and self.cfg.api_key(vendor) is None:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
-            raise MissingKey(vendor, envs[0], self.platform)
+            return vendor, envs[0]
+        return None
+
+    def require_key(self, spec):
+        if missing := self.missing_key(spec):
+            raise MissingKey(*missing, self.platform)
 
     def planning_brain(self, provider=None, decider=None, *, replay=False):
         """The brain for a planned task, or for a saved routine (`replay`:
@@ -1673,19 +1679,7 @@ class Session:
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
         if routine is None and key is None and provider is None:
-            # Browser shortcuts need the app input goes to: the target, else
-            # the app the client reports in front (None when it does not say).
-            front = self.state.get("frontmost_app")
-            app = self.target_app or (front if isinstance(front, str) else None)
-            intent = instant.match(
-                text,
-                last_scroll=self.last_scroll,
-                now=self.clock.now(),
-                platform=self.platform,
-                app=app,
-                # Only the Mac client opens a "~/" path.
-                home=Path.home() if resolve_platform(self.platform) == "macos" else None,
-            )
+            intent = self.instant_request(text)
             if intent is None and (name := instant.button_name(text)) is not None:
                 # "press Save": the one control of that name, else the planner as before.
                 intent = self.named_press(name)
@@ -1719,6 +1713,34 @@ class Session:
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
+    def instant_request(self, text, *, pending_scroll=False):
+        # Browser shortcuts need the app input goes to: the target, else
+        # the app the client reports in front (None when it does not say).
+        front = self.state.get("frontmost_app")
+        app = self.target_app or (front if isinstance(front, str) else None)
+        return instant.match(
+            text,
+            last_scroll=self.last_scroll,
+            pending_scroll=pending_scroll,
+            now=self.clock.now(),
+            platform=self.platform,
+            app=app,
+            # Only the Mac client opens a "~/" path.
+            home=Path.home() if resolve_platform(self.platform) == "macos" else None,
+        )
+
+    def local_previews(self, items):
+        """Preflight the whole list before creating tasks or sending any commands."""
+        previews = []
+        pending_scroll = False
+        for text in items:
+            intent = self.instant_request(text, pending_scroll=pending_scroll)
+            if intent is None or routines.match(self.routines, text):
+                return []
+            pending_scroll |= intent.kind in ("scroll", "repeat")
+            previews.append(intent)
+        return previews
+
     async def start_list(self, listed, mode=None, provider=None, decider=None, user=False, typed=False):
         """A task list (tasks/queue.py): every task goes into the task list
         at once (queued, so the app and MCP show them), the first one starts
@@ -1726,7 +1748,14 @@ class Session:
         reach the caller), and `run_list` starts each next one after the one
         before ended. Returns the first task, with `list`: every task id."""
         self.validate_mode(mode or self.mode)
-        self.require_key(provider or self.cfg.provider)
+        previews = (
+            self.local_previews(listed.items) if user and provider is None and (mode or self.mode) == "dry-run" else []
+        )
+        if not previews:
+            self.require_key(provider or self.cfg.provider)
+        for intent in previews:
+            if intent.kind == "type":
+                remember_typed(intent.text)
         entries = [(self.tasks.add(text).id, mode, provider, decider, user) for text in listed.items]
         ids = [e[0] for e in entries]
         if user:
@@ -1734,7 +1763,10 @@ class Session:
         if typed:
             self.typed_tasks.update(ids)
         try:
-            first = await self.start(listed.items[0], mode, provider, decider, key=ids[0], user=user)
+            if previews:
+                first = self.start_instant(listed.items[0], previews[0], "dry-run", decider, user, key=ids[0])
+            else:
+                first = await self.start(listed.items[0], mode, provider, decider, key=ids[0], user=user)
         except Exception:
             for tid in ids:
                 self.tasks.done(tid)
@@ -1742,7 +1774,7 @@ class Session:
             await self.publish_tasks()
             raise
         self.list = (listed, entries)
-        self.list_job = asyncio.create_task(self.run_list())
+        self.list_job = asyncio.create_task(self.run_list(previews))
         return {**first, "list": ids}
 
     def plain_request(self, text, provider=None):
@@ -1811,7 +1843,7 @@ class Session:
             return "stopped" if self.stopping or self.closing or status == "stopped" else "failed"
         return "done"
 
-    async def run_list(self):
+    async def run_list(self, previews=()):
         """Run the tasks of `self.list` one after another. The first one is
         already running as `job`. The list may grow while it runs
         (queue_next); it is closed (`self.list = None`) the moment its last
@@ -1830,7 +1862,15 @@ class Session:
                 earlier = {e[0] for e in entries[:i]}
                 carry = self.last_planned[1] if self.last_planned and self.last_planned[0] in earlier else None
                 try:
-                    await self.start(t.title, mode, provider, decider, key=tid, user=user, carry=carry)
+                    if i < len(previews):
+                        intent = previews[i]
+                        if intent.kind == "repeat":
+                            intent = self.instant_request(t.title)
+                            if intent is None:
+                                raise instant.InstantError("No recent scroll to repeat.")
+                        self.start_instant(t.title, intent, "dry-run", decider, user, key=tid)
+                    else:
+                        await self.start(t.title, mode, provider, decider, key=tid, user=user, carry=carry)
                 except Exception as exc:
                     # Refused as it started (a missing key, drive consent, a
                     # scripted planner outside dry-run): reported like a
@@ -1840,10 +1880,20 @@ class Session:
                     self.tasks.done(tid)
                     self.stopped.add(tid)
                     log(f"task {tid} refused at start: {message}")
-                    await self.emit("error", code="task", message=message)
+                    async with asyncio.timeout(self.cfg.max_seconds):
+                        await self.emit("error", code="task", message=message)
                     return "failed"
-            if self.job is not None:
-                await asyncio.wait([self.job])  # a stop cancels the job; it ends this list too (stop())
+            job = self.job
+            if job is not None:
+                await asyncio.wait([job])  # a stop cancels the job; it ends this list too (stop())
+                # A normal failure has a reported outcome. An uncaught error
+                # (for example, losing the connection while reporting it)
+                # cannot safely continue even when keep-going was requested.
+                if job.cancelled() or job.exception() is not None:
+                    if self.current == tid:
+                        self.current = None
+                    self.end_list_tasks(entries[i:])
+                    return "stopped"
             return self.list_status(tid)
 
         try:
@@ -1876,9 +1926,13 @@ class Session:
                 self.tasks.note(f"Not started: {ended.why or 'the list ended'}", tid)
                 self.tasks.done(tid)
                 self.stopped.add(tid)
-        if ended.not_run and ended.why != "stopped":
-            await self.emit("error", code="task_list", message=message[:300])
-        await self.publish_tasks()
+        # Local outcomes are final. A stalled client must not keep the list
+        # job alive when it cannot receive the final report either.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(self.cfg.max_seconds):
+                if ended.not_run and ended.why != "stopped":
+                    await self.emit("error", code="task_list", message=message[:300])
+                await self.publish_tasks()
 
     def end_list_tasks(self, entries):
         """A stopped list: every task of it that has not ended ends now, as
@@ -1974,8 +2028,9 @@ class Session:
         self.tasks.done(t.id)
         self.current = None
         with suppress(Exception):  # a disconnected client must not mask cancellation
-            await self.label("Listening")
-            await self.publish_tasks()
+            async with asyncio.timeout(self.cfg.max_seconds):
+                await self.label("Listening")
+                await self.publish_tasks()
 
     def _log_task_start(self, task_id: int, **fields: str) -> None:
         # Write inside the job so a full disk stops the task through its
@@ -2087,13 +2142,13 @@ class Session:
             log(f"task {t.id} refused: {code}")
             await self.emit("error", code=code, message=str(exc))
         except Exception as exc:
-            await self.task_crashed(t, exc)
+            await self.emit("error", code="task", message=self.record_crash(t, exc))
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
 
-    async def task_crashed(self, t, exc: Exception) -> None:
+    def record_crash(self, t, exc: Exception) -> str:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
         message = f"Task failed: {error_text(exc)}"[:300]
         if timed_out(type(exc).__name__):  # httpx ReadTimeout, ConnectTimeout... (public #1225)
@@ -2101,7 +2156,7 @@ class Session:
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
         log(f"task {t.id} failed: {message}")
-        await self.emit("error", code="task", message=message)
+        return message
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
@@ -2439,10 +2494,10 @@ class Session:
             raise instant.TableChanged(intent.text)
         self._named_event("pressed", **seen)
 
-    def start_instant(self, text, intent, mode=None, decider=None, user=False):
+    def start_instant(self, text, intent, mode=None, decider=None, user=False, *, key=None):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
-        t = self.tasks.add(text, activate=True)
+        t = self.tasks.activate(key) if key is not None else self.tasks.add(text, activate=True)
         if user:
             self.user_tasks.add(t.id)
         self.stopped.discard(t.id)
@@ -2473,35 +2528,51 @@ class Session:
         from ..open_sites import site_for
         from .dispatch import error_code
 
+        announced = False
+        failure = None
         b = None
         status = "stopped"
         handoff = None  # the planner brain an instant open that found no app goes on with
         not_front = None  # why an opened app is not shown in front
         try:
             self._log_task_start(t.id, instant=intent.kind)
-            async with asyncio.timeout(self.cfg.max_seconds):
-                linux = resolve_platform(self.platform) == "linux"
-                if linux and self.mode == "background" and intent.kind in ("scroll", "repeat", "press", "click"):
-                    raise instant.InstantError(
-                        "Linux Background can only use listed controls. Name a button to press, "
-                        "or perform this step manually. Drive requires a client with a consent flow."
-                    )
-                await self.fresh(allow_held=True)
-                linux_type = intent.kind == "type" and linux
-                b = self.brain(decider=decider, model=NoModel(), offline=linux_type)
-                # Frames held by the app: the newest is from before the hold.
-                if (why := await b._wait_frames()) is not None:
-                    raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
-                frame = self.ring.newest() or await self.ring.wait_first()
-                if frame is None:
-                    raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                if linux_type and self.mode == "background" and intent.element is None:
-                    # A focus hint is for the planner. It cannot identify the
-                    # destination of a background write on its own.
-                    raise instant.InstantError('Linux Background needs a listed text field. Use type #N "text".')
-                point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
-                lines = instant.plan(intent, frame.width, frame.height, point)
+            deadline = asyncio.get_running_loop().time() + self.cfg.max_seconds
+            try:
+                async with asyncio.timeout_at(deadline):
+                    linux = resolve_platform(self.platform) == "linux"
+                    if linux and self.mode == "background" and intent.kind in ("scroll", "repeat", "press", "click"):
+                        raise instant.InstantError(
+                            "Linux Background can only use listed controls. Name a button to press, "
+                            "or perform this step manually. Drive requires a client with a consent flow."
+                        )
+                    await self.fresh(allow_held=True)
+                    linux_type = intent.kind == "type" and linux
+                    b = self.brain(decider=decider, model=NoModel(), offline=linux_type)
+                    # Frames held by the app: the newest is from before the hold.
+                    if (why := await b._wait_frames()) is not None:
+                        raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
+                    frame = self.ring.newest() or await self.ring.wait_first()
+                    if frame is None:
+                        raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
+                    if linux_type and self.mode == "background" and intent.element is None:
+                        # A focus hint is for the planner. It cannot identify the
+                        # destination of a background write on its own.
+                        raise instant.InstantError('Linux Background needs a listed text field. Use type #N "text".')
+                    point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
+                    lines = instant.plan(intent, frame.width, frame.height, point)
+            except Exception:
+                # Even if planning exhausted the deadline, show queued siblings
+                # before the first terminal update. Bound delivery separately.
+                if self.list is not None:
+                    async with asyncio.timeout(self.cfg.max_seconds):
+                        await self.publish_tasks()
+                        announced = True
+                raise
+            async with asyncio.timeout_at(deadline):
+                # Keep the planned frame across publication so raw can reject
+                # a crop that moved while the client received the update.
                 await self.publish_tasks()
+                announced = True
                 opens_app = intent.kind == "open" and self.plain_name(intent) and not b.cfg.dry_run
                 # Background: the whole task is opening the app, so its one
                 # line brings it forward (`activate`, docs/PROTOCOL.md).
@@ -2589,7 +2660,10 @@ class Session:
                     # real-011 / real-030: the site's open was acknowledged and
                     # the task ended at once, before the browser showed it.
                     not_front = await self.site_in_front(b, site)
-            self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
+            # The CLI already reports commands with safe previews. Raw
+            # receipts include private arguments and are not planner answers.
+            if self.platform not in ("linux", "windows"):
+                self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if handoff is not None:
                 status = "planner"
                 self.tasks.note(f"instant open found no app named {quote(intent.text)}: planning it", t.id)
@@ -2602,14 +2676,14 @@ class Session:
                     else "."
                 )
                 self.tasks.note(why, t.id)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” is not done: {why}"[:300])
+                failure = ("instant", f"“{t.title[:80]}” is not done: {why}"[:300])
             elif ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
                 why = (self.TYPE_NOT_SEEN if unverified else self.SCROLL_NOT_SEEN)[status]
                 self.tasks.note(why, t.id)
                 log(f"task {t.id} stopped: {why}")
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+                failure = ("instant", f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:
                 self.stopped.add(t.id)
                 why = (
@@ -2637,41 +2711,48 @@ class Session:
                         else self.open_not_found_hint(intent)
                     )
                 why = hint or self.INSTANT_ERRORS.get(code, why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                failure = ("instant", f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
         except AgentActing as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             log(f"task {t.id} refused: {acting_code(exc)}")
-            await self.emit("error", code=acting_code(exc), message=str(exc))
+            failure = (acting_code(exc), str(exc))
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             log(f"task {t.id} stopped: Instant command could not begin")
-            await self.emit("error", code="instant", message=str(exc))
+            failure = ("instant", str(exc))
         except TimeoutError:
             status = "timeout"
             message = "Task exceeded its time limit"
             self.record_stop(t.id, message)
-            await self.emit("error", code="timeout", message=message)
+            failure = ("timeout", message)
         except asyncio.CancelledError:
             await self._cancelled_job(t)
             raise
         except Exception as exc:
             status = "error"
-            await self.task_crashed(t, exc)
+            failure = ("task", self.record_crash(t, exc))
         finally:
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
+        if not announced and self.list is not None:
+            # If the initial update failed, the CLI may see a terminal task
+            # before its siblings. Never run unseen work after that disconnect.
+            self.ends[t.id] = "stopped"
         if handoff is not None:
             # The same task goes on, planned (instant_fallback); plan() ends it.
             await self.plan(handoff, t, logged=True)
             return
         self.tasks.done(t.id)
         self.current = None
-        await self.publish_tasks()
-        await self.label("Listening")
+        async with asyncio.timeout(self.cfg.max_seconds):
+            if failure:
+                await self.emit("error", code=failure[0], message=failure[1])
+            await self.publish_tasks()
+            await self.label("Listening")
 
     def _log_instant(self, kind, status, timings):
         # Omit arguments, client errors and the placeholder model timestamps from raw().

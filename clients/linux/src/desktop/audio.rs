@@ -259,6 +259,7 @@ mod tests {
         drop(tx);
         assert_eq!(rx.into_iter().map(|v| v.len()).collect::<Vec<_>>(), [1920, 6]);
         assert_eq!(level(&[0; 20]), 0.);
+        assert_eq!(level(&[0, 0, 255]), 0.);
         assert_eq!(level(&i16::MIN.to_le_bytes()), 1.);
         assert!((level(&3277i16.to_le_bytes()) - 0.6).abs() < 0.001);
     }

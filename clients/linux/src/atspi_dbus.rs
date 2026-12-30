@@ -24,6 +24,7 @@ const EDITABLE: &str = "org.a11y.atspi.EditableText";
 const ACTION: &str = "org.a11y.atspi.Action";
 /// ATSPI_COORD_TYPE_SCREEN.
 const COORD_SCREEN: u32 = 0;
+const COORD_WINDOW: u32 = 1;
 /// A busy application must not stall the client.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -58,12 +59,16 @@ fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, Strin
 
 pub struct DbusSource {
     conn: Connection,
+    coordinates: u32,
 }
 
 impl DbusSource {
     #[cfg(test)]
     pub(crate) fn fixture(conn: Connection) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            coordinates: COORD_SCREEN,
+        }
     }
 
     /// Connect to the accessibility bus (its address comes from the session
@@ -109,7 +114,11 @@ impl DbusSource {
             .deserialize()
             .map_err(e)?;
         let conn = crate::bus::connect(Builder::address(address.as_str()).map_err(e)?, timeout).map_err(e)?;
-        Ok(DbusSource { conn })
+        let coordinates = match crate::display::detect(&|key| std::env::var(key).ok()) {
+            crate::display::DisplayServer::Wayland => COORD_WINDOW,
+            _ => COORD_SCREEN,
+        };
+        Ok(DbusSource { conn, coordinates })
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -150,6 +159,10 @@ impl DbusSource {
 }
 
 impl Source for DbusSource {
+    fn window_relative(&self) -> bool {
+        self.coordinates == COORD_WINDOW
+    }
+
     fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
         let kids: Vec<(String, OwnedObjectPath)> = self.call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", &())?;
         Ok(kids
@@ -176,7 +189,7 @@ impl Source for DbusSource {
         let (b, p) = (o.bus.as_str(), o.path.as_str());
         let interfaces: Vec<String> = self.call(b, p, ACCESSIBLE, "GetInterfaces", &())?;
         let extents = if interfaces.iter().any(|i| i == COMPONENT) {
-            self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+            self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(self.coordinates,))
                 .ok()
                 .map(|(x, y, w, h)| [x, y, w, h])
         } else {
@@ -211,7 +224,9 @@ impl Source for DbusSource {
     fn do_action(&mut self, o: &ObjRef, preferred: &[&str]) -> Result<(), String> {
         // The count and one name at a time, never GetActions: Ubuntu 22.04's
         // at-spi2-atk aborts the application on it (press_action_index).
-        let count: i32 = self.prop(&o.bus, &o.path, ACTION, "NActions")?;
+        let count: i32 = self
+            .prop(&o.bus, &o.path, ACTION, "NActions")
+            .map_err(|err| format!("cannot read press actions for this element: {err}"))?;
         if count <= 0 {
             return Err("bad_command: the element has no action".into());
         }
@@ -371,7 +386,7 @@ mod tests {
         let conn = crate::bus::connect(bus.connection(), CALL_TIMEOUT).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(DbusSource { conn }.insert_text(&field, "silent"));
+            let _ = tx.send(DbusSource::fixture(conn).insert_text(&field, "silent"));
         });
         let result = rx.recv_timeout(Duration::from_secs(6)).expect("InsertText stalled");
         assert!(result.unwrap_err().contains("could not confirm"));
@@ -391,7 +406,7 @@ mod tests {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
         };
-        let mut src = DbusSource { conn: bus.connect() };
+        let mut src = DbusSource::fixture(bus.connect());
         assert_eq!(src.insert_text(&field, "supported"), Ok(()));
         assert!(
             src.insert_text(&field, "noop")
@@ -681,7 +696,10 @@ mod privacy_tests {
         server
             .at("/field", node(None, (1 << state::FOCUSED) | (1 << state::SHOWING), 40))
             .unwrap();
-        let mut source = DbusSource { conn: bus.connect() };
+        let mut source = DbusSource {
+            conn: bus.connect(),
+            coordinates: COORD_WINDOW,
+        };
         let pid = std::process::id();
         let window = [10., 20., 80., 60.];
         assert!(source.password_fields(pid, window, &[]).is_err());

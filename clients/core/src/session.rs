@@ -235,6 +235,10 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+fn near(e: &AxElement, [x, y, w, h]: [i64; 4]) -> bool {
+    e.x.abs_diff(x) <= 1 && e.y.abs_diff(y) <= 1 && e.w.abs_diff(w) <= 1 && e.h.abs_diff(h) <= 1
+}
+
 /// Both positions must identify the same single row in both snapshots.
 /// A field halfway between two previous fields could be either one.
 fn unique_target<'a>(
@@ -242,9 +246,6 @@ fn unique_target<'a>(
     now: &'a privacy::ActionTable,
     requested: &AxElement,
 ) -> Option<&'a AxElement> {
-    let near = |e: &AxElement, [x, y, w, h]: [i64; 4]| {
-        e.x.abs_diff(x) <= 1 && e.y.abs_diff(y) <= 1 && e.w.abs_diff(w) <= 1 && e.h.abs_diff(h) <= 1
-    };
     let same = |e: &AxElement| {
         e.role == requested.role
             && e.title == requested.title
@@ -327,6 +328,8 @@ pub struct Client<T: Transport> {
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
     wake: Option<Instant>,
+    // GTK coalesces activations of the same button during its animation.
+    button_presses: Vec<(AxElement, Instant)>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     opened_app: Option<String>,
@@ -406,6 +409,7 @@ impl<T: Transport> Client<T> {
             background_actions: 0,
             queue: VecDeque::new(),
             wake: None,
+            button_presses: Vec::new(),
             finished: Vec::new(),
             opened_app: None,
             open_task: None,
@@ -1059,6 +1063,27 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            if let Some(reference) = &c.element
+                && let Ok(Line::PressElement { n }) = lines::parse(&c.line)
+                && n == reference.n
+                && let Some((_, table)) = self.tables.iter().find(|(id, _)| *id == reference.table)
+                && let Some(button) = table.elements.iter().find(|e| e.n == Some(n))
+            {
+                let now = Instant::now();
+                self.button_presses.retain(|(_, until)| *until > now);
+                // A refreshed table can renumber the same button.
+                self.wake = self.button_presses.iter().find_map(|(prev, until)| {
+                    (prev.role == button.role
+                        && prev.title == button.title
+                        && prev.label == button.label
+                        && prev.id == button.id
+                        && near(prev, [button.x, button.y, button.w, button.h]))
+                    .then_some(*until)
+                });
+                if self.wake.is_some() {
+                    break;
+                }
+            }
             let result = self.execute(&c);
             if !result.ok && self.interactive && self.cfg.mode == Mode::Drive {
                 self.release_input();
@@ -1477,6 +1502,10 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": via, "element": read_back }));
         }
         let via = self.b.ax.act(target, current, &action)?;
+        if self.cfg.platform.as_deref() == Some("linux") && action == AxAction::Press && current.role == "button" {
+            self.button_presses
+                .push((current.clone(), Instant::now() + Duration::from_millis(300)));
+        }
         self.secure_focus = secure;
         self.record_action();
         Ok(json!({ "via": via, "element": read_back }))

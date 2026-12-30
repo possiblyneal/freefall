@@ -962,3 +962,195 @@ def test_open_my_projects_folder_runs_without_the_planner(monkeypatch, mac_home,
 
     asyncio.run(run())
     assert net.calls == []
+
+
+def test_keyless_preview_runs_only_a_wholly_local_list(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    net = NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("dry-run") as (ws, session):
+            await send(ws, "input.text.append", text="1. scroll down\n2. scroll up")
+            for title, delta in [("scroll down", 360), ("scroll up", -360)]:
+                command = (await until(ws, "computer.commands"))["cmds"][0]
+                assert command["line"] == f"scroll 64 48 0 {delta}" and command["mode"] == "dry-run"
+                await ack(ws, command)
+                await until(ws, "task.updated", title=title, state="done")
+            await asyncio.wait_for(session.list_job, 1)
+            assert len(session.tasks.list()) == 2
+        for mode, last in [("dry-run", "summarize the invoices"), ("background", "scroll up")]:
+            async with client(mode) as (ws, session):
+                await send(ws, "input.text.append", text=f"1. scroll down\n2. {last}")
+                await until(ws, "error", code="missing_key")
+                assert session.tasks.list() == []
+                assert session.sent_cmd_id is None
+
+    asyncio.run(run())
+    assert net.calls == []
+
+
+@pytest.mark.parametrize("followup", ["another page", "again"])
+def test_local_list_repeats_the_preceding_scroll(monkeypatch, followup):
+    as_brain_host(monkeypatch, "linux")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    net = NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("dry-run", platform="linux") as (ws, session):
+            await send(ws, "input.text.append", text=f"1. scroll up\n2. {followup}")
+            for title in ("scroll up", followup):
+                command = (await until(ws, "computer.commands"))["cmds"][0]
+                assert command["line"] == "scroll 64 48 0 -360"
+                await ack(ws, command)
+                await until(ws, "task.updated", title=title, state="done")
+            await asyncio.wait_for(session.list_job, 1)
+
+    asyncio.run(run())
+    assert net.calls == []
+
+
+@pytest.mark.parametrize("planning_timeout", [False, True])
+def test_failed_first_preview_announces_the_queue_before_stopping(monkeypatch, planning_timeout):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, session):
+            if planning_timeout:
+                session.cfg.max_seconds = 0.2
+                fresh = session.fresh
+
+                async def wait_for_screen(**kwargs):
+                    monkeypatch.setattr(session, "fresh", fresh)
+                    await asyncio.Event().wait()
+
+                monkeypatch.setattr(session, "fresh", wait_for_screen)
+            # A click without a pointer fails during planning, before any command.
+            await send(ws, "input.text.append", text="1. click\n2. scroll up\nkeep going if one fails")
+            for title, state in [("click", "active"), ("scroll up", "queued"), ("click", "stopped")]:
+                update = await until(ws, "task.updated")
+                assert (update["title"], update["state"]) == (title, state)
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"].startswith("scroll ")
+            await ack(ws, cmd)
+            await until(ws, "task.updated", title="scroll up", state="done")
+            await asyncio.wait_for(session.list_job, 1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_instant_deadline_includes_the_first_task_update(monkeypatch, listed):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, session):
+            session.cfg.max_seconds = 0.1
+            publish = session.publish_tasks
+
+            async def stall_first_update():
+                monkeypatch.setattr(session, "publish_tasks", publish)
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(session, "publish_tasks", stall_first_update)
+            text = "1. scroll down\n2. scroll up\nkeep going if one fails" if listed else "scroll down"
+            await send(ws, "input.text.append", text=text)
+            await until(ws, "error", code="timeout")
+            await until(ws, "task.updated", state="stopped")
+            if listed:
+                await asyncio.wait_for(session.list_job, 2)
+                assert session.tasks.notes(session.tasks.list()[-1].id)[-1].startswith("Not started")
+            assert session.sent_cmd_id is None
+
+    asyncio.run(run())
+
+
+def test_linux_preview_does_not_publish_open_receipts_as_notes(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, _):
+            await send(ws, "input.text.append", text="open https://example.org/private")
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, cmd)
+            done = await until(ws, "task.updated", state="done")
+            assert not done["notes"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "cancel", "stall", "stall_updates", "crash", "cancel_update"])
+def test_unhandled_job_error_stops_the_list_before_any_more_commands(monkeypatch, failure):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, session):
+            session.cfg.max_seconds = 0.1
+            emit = session.emit
+            entered = asyncio.Event()
+
+            async def broken_send(kind, **data):
+                if kind == "task.updated" and (not entered.is_set() or failure == "stall_updates"):
+                    entered.set()
+                    if failure == "crash":
+                        raise OSError("queue announcement failed")
+                    if failure == "cancel_update":
+                        raise asyncio.CancelledError
+                    await asyncio.Event().wait()
+                if failure == "cancel_update":
+                    await asyncio.Event().wait()
+                if kind == "error":
+                    if failure == "cancel":
+                        raise asyncio.CancelledError
+                    if failure in ("stall", "crash"):
+                        await asyncio.Event().wait()
+                    if failure == "disconnect":
+                        raise ConnectionError("cannot report timeout")
+                await emit(kind, **data)
+
+            monkeypatch.setattr(session, "emit", broken_send)
+            await send(ws, "input.text.append", text="1. scroll down\n2. scroll up\nkeep going if one fails")
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(session.list_job, 2)
+            assert session.sent_cmd_id is None
+            assert session.current is None
+            assert [session.describe(t)["state"] for t in session.tasks.list()] == ["stopped", "stopped"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stall", [True, False])
+def test_refused_repeat_needs_a_delivered_error_to_keep_going(monkeypatch, stall):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, session):
+            session.cfg.max_seconds = 0.2
+            emit = session.emit
+            refused = asyncio.Event()
+            commands = []
+
+            async def send_report(kind, **data):
+                if kind == "computer.commands":
+                    commands.extend(data["cmds"])
+                if kind == "error" and data.get("code") == "task":
+                    refused.set()
+                    if stall:
+                        await asyncio.Event().wait()
+                await emit(kind, **data)
+
+            monkeypatch.setattr(session, "emit", send_report)
+            text = "1. scroll down\n2. again\n3. scroll up\nkeep going if one fails"
+            await send(ws, "input.text.append", text=text)
+            command = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, command, ok=False, error="rejected")
+            await asyncio.wait_for(refused.wait(), 2)
+            if not stall:
+                final = (await until(ws, "computer.commands"))["cmds"][0]
+                assert final["line"] == "scroll 64 48 0 -360"
+                await ack(ws, final)
+            await asyncio.wait_for(session.list_job, 2)
+            assert len(commands) == (1 if stall else 2)
+            states = [session.describe(t)["state"] for t in session.tasks.list()]
+            assert states == ["stopped", "stopped", "stopped" if stall else "done"]
+
+    asyncio.run(run())
