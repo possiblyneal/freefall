@@ -4,7 +4,7 @@ The Plasma session requires the matching [KWin safety plugin](kwin/README.md)
 and [PipeWire client](VOICE.md). The guard accepts only the system
 executable at `/usr/bin/freefall-linux` when built with prefix `/usr`.
 
-1. Package maintainers can stage both files together. Follow the KWin
+1. Package maintainers can stage the plugin, rule and client together. Follow the KWin
    build instructions with the system prefix. From the repository root
    run `DESTDIR="$PWD/tmp/stage" clients/linux/packaging/install-desktop.sh --stage-system`
    with the same staging directory as the plugin. Build both from
@@ -18,13 +18,26 @@ executable at `/usr/bin/freefall-linux` when built with prefix `/usr`.
    links the system client and adds Freefall to the application launcher.
    Rerun after updating the system pair. The AppImage remains separate.
 
+For Drive, follow the [KWin instructions](kwin/README.md#keep-stop-visible-without-taking-focus)
+to import the [Freefall Controls rule](kwin/freefall-controls.kwinrule).
+The plugin package provides it in `/usr/share/freefall`. The rule keeps
+Stop visible and leaves keyboard focus with the target. It applies only
+to the Freefall app ID and the exact title **Freefall Controls**.
+Freefall never enables the rule automatically.
+
+On Debian 13, a privileged KWin process can prevent identity verification.
+Some Qt apps also report local coordinates where the guard needs screen
+coordinates. Sharing can remain paused or unavailable in these cases.
+Keep the checks enabled.
+
 Use the Rust and PipeWire build dependencies in the
 [client guide](../README.md), Python with venv, `python3-gi`,
 `libsecret-tools`, a Secret Service provider, `pulseaudio-utils` for
 device selection, and the KDE desktop portal. Debian's
 `python3-pyside6.qtwidgets` and `python3-pyside6.qtnetwork` are preferred
-for Plasma theme integration. Otherwise the installer uses the pinned
-Qt bindings in the desktop extra.
+for Plasma theme integration. Include `qt6-svg-plugins` for Breeze icons.
+If the system Python cannot load the Qt bindings, the installer uses
+the pinned bindings in the desktop extra.
 
 Open Freefall from the launcher or tray. A second launch opens the same
 command box. Escape hides the box. It leaves the session running. Return

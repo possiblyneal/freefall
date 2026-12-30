@@ -28,7 +28,19 @@ The module goes in the Qt plugin directory under kwin/plugins. Its plugin
 ID is freefall_guard. Enable it through KWin's plugin manager after installing
 the matching package. Rebuild it when KWin changes ABI. To roll back, end
 the session, revoke the portal grant, unload the plugin and restore the
-previous package.
+previous package. After updating the plugin and client together, log out
+of Plasma and back in. Reloading a plugin can leave the old code mapped.
+
+## Keep Stop visible without taking focus
+
+In System Settings, open **Window Management → Window Rules**. Import
+[freefall-controls.kwinrule](freefall-controls.kwinrule) from the package
+(`/usr/share/freefall` with the example prefix) and apply the
+changes. Restart the desktop app. The rule keeps the controls above other
+windows and prevents them from taking keyboard focus. It matches only
+the exact class `ai.freefall.app` and title `Freefall Controls`. Remove
+the rule from Window Rules to undo it. Without the rule, an obscured Stop
+control blocks input and a change of focus cancels approval.
 
 ## Sharing and interruption
 

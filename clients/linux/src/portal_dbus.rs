@@ -5,6 +5,9 @@
 //! Requires KWin guard evidence, a KDE portal and the `pipewire` feature.
 //! Exercised only with isolated fixtures.
 
+// The desktop worker reserves stdout for newline-delimited JSON.
+#![deny(clippy::print_stdout)]
+
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,7 +187,7 @@ impl Portal {
             };
             // The portal may show its picker (always without a saved choice,
             // and when the desktop refuses one): say so before waiting on it.
-            println!(
+            eprintln!(
                 "{}",
                 portal::picker_line(private, remote, token.is_some(), portal::PICKER_TIMEOUT)
             );
@@ -194,7 +197,7 @@ impl Portal {
         if let (true, Some(s)) = (restored, store)
             && let Some(line) = restore::restored_line(key, s)
         {
-            println!("{line}");
+            eprintln!("{line}");
         }
         Ok(session)
     }

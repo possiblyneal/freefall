@@ -86,11 +86,24 @@ def test_partial_is_never_actionable(panel):
     assert view.text.text() == "No connection" and not view.insert_button.isVisible()
 
 
-def test_overlay_has_guard_identity_and_never_takes_focus(panel):
+def test_overlay_requests_no_focus_and_matches_scoped_kwin_rule(panel):
+    from configparser import ConfigParser
+    from pathlib import Path
+
     view, sent = panel
     assert view.activity.windowTitle() == "Freefall Controls"
     assert view.activity.windowFlags() & Qt.WindowDoesNotAcceptFocus
     assert view.activity.testAttribute(Qt.WA_ShowWithoutActivating)
+    linux = Path(__file__).resolve().parents[2] / "clients/linux"
+    config = ConfigParser()
+    config.read(linux / "kwin/freefall-controls.kwinrule")
+    assert config.sections() == ["Freefall Controls"]
+    rule = config["Freefall Controls"]
+    assert rule["title"] == view.activity.windowTitle() and rule["title"] != view.windowTitle()
+    assert rule["wmclass"] == "ai.freefall.app"
+    assert rule["titlematch"] == rule["wmclassmatch"] == "1"  # Exact match
+    assert rule["aboverule"] == rule["acceptfocusrule"] == "2"  # Force
+    assert rule.getboolean("above") and not rule.getboolean("acceptfocus")
 
 
 def test_local_voice_and_reconnect(panel):
