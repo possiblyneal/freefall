@@ -441,6 +441,142 @@ def test_private_background_discloses_accessibility_only(prefs):
     assert "no screen pixels" not in prefs.consent_summary()
 
 
+def test_cancel_during_login_status_ignores_late_success(prefs, monkeypatch, tmp_path):
+    from freefall_desktop import settings
+    from PySide6.QtCore import QThread
+
+    app = QApplication.instance() or QApplication([])
+    pending = []
+    monkeypatch.setattr(settings.Job, "start", lambda job: pending.append(job))
+    cli = tmp_path / "codex"
+    cli.write_text('#!/bin/sh\n[ "$*" = login ] || exit 1\n')
+    cli.chmod(0o700)
+    monkeypatch.setattr(settings.accounts, "find", lambda *_: str(cli))
+    monkeypatch.setattr(settings.accounts, "detect", lambda **kw: {"codex": settings.accounts.SIGNED_IN})
+    prefs.select("ollama", "local-model")
+    prefs.accounts = {"codex": settings.accounts.SIGNED_OUT}
+    changes = []
+    view = Settings(prefs, lambda: changes.append(prefs.model), lambda: None)
+    view.open_page("Models")
+    view.login_button.click()
+    pending.pop().run()
+    for _ in range(500):
+        app.processEvents()
+        if pending:
+            break
+        QThread.msleep(10)
+    assert pending
+    from PySide6.QtCore import QTimer
+
+    assert not view.login.findChild(QTimer).isActive()
+    assert view.login_button.text() == "Cancel"
+    view.login_button.click()
+    pending.pop().run()
+    pending.pop().run()
+    assert "cancelled" in view.account_status.text()
+    assert prefs.model == "local-model" and not changes
+    view.close()
+
+
+@pytest.mark.parametrize("change_model", [True, False])
+def test_login_uses_trusted_cli_and_respects_new_choices(prefs, monkeypatch, tmp_path, change_model):
+    from freefall_desktop import settings
+
+    app = QApplication.instance() or QApplication([])
+    cli = tmp_path / "codex"
+    cli.write_text("""#!/bin/sh
+[ -z "$OPENAI_API_KEY" ] || exit 1
+case "$*" in
+    login) echo 'https://auth.openai.com/oauth/authorize?state=synthetic';;
+    'login status') echo 'Logged in using ChatGPT (synthetic)' >&2;;
+    *) exit 1;;
+esac
+""")
+    cli.chmod(0o700)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    monkeypatch.setattr(settings.chatgpt, "_candidate_dirs", lambda _: [str(tmp_path)])
+    monkeypatch.setattr(settings.Job, "start", lambda job: job.run())
+    prefs.accounts = {"codex": settings.accounts.SIGNED_OUT}
+    prefs.select("ollama", "local-model")
+    summary = prefs.consent_summary()
+    changes = []
+    view = Settings(prefs, lambda: changes.append(prefs.consent_summary()), lambda: None)
+    view.open_page("Models")
+    view.login_button.click()
+    proc = view.login
+    if change_model:
+        prefs.select("openai", "custom")
+    assert proc.waitForFinished(5000)
+    app.processEvents()
+    assert view.login is None and view.login_url is None
+    assert "synthetic" not in view.account_status.text()
+    assert prefs.accounts["codex"] == settings.accounts.SIGNED_IN
+    if change_model:
+        assert not changes and prefs.model == "custom"
+    else:
+        assert prefs["provider"] == "chatgpt" and changes == [prefs.consent_summary()]
+        assert changes[0] != summary
+        cli.write_text("#!/bin/sh\nexit 1\n")
+        view.check_button.click()
+        assert prefs.accounts["codex"] == settings.accounts.SIGNED_OUT
+        assert view.login_button.isVisible() and len(changes) == 2
+    view.close()
+
+
+def test_login_page_is_only_openais_https_origin():
+    from freefall_desktop.settings import login_page
+
+    assert login_page(b"Open https://auth.openai.com/oauth?state=x\n").host() == "auth.openai.com"
+    for bad in (
+        b"http://auth.openai.com/",
+        b"https://auth.openai.com.evil.example/",
+        b"https://auth.openai.com:8443/",
+        b"https://evil.example/https://auth.openai.com/",
+    ):
+        assert login_page(bad) is None
+
+
+@pytest.mark.parametrize("choice", ["navigate", "edit", "refresh", "undo"])
+def test_account_verification_follows_choices_not_page_redraws(prefs, monkeypatch, choice):
+    from PySide6.QtTest import QTest
+    from freefall_desktop import settings
+
+    app = QApplication.instance() or QApplication([])
+    pending = []
+    monkeypatch.setattr(settings.Job, "start", lambda job: pending.append(job))
+    monkeypatch.setattr(settings.accounts, "detect", lambda **kw: {"codex": settings.accounts.SIGNED_IN})
+    prefs.accounts = {"codex": settings.accounts.MISSING}
+    prefs.select("chatgpt" if choice in ("refresh", "undo") else "ollama")
+    changes = []
+    view = Settings(prefs, lambda: changes.append(prefs["provider"]), lambda: None)
+    view.open_page("Models")
+    assert view.plan.isEnabled() == (choice in ("refresh", "undo"))
+    view.check_accounts(signed_in=choice not in ("refresh", "undo"))
+    if choice == "edit":
+        view.model_edit.selectAll()
+        QTest.keyClicks(view.model_edit, "custom")
+    elif choice == "undo":
+        from PySide6.QtCore import Qt
+
+        QTest.keyClicks(view.model_edit, "x")
+        QTest.keyClick(view.model_edit, Qt.Key_Backspace)
+    else:
+        view.open_page("About")
+        view.open_page("Models")
+    pending.pop().run()
+    app.processEvents()
+    assert view.plan.isEnabled()
+    if choice == "edit":
+        assert view.model_edit.text() == "custom" and not changes
+    else:
+        assert changes == ["chatgpt"]
+    view.close()
+
+
 def test_manage_app_notes_with_cli(prefs, monkeypatch):
     from freefall.app_notes import AppNotes
     from PySide6.QtWidgets import QMessageBox

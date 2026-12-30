@@ -221,6 +221,7 @@ class Panel(QWidget):
         self.resize(max(360, self.minimumSizeHint().width()), 510)
         self.update_tasks(save=False)
         runtime.event.connect(self.receive)
+        self.p.accounts_changed.connect(self.refresh)
         p.memory.changed.connect(self.sync_memory)
 
     def refresh(self):

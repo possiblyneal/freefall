@@ -660,8 +660,12 @@ def login_status(codex: str, run: Callable[..., Any] = _run) -> str:
     r = run([codex, "login", "status"])
     if r is None:
         return "unknown"
-    text = f"{r.stdout or ''}\n{r.stderr or ''}".lower()
-    if r.returncode != 0 or "not logged in" in text:
+    return classify_login(r.returncode, f"{r.stdout or ''}\n{r.stderr or ''}")
+
+
+def classify_login(code: int, output: str) -> str:
+    text = output.lower()
+    if code != 0 or "not logged in" in text or "expired" in text or "signed out" in text:
         return "signed-out"
     if "chatgpt" in text:
         return "chatgpt"
