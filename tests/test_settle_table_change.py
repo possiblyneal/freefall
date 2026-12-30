@@ -238,3 +238,48 @@ def test_verified_linux_edit_survives_unrelated_refresh_and_field_renumbering(mo
     writes = []
     run(linux=True, verified=True, new_table=update, writes=writes, follow_up=f'type #{number} "result"')
     assert writes == ["result"] * count
+
+
+@pytest.mark.parametrize("tail", ["", "\npress ctrl+a", '\npress ctrl+a\ntype #4 "result"'])
+@pytest.mark.parametrize("split", [False, True])
+def test_linux_local_binding_only_prepares_a_replacement(monkeypatch, tail, split):
+    as_brain_host(monkeypatch, "linux")
+    replace = "type #4" in tail
+    lines = "focus #4" + tail
+    done = 'done "Finished"\n'
+    brain, _, _, _ = _live(
+        [lines + "\n", done] if split else [lines + "\n" + done],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        background=True,
+        platform="linux",
+        early_done_threshold=0.8 if split else None,
+        verify_done=split,
+        max_turns=2,
+    )
+    brain.elements = ElementStore()
+    label = dict(LABEL, role="field", id=None, title="Search", value="old")
+    brain.elements.put(table(label, seq=1, size=SIZE))
+    issued = []
+    original = brain.executor.execute
+
+    async def execute(cmd, frame):
+        if cmd.verb == "done":
+            return await original(cmd, frame)
+        res = ExecResult(cmd)
+        res.via = {"el_focus": "ax-bind", "press": "ax-bind-all", "el_type": "ax-value"}[cmd.verb]
+        issued.append(res.via)
+        res.observed = {"via": res.via, "verified": cmd.verb == "el_type"}
+        t = brain.clock.now()
+        brain.ring.push(Frame(frame.jpeg, *SIZE, t, display=DISPLAY, changed=False, meta={"captured": 1.6}))
+        brain.elements.receive(dict(table="t1", frame_seq=brain.ring.seq, frame=list(SIZE), unchanged=True))
+        res.posted_client_t, res.posted_t = 1.5, t + 0.05
+        return res
+
+    brain.executor.execute = execute
+    result = asyncio.run(brain.run("Replace the Search field" if replace else "Select the Search field"))
+    assert issued == ["ax-bind", "ax-bind-all", "ax-value"][: len(lines.splitlines())]
+    if replace:
+        assert result.status == ("done" if split else "unverified")
+    else:
+        assert result.status == "unverified"
+        assert "manual" in result.error
