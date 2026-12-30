@@ -111,7 +111,7 @@ def test_settings_pages(prefs):
     settings.close()
 
 
-@pytest.mark.parametrize("page", ["Voice", "Shortcuts", "Memory", "App Notes", "Privacy"])
+@pytest.mark.parametrize("page", ["Voice", "Shortcuts", "Memory", "App Notes"])
 def test_form_instructions_fit_their_field(prefs, page):
     from PySide6.QtWidgets import QLabel
 
@@ -783,16 +783,23 @@ def test_private_background_window_instructions(prefs):
     app = QApplication.instance() or QApplication([])
     prefs.set("provider", "openai")
     prefs.set("private", True)
+    prefs.set("mode", "guide")
     settings = Settings(prefs, lambda: None, lambda: None)
     try:
-        for mode in ("background", "guide"):
+        settings.open_page("Privacy")
+        for mode in ("guide", "background", "guide"):
+            # The command box can switch modes without reopening this page.
             prefs.set("mode", mode)
-            settings.open_page("Privacy")
-            app.processEvents()
-            text = " ".join(w.text() for w in settings.findChildren(QLabel) if w.isVisible())
-            assert "App to share" in text
-            assert ("one visible window" in text) == (mode == "background")
-            assert ("no screen pixels" in text) == (mode == "background")
-            assert ("portal cannot" in text) == (mode == "guide")
+            for width in (700, 850):
+                settings.resize(width, 520)
+                app.processEvents()
+                labels = [w for w in settings.findChildren(QLabel) if w.isVisible()]
+                text = " ".join(w.text() for w in labels)
+                assert "App to share" in text
+                assert "Background" in text and "one visible window" in text and "no screen pixels" in text
+                assert "portal cannot" in text and "Guide" in text
+                for field in labels:
+                    if field.wordWrap():
+                        assert field.height() >= field.heightForWidth(field.width()), field.text()
     finally:
         settings.close()
