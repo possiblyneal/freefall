@@ -137,3 +137,8 @@ def test_doctor_lines_come_from_detect_only():
     assert lines[0] == "ChatGPT (codex): signed in; use provider chatgpt: (no API key)"
     assert lines[1] == "Claude (claude): not found"
     assert lines[2] == "Antigravity (agy): not found"
+
+
+def test_expired_login_is_not_a_plan(home):
+    fake(home, "codex", 'echo "ChatGPT session expired. Log in again."')
+    assert detect(home, only("codex")) == {"codex": accounts.SIGNED_OUT}
