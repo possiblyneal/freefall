@@ -102,9 +102,16 @@ if not reader.read().save(sys.argv[1]):
     sys.exit("Cannot render the Freefall icon. Install qt6-svg-plugins.")
 PYTHON
 install -Dm644 LICENSE "$root/usr/share/doc/freefall/copyright"
-install -m644 clients/linux/{DESKTOP,SETTINGS,VOICE}.md "$root/usr/share/doc/freefall/"
+install -m644 clients/README.md clients/linux/{DESKTOP,OPEN,SETTINGS,VOICE}.md "$root/usr/share/doc/freefall/"
 install -Dm644 clients/linux/kwin/README.md "$root/usr/share/doc/freefall/kwin/README.md"
 install -m644 clients/linux/kwin/freefall-controls.kwinrule "$root/usr/share/doc/freefall/kwin/"
+
+# Linux guides sit beside the client guide in the package. Adjust only
+# links crossing that directory boundary, keeping section anchors intact.
+docs=$root/usr/share/doc/freefall
+sed -i 's|](linux/|](|g' "$docs/README.md"
+sed -i 's|](\.\./README\.md|](README.md|g' "$docs/DESKTOP.md"
+sed -i 's|](\.\./\.\./README\.md|](../README.md|g' "$docs/kwin/README.md"
 
 # APT evaluates both exact dependencies on Freefall and KWin upgrades.
 # A mismatched compositor needs a rebuilt guard, even if its SONAME is unchanged.
