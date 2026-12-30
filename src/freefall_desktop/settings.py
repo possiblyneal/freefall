@@ -314,19 +314,21 @@ class Settings(QWidget):
         def choose(value):
             if value == self.p["voice_engine"]:
                 return
-            if (
-                value == "openai"
-                and QMessageBox.question(
+            if value == "openai":
+                answer = QMessageBox.question(
                     self,
                     "Use OpenAI speech?",
                     "Send reply text and test replies to OpenAI for speech using your saved key? Charges may apply. This also applies with local microphone recognition.",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )
-                != QMessageBox.Yes
-            ):
-                engine.setCurrentIndex(0)
-                return
+                # A device scan or model operation can rebuild the page
+                # while the disclosure is running its nested event loop.
+                if not isValid(engine):
+                    return
+                if answer != QMessageBox.Yes:
+                    engine.setCurrentIndex(0)
+                    return
             change("voice_engine", value)
             self.p.set("voice_name", "")
             update()

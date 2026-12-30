@@ -551,3 +551,26 @@ def test_refresh_uses_the_input_selected_during_the_scan(prefs, monkeypatch):
     app.processEvents()
     assert changes == ["b", None]
     view.close()
+
+
+def test_replaced_page_cannot_enable_hosted_voice(prefs, monkeypatch):
+    from PySide6.QtWidgets import QComboBox, QMessageBox
+    from freefall_desktop.runtime import Runtime
+
+    app = QApplication.instance() or QApplication([])
+    prefs.set("speak", True)
+    runtime = Runtime(app, prefs)
+    view = Settings(prefs, lambda: None, lambda: None, runtime.speech)
+    view.open_page("Voice")
+
+    def confirm(*args):
+        view.render()
+        app.processEvents()
+        return QMessageBox.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    engine = next(w for w in view.findChildren(QComboBox) if w.findData("system") >= 0)
+    engine.setCurrentIndex(engine.findData("openai"))
+    engine.activated.emit(engine.currentIndex())
+    assert prefs["voice_engine"] == "system"
+    view.close()
