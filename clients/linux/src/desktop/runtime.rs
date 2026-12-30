@@ -299,7 +299,7 @@ impl Runtime {
                 if !self.command(c, &created, cmd, when)? {
                     return Ok(());
                 }
-                if deciding && self.confirmation.is_none() {
+                if deciding {
                     frame = Instant::now();
                 }
                 self.voice.gate.check()?;

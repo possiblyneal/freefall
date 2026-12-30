@@ -303,6 +303,7 @@ struct Question {
     command: Option<String>,
     focus: Option<String>,
     press: Option<u64>,
+    clicked: bool,
 }
 
 pub struct Client<T: Transport> {
@@ -645,9 +646,8 @@ impl<T: Transport> Client<T> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
-        // A Wayland approval changes the overlay geometry. Freeze the
-        // image through delivery of the approved command (within the
-        // original timeout). Keep checking the actual focused field.
+        // The Wayland prompt changes the overlay geometry. Check the
+        // field throughout, but defer new images until the decision.
         if self
             .approved
             .as_ref()
@@ -663,9 +663,20 @@ impl<T: Transport> Client<T> {
         {
             if self.b.capture.focus_identity().ok().flatten().as_ref() != Some(focus) {
                 self.lost_confirmation_focus()?;
+                return Ok(false);
             }
-            return Ok(false);
+            if self.pending.as_ref().is_some_and(|q| !q.clicked) {
+                return Ok(false);
+            }
         }
+        let sent = self.publish_frame()?;
+        if self.pending.as_ref().is_some_and(|q| q.clicked) {
+            self.finish_drive_decision(sent)?;
+        }
+        Ok(sent)
+    }
+
+    fn publish_frame(&mut self) -> Result<bool, String> {
         // Resize damage belongs to the approval overlay, so start a
         // fresh verification interval before publishing any more pixels.
         if std::mem::take(&mut self.refresh_after_decision) {
@@ -941,7 +952,7 @@ impl<T: Transport> Client<T> {
 
     pub fn answer_confirmation(&mut self, id: &str, allow: bool) -> Result<(), String> {
         self.poll_user()?;
-        let Some(q) = &self.pending else { return Ok(()) };
+        let Some(q) = self.pending.as_mut() else { return Ok(()) };
         if q.id != id {
             return Ok(());
         }
@@ -961,13 +972,12 @@ impl<T: Transport> Client<T> {
                 && q.press.zip(self.b.capture.user_press()).is_some_and(|(a, b)| b > a)
                 && q.start.elapsed() < CONFIRM_TIMEOUT
                 && !input_interrupted();
-            if approved && self.cfg.mode == Mode::Drive {
-                self.approved = q.command.clone().map(|command| Approval {
-                    command,
-                    focus: focus.clone(),
-                    start: q.start,
-                });
-            }
+        }
+        if approved && self.cfg.mode == Mode::Drive {
+            // Let the overlay resize. The next capture tick publishes
+            // the pixels the brain needs for its stale-target check.
+            q.clicked = true;
+            return Ok(());
         }
         self.pending = None;
         self.send(
@@ -977,6 +987,34 @@ impl<T: Transport> Client<T> {
                 approved,
             },
         )
+    }
+
+    fn finish_drive_decision(&mut self, sent: bool) -> Result<(), String> {
+        self.poll_user()?;
+        let Some(q) = &self.pending else { return Ok(()) };
+        if sent
+            && let (Some(command), Some(focus)) = (&q.command, &q.focus)
+            && self.b.capture.frame_focus_identity() == q.focus
+            && self.b.capture.focus_identity().ok().flatten() == q.focus
+            && q.start.elapsed() < CONFIRM_TIMEOUT
+            && !input_interrupted()
+        {
+            self.approved = Some(Approval {
+                command: command.clone(),
+                focus: focus.clone(),
+                start: q.start,
+            });
+            let confirm_id = q.id.clone();
+            self.pending = None;
+            return self.send(
+                ev::CONFIRM_REPLY,
+                &ConfirmReply {
+                    confirm_id,
+                    approved: true,
+                },
+            );
+        }
+        self.lost_confirmation_focus()
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -1040,6 +1078,7 @@ impl<T: Transport> Client<T> {
                             command: r.cmd_id.clone(),
                             focus,
                             press: self.b.capture.user_press(),
+                            clicked: false,
                         });
                         return Ok(());
                     }
@@ -1149,7 +1188,17 @@ impl<T: Transport> Client<T> {
             if !result.ok && self.interactive && self.cfg.mode == Mode::Drive {
                 // Dispatch or a per-event guard may see lost focus first.
                 // Never let another queued action reuse that frame.
-                self.invalidate_input_target();
+                // A delayed command from before Stop has no mapping left
+                // to invalidate. Preserve the new session's fresh frame.
+                if c.frame_seq
+                    .or(c.seq)
+                    .is_some_and(|n| !self.frame_focus.iter().any(|(s, _)| *s == n))
+                {
+                    self.release_input();
+                    self.approved = None;
+                } else {
+                    self.invalidate_input_target();
+                }
             }
             if self.previews_enabled() {
                 self.previews.push((result.ok, lines::preview(parsed)));
@@ -1584,7 +1633,7 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let awaiting = self.pending.is_some();
+        let awaiting = self.pending.as_ref().is_some_and(|q| !q.clicked);
         if awaiting && e.tag != safety::EVENT_TAG && matches!(e.kind, safety::UserEventKind::KeyDown { escape: true }) {
             self.cancel_confirmation()?;
         }
@@ -1592,7 +1641,8 @@ impl<T: Transport> Client<T> {
             && !self.takeover_pending
             && !self.stopped
             && !awaiting
-            && (self.approved.is_some()
+            && (self.pending.is_some()
+                || self.approved.is_some()
                 || !self.queue.is_empty()
                 || !self.b.input.held().is_empty()
                 || (self.interactive
