@@ -10441,8 +10441,6 @@ class Brain:
             if self._last_mutating_cmd is not None and (not quiet or self._mutation_verified):
                 self._no_effect = None
                 self._no_effect_refusals = 0
-                if not quiet or table_changed:
-                    self._mutation_verified = False
             if holding_frames:
                 # No picture came because the client holds them (the window
                 # was minimized, public #3401): the screen is unknown, not
@@ -11920,7 +11918,7 @@ class Brain:
                     )
                     break
                 if self._mutation_verified and (p is None or p == 0.5):
-                    # No fresh reaction and no independent verdict (0.5 is unknown).
+                    # Even a visible edit needs an independent task verdict (0.5 is unknown).
                     result.status, result.summary = "unverified", summary
                     result.error = "The field edit succeeded. Check the task result before continuing."
                     break

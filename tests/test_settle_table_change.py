@@ -64,6 +64,8 @@ def run(
     label = dict(LABEL, role="button", id=None, title="Search", value=None) if linux else LABEL
     if verified:
         label.update(role="field", value="old")
+    if new_table == "updated":
+        label.update(title="Name")
     changed = dict(label, title="3 results") if linux else dict(label, value="3 results")
     other = dict(CLOCK, role="button", id=None, title="Inbox", value=None) if linux else CLOCK
     elsewhere = dict(other, title="New mail") if linux else dict(other, value="10:42")
@@ -76,7 +78,7 @@ def run(
             if verified:
                 if writes is not None:
                     writes.append(cmd.args["text"])
-                res.via = "ax-value"
+                res.via = "ax-insert" if new_table == "updated" else "ax-value"
                 res.observed = {"verified": True}
             t = brain.clock.now()
             seq = brain.ring.seq
@@ -93,10 +95,10 @@ def run(
             elif new_table in ("renumbered", "updated", "another"):
                 field = dict(label, n=6)
                 if new_table == "updated":
-                    field.update(value="oldresult")
+                    field.update(n=4, value="oldresult")
                 if new_table == "another":
                     field.update(x=900)
-                brain.elements.put(table(field, elsewhere, table="t2", seq=after, size=SIZE))
+                brain.elements.put(table(field, other, table="t2", seq=after, size=SIZE))
             elif new_table == "stale":
                 brain.elements.put(table(changed, other, table="t2", seq=seq, size=SIZE))
             elif new_table == "unchanged":
@@ -105,7 +107,8 @@ def run(
         return res
 
     brain.executor.execute = execute
-    result = asyncio.run(brain.run("open search results"))
+    task = "Append result to Name then open Inbox" if new_table == "updated" else "open search results"
+    result = asyncio.run(brain.run(task))
     second = planner.calls[1]["messages"][1].content if len(planner.calls) > 1 else ""
     judged = [c["text"] for c in decider.calls if "step_done" in c["questions"]]
     return result, planner, second, judged
@@ -195,11 +198,12 @@ def test_verified_linux_write_never_prompts_for_another_copy(monkeypatch):
 
 def test_verified_linux_edit_does_not_prove_the_task_complete(monkeypatch):
     as_brain_host(monkeypatch, "linux")
-    for verify in (True, False):
-        result, _, _, _ = run(linux=True, verified=True, new_table="unchanged", verify_done=verify, p=0.5)
-        assert result.status == "unverified"
-    result, _, _, _ = run(linux=True, verified=True, new_table="unchanged", p=0.9)
-    assert result.status == "done"
+    for update in ("updated", "unchanged", "elsewhere"):
+        for verify in (True, False):
+            result, _, _, _ = run(linux=True, verified=True, new_table=update, verify_done=verify, p=0.5)
+            assert result.status == "unverified", update
+        result, _, _, _ = run(linux=True, verified=True, new_table=update, p=0.9)
+        assert result.status == "done", update
 
 
 def test_verified_linux_edit_is_not_dispatched_twice_on_the_same_observation(monkeypatch):
@@ -212,7 +216,7 @@ def test_verified_linux_edit_is_not_dispatched_twice_on_the_same_observation(mon
 
 def test_verified_linux_edit_survives_unrelated_refresh_and_field_renumbering(monkeypatch):
     as_brain_host(monkeypatch, "linux")
-    for update, number in (("elsewhere", 4), ("renumbered", 6), ("updated", 6), ("another", 6)):
+    for update, number in (("elsewhere", 4), ("renumbered", 6), ("updated", 4), ("another", 6)):
         writes = []
         run(linux=True, verified=True, new_table=update, writes=writes, follow_up=f'type #{number} "result"')
         assert writes == (["result", "result"] if update == "another" else ["result"]), update
