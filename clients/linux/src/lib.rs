@@ -311,7 +311,7 @@ pub fn stop_command(rest: &[String], path: Option<std::path::PathBuf>, output: &
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private, None)
+        linux::build(mode, private, None, None)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -352,7 +352,12 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>, shortcuts: Option<desktop::Shortcuts>) -> Result<Real, String> {
+    pub fn build(
+        mode: Mode,
+        private: Option<&str>,
+        shortcuts: Option<desktop::Shortcuts>,
+        drive_output: Option<&str>,
+    ) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (keys_monitor, tx) = ChannelMonitor::new();
@@ -415,11 +420,7 @@ mod linux {
                 let target = None;
                 let guard = std::rc::Rc::new(guard::Guard::connect()?);
                 let mut session = portal_dbus::Portal::connect()?.start(None, mode == Mode::Drive)?;
-                let frames = frame_source(
-                    session.fd.take().ok_or("no PipeWire remote")?,
-                    &session.stream,
-                    target.is_some(),
-                )?;
+                let frames = frame_source(&mut session, drive_output)?;
                 guard.bind(&mut session.stream, frames.output())?;
                 let initial = guard.probe().ok();
                 let session = std::rc::Rc::new(session);
@@ -480,18 +481,19 @@ mod linux {
 
     #[cfg(feature = "pipewire")]
     fn frame_source(
-        fd: zbus::zvariant::OwnedFd,
-        stream: &crate::portal::Stream,
-        private: bool,
+        session: &mut portal_dbus::PortalSession,
+        output: Option<&str>,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
-        Ok(Box::new(pw::PipeWireFrames::start(fd, stream, private)?))
+        let fd = session.fd.take().ok_or("no PipeWire remote")?;
+        let (frames, stream) = pw::PipeWireFrames::start(fd, session.grants(), output)?;
+        session.stream = stream;
+        Ok(Box::new(frames))
     }
 
     #[cfg(not(feature = "pipewire"))]
     fn frame_source(
-        _fd: zbus::zvariant::OwnedFd,
-        _stream: &crate::portal::Stream,
-        _private: bool,
+        _session: &mut portal_dbus::PortalSession,
+        _output: Option<&str>,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
         Err("this build has no PipeWire support (Wayland capture); rebuild with --features pipewire".into())
     }

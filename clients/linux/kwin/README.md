@@ -44,7 +44,14 @@ control blocks input and a change of focus cancels approval.
 
 ## Sharing and interruption
 
-Choose one full monitor in the KDE picker. The client checks the
+For Guide and Background, choose one full monitor in the KDE picker.
+For Drive with several monitors, choose the display in Freefall before
+granting remote control. KDE grants desktop-wide control and provides
+one node per output. Freefall reads node metadata to identify the choice
+and connects video only for that display. Keep the focused target window
+entirely on it. Drive blocks actions on windows that cross the boundary.
+
+The client checks the
 granted PipeWire node's serial and matches its KWin output name to one
 enabled display. This works with identical logical resolutions even
 when KDE omits the position. Size and any reported origin must agree.

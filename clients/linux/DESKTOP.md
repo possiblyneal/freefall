@@ -46,6 +46,14 @@ The tray also opens History and [Settings](SETTINGS.md). History is kept
 in memory for this run. Quit before removing the environment, application
 entry and icon. Turn off **Open Freefall at login** before uninstalling.
 
+## Choosing a display
+
+Share one full monitor in the Plasma picker for Guide or Background.
+For Drive on multiple monitors, select a connector in Freefall before
+approving KDE’s desktop-wide remote control request. Freefall uses one
+video stream and requires the focused window to fit within that display
+for input. Reconnect to switch displays or after changing the layout.
+
 ## Companion
 
 The Drop in **Freefall Controls** shows the session status beside Stop.

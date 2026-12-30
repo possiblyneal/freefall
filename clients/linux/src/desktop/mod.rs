@@ -28,6 +28,7 @@ type Session = Client<WsTransport>;
 struct Settings {
     mode: Mode,
     private: Option<String>,
+    drive_output: Option<String>,
     microphone: Option<String>,
     live_provider: Option<String>,
     talk_shortcut: Option<String>,
@@ -240,7 +241,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .unwrap_or_else(|| monitor::STOP_SHORTCUT_TRIGGER.into()),
             events,
         };
-        let mut real = crate::linux::build(cfg.mode, private, Some(shortcuts))?;
+        let mut real = crate::linux::build(cfg.mode, private, Some(shortcuts), settings.drive_output.as_deref())?;
         real.backends.capture.set_see_freefall(settings.see_freefall);
         if real.stops.shortcut.is_none() {
             shortcut_error(&real.stops.missing.join(". "));

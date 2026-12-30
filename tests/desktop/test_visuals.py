@@ -68,3 +68,27 @@ def test_guide_layer_shapes_avoid_stop_and_expire_together(app):
     layers.expiry.start(1)
     QTest.qWait(50)
     assert not layers.windows
+
+
+def test_drive_picker_uses_a_unique_connector_even_for_equal_sizes(app, monkeypatch):
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QRect
+    from freefall_desktop.runtime import QInputDialog, drive_output
+
+    first = SimpleNamespace(name=lambda: "DP-1", geometry=lambda: QRect(0, 0, 1200, 900))
+    left = SimpleNamespace(name=lambda: "DP-2", geometry=lambda: QRect(-1200, -25, 1200, 900))
+    assert drive_output([first]) is None
+    with pytest.raises(ValueError, match="identify"):
+        drive_output([first, first])
+
+    def choose(parent, title, prompt, labels, current, editable):
+        assert "remote control" in prompt and not editable
+        assert "DP-2" in labels[1] and "(-1200, -25)" in labels[1]
+        return labels[1], True
+
+    monkeypatch.setattr(QInputDialog, "getItem", choose)
+    assert drive_output([first, left]) == "DP-2"
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *_: ("", False))
+    with pytest.raises(ValueError, match="cancelled"):
+        drive_output([first, left])

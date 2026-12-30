@@ -132,6 +132,16 @@ impl Desktop {
         self.windows.iter().find(|w| w.id == self.front).ok_or(UNKNOWN)
     }
 
+    fn on_output(&self, output: [i32; 4]) -> Result<(), &'static str> {
+        let [x, y, w, h] = self.front()?.rect;
+        let [left, top, width, height] = output.map(f64::from);
+        if x >= left && y >= top && x + w <= left + width && y + h <= top + height {
+            Ok(())
+        } else {
+            Err(OFF_TARGET)
+        }
+    }
+
     fn check_action(&self, baseline: [u64; 5], modifiers: u32) -> Result<(), &'static str> {
         if self.activity != baseline[0] || self.stop != baseline[1] || input_interrupted() {
             return Err(INTERRUPT);
@@ -465,8 +475,14 @@ impl Guard {
         Ok((fresh.focus, desktop))
     }
 
+    fn selected_rect(&self) -> Result<[i32; 4], &'static str> {
+        let index = self.selected.get().ok_or(UNAVAILABLE)? as usize;
+        self.display.as_chunks::<4>().0.get(index).copied().ok_or(UNAVAILABLE)
+    }
+
     pub fn visual_context(&self) -> Option<(String, Vec<Rect>)> {
-        let (fresh, _) = self.checked_probe(None).ok()?;
+        let (fresh, desk) = self.checked_probe(None).ok()?;
+        desk.on_output(self.selected_rect().ok()?).ok()?;
         if fresh.secure {
             return None;
         }
@@ -479,6 +495,7 @@ impl Guard {
 
     pub fn verify_drive(&self) -> Result<(), &'static str> {
         let (_, desk) = self.verified(None)?;
+        desk.on_output(self.selected_rect()?)?;
         if desk.buttons != 0 {
             return Err(INTERRUPT);
         }
@@ -487,6 +504,7 @@ impl Guard {
 
     pub fn before(&self, op: &Op, held: &freefall_client_core::plan::Held) -> Result<(), &'static str> {
         let (_, desk) = self.verified(Some(op))?;
+        desk.on_output(self.selected_rect()?)?;
         let modifiers = held
             .keys()
             .iter()
@@ -604,6 +622,9 @@ mod tests {
         assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_err());
         assert!(desk.check_action([3, 0, 0, 0, 0], 0).is_err());
         desk.windows[0].indicator = true;
+        assert_eq!(desk.on_output([0, 0, 40, 40]), Ok(()));
+        assert_eq!(desk.on_output([-1200, -25, 1200, 900]), Err(OFF_TARGET));
+        assert_eq!(desk.on_output([-1200, -25, 1220, 900]), Err(OFF_TARGET));
         assert!(desk.check_action([3, 0, 0, 0, 0], 0).is_ok());
         assert!(desk.check_action([2, 0, 0, 0, 0], 0).is_err());
         assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_ok());
