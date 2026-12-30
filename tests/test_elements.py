@@ -855,5 +855,10 @@ def test_background_slider_bounds():
     horizontal, vertical = t.lines(range_bounds=True)
     assert "4,10 to 84,14" in horizontal
     assert "90,10 to 94,70" in vertical
-    assert "31,104 to 656,146" in t.lines("norm1000", range_bounds=True)[0]
+    from freefall.commands import grid_to_px
+
+    grid = t.lines("norm1000", range_bounds=True)[0]
+    assert "32,105 to 664,156" in grid
+    assert (grid_to_px(32, W), grid_to_px(105, H)) == (4, 10)
+    assert (grid_to_px(664, W), grid_to_px(156, H)) == (84, 14)
     assert " to " not in t.lines()[0]
