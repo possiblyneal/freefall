@@ -213,6 +213,7 @@ class Panel(QWidget):
         self.refresh()
         self.resize(max(360, self.minimumSizeHint().width()), 510)
         runtime.event.connect(self.receive)
+        self.p.accounts_changed.connect(self.refresh)
 
     def refresh(self):
         p = self.p

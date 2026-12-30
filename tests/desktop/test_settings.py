@@ -455,6 +455,9 @@ def test_cancel_during_login_status_ignores_late_success(prefs, monkeypatch, tmp
             break
         QThread.msleep(10)
     assert pending
+    from PySide6.QtCore import QTimer
+
+    assert not view.login.findChild(QTimer).isActive()
     assert view.login_button.text() == "Cancel"
     view.login_button.click()
     pending.pop().run()
@@ -480,6 +483,8 @@ esac
 """)
     cli.chmod(0o700)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setenv("PATH", "")
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
     monkeypatch.setattr(settings.chatgpt, "_candidate_dirs", lambda _: [str(tmp_path)])
@@ -522,3 +527,35 @@ def test_login_page_is_only_openais_https_origin():
         b"https://evil.example/https://auth.openai.com/",
     ):
         assert login_page(bad) is None
+
+
+@pytest.mark.parametrize("choice", ["navigate", "edit", "refresh"])
+def test_account_verification_follows_choices_not_page_redraws(prefs, monkeypatch, choice):
+    from PySide6.QtTest import QTest
+    from freefall_desktop import settings
+
+    app = QApplication.instance() or QApplication([])
+    pending = []
+    monkeypatch.setattr(settings.Job, "start", lambda job: pending.append(job))
+    monkeypatch.setattr(settings.accounts, "detect", lambda **kw: {"codex": settings.accounts.SIGNED_IN})
+    prefs.accounts = {"codex": settings.accounts.MISSING}
+    prefs.select("chatgpt" if choice == "refresh" else "ollama")
+    changes = []
+    view = Settings(prefs, lambda: changes.append(prefs["provider"]), lambda: None)
+    view.open_page("Models")
+    assert view.plan.isEnabled() == (choice == "refresh")
+    view.check_accounts(signed_in=choice != "refresh")
+    if choice == "edit":
+        view.model_edit.selectAll()
+        QTest.keyClicks(view.model_edit, "custom")
+    else:
+        view.open_page("About")
+        view.open_page("Models")
+    pending.pop().run()
+    app.processEvents()
+    assert view.plan.isEnabled()
+    if choice == "edit":
+        assert view.model_edit.text() == "custom" and not changes
+    else:
+        assert changes == ["chatgpt"]
+    view.close()

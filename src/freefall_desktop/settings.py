@@ -160,7 +160,7 @@ class Settings(QWidget):
         self.wallet_busy = False
         self.wallet_failed = False
         self.sidebar.setCurrentRow(0)
-        self.p.selection_changed.connect(self.refresh_selection)
+        self.p.selection_changed.connect(self.selection_changed)
 
     def open_page(self, page="General"):
         self.sidebar.setCurrentRow(list(self.pages).index(page))
@@ -347,8 +347,11 @@ class Settings(QWidget):
         self.p.select(vendor)
         self.changed()
 
-    def refresh_selection(self):
+    def selection_changed(self):
         self.selection += 1
+        self.refresh_selection()
+
+    def refresh_selection(self):
         # Discovery, the command box and saving the first key can all change
         # the provider while this page is open. Leave the key editor intact.
         if self.provider_box is None:
@@ -358,6 +361,7 @@ class Settings(QWidget):
         self.model_edit.setText(self.p.model)
         self.unsafe_model.setVisible(first_model.unsafe(self.p.model))
         self.plan.setChecked(vendor == "chatgpt")
+        self.plan.setEnabled(vendor == "chatgpt" or self.p.accounts.get("codex") == accounts.SIGNED_IN)
 
     def brain(self):
         f = self.group("Brain")
@@ -393,6 +397,10 @@ class Settings(QWidget):
             before = self.p["before_plan"]
             self.provider("chatgpt" if on else before if before in KEYS or before == "ollama" else "openrouter")
 
+        def editing():
+            self.selection += 1
+
+        self.model_edit.textEdited.connect(editing)
         self.model_edit.editingFinished.connect(commit)
         f.addRow("Provider and model", row(self.provider_box, self.model_edit))
         self.unsafe_model = label("This model failed a safety check in the benchmark.")
@@ -419,6 +427,9 @@ class Settings(QWidget):
             return
         state = self.p.accounts.get("codex")
         busy = self.login is not None
+        usable = state == accounts.SIGNED_IN
+        self.plan.setEnabled(self.plan.isChecked() or usable)
+        self.provider_box.model().item(self.provider_box.findData("chatgpt")).setEnabled(usable)
         self.login_button.setText("Cancel" if busy else "Sign in to ChatGPT")
         self.login_button.setVisible(busy or state not in (None, accounts.MISSING, accounts.SIGNED_IN))
         self.check_button.setEnabled(not busy)
@@ -432,9 +443,8 @@ class Settings(QWidget):
 
     def check_accounts(self, signed_in=False, *, note=""):
         self.account_request += 1
-        from_login = self.login is not None
         request = self.account_request
-        selection = self.selection
+        selection = self.login_selection if self.login else self.selection
         self.login_note = note
         self.refresh_accounts()
 
@@ -442,6 +452,7 @@ class Settings(QWidget):
             if request != self.account_request:
                 return
             self.p.accounts = states or {cli.id: accounts.UNKNOWN for cli in accounts.CLIS}
+            self.p.accounts_changed.emit()
             if self.login:
                 self.login.deleteLater()
                 self.login = None
@@ -449,7 +460,7 @@ class Settings(QWidget):
             if signed_in and not verified:
                 self.login_note = "Could not verify a ChatGPT plan. Check your sign-in and try again."
             self.refresh_accounts()
-            if signed_in and verified and (not from_login or self.login_selection == self.selection):
+            if signed_in and verified and selection == self.selection:
                 self.provider("chatgpt")
             elif (
                 not signed_in
@@ -523,6 +534,7 @@ class Settings(QWidget):
             def ended(*_):
                 if self.login is not proc:
                     return
+                timer.stop()
                 self.login_url = None
                 ok = (
                     proc.error() == QProcess.UnknownError
@@ -535,7 +547,13 @@ class Settings(QWidget):
             proc.finished.connect(ended)
             proc.errorOccurred.connect(lambda err: ended() if err == QProcess.FailedToStart else None)
             timer = QTimer(proc, singleShot=True)
-            timer.timeout.connect(lambda: self.cancel_login("Sign-in timed out.") if self.login is proc else None)
+            timer.timeout.connect(
+                lambda: (
+                    self.cancel_login("Sign-in timed out.")
+                    if self.login is proc and proc.state() != QProcess.NotRunning
+                    else None
+                )
+            )
             timer.start(180000)
             self.login_note = "Finish signing in in your browser."
             self.refresh_accounts()
