@@ -609,6 +609,15 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    fn invalidate_mappings(&mut self) {
+        self.frames.clear();
+        self.frame_focus.clear();
+        self.tables.clear();
+        self.reported_focus = None;
+        self.last_table_context = None;
+        self.last_keep = None;
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -627,6 +636,7 @@ impl<T: Transport> Client<T> {
         let mut plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
+                self.invalidate_mappings();
                 self.log.push(format!("no frame: {why:?}"));
                 // Tell the brain at once: its last picture is old now. Its
                 // settle waits 1.5 s after an action and the next turn
@@ -653,11 +663,7 @@ impl<T: Transport> Client<T> {
         let grab = self.b.capture.grab(display, &plan);
         if let Some(reason) = self.b.capture.privacy_hold() {
             self.release_input();
-            self.frames.clear();
-            self.frame_focus.clear();
-            self.tables.clear();
-            self.reported_focus = None;
-            self.last_table_context = None;
+            self.invalidate_mappings();
             self.cancel_confirmation()?;
             if self.frames_held.as_ref().map(|(why, _)| why.as_str()) != Some(reason) {
                 self.frames_held = Some((reason.into(), self.now()));
@@ -683,6 +689,13 @@ impl<T: Transport> Client<T> {
             let held = self.b.input.held();
             self.send_state(held, Point { x: 0.0, y: 0.0 }, None)?;
         }
+        let mapping = Mapping {
+            region: plan.region,
+            frame: [frame.width, frame.height],
+        };
+        if self.frames.back().is_some_and(|(_, old)| old != &mapping) || self.last_keep != plan.keep {
+            self.invalidate_mappings();
+        }
         self.seq += 1;
         let seq = self.seq;
         if let Some(focus) = focus {
@@ -707,13 +720,7 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
-        self.frames.push_back((
-            seq,
-            Mapping {
-                region: plan.region,
-                frame: size,
-            },
-        ));
+        self.frames.push_back((seq, mapping));
         self.last_keep = plan.keep;
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
@@ -1556,11 +1563,7 @@ impl<T: Transport> Client<T> {
         if self.interactive && matches!(scope, NackScope::Escape) {
             // A command already on the wire may arrive after the user
             // resumes. Only frames from after this stop may authorize it.
-            self.frames.clear();
-            self.frame_focus.clear();
-            self.tables.clear();
-            self.reported_focus = None;
-            self.last_table_context = None;
+            self.invalidate_mappings();
         }
         let released = self.release_input();
         self.cancel_confirmation()?;

@@ -179,25 +179,31 @@ impl Evidence {
     }
 }
 
-pub fn bind_display(stream: &mut Stream, outputs: &[i32]) -> Result<(), &'static str> {
-    let [x, y, w, h] = outputs else {
-        return Err("For password masking, share one display with a single enabled output.");
-    };
+fn bind_display(stream: &mut Stream, outputs: &[i32]) -> Result<u32, &'static str> {
+    let (rows, tail) = outputs.as_chunks::<4>();
     if stream.source_type != Some(SOURCE_MONITOR)
-        || stream.size != Some([*w, *h])
-        || *w <= 0
-        || *h <= 0
-        || stream.position.is_some_and(|p| p != [*x, *y])
+        || !tail.is_empty()
+        || rows.iter().any(|[_, _, w, h]| *w <= 0 || *h <= 0)
     {
         return Err(UNAVAILABLE);
     }
-    stream.position = Some([*x, *y]);
-    Ok(())
+    let mut candidates = rows
+        .iter()
+        .enumerate()
+        .filter(|&(_, &[x, y, w, h])| stream.size == Some([w, h]) && stream.position.is_none_or(|p| p == [x, y]));
+    let (index, &[x, y, _, _]) = candidates.next().ok_or(UNAVAILABLE)?;
+    if candidates.next().is_some() {
+        return Err("Cannot identify the shared display. Choose a distinct logical resolution and reconnect.");
+    }
+    stream.position = Some([x, y]);
+    Ok(index as u32)
 }
 
 pub struct Guard {
     owner: String,
+    generation: u64,
     display: Vec<i32>,
+    selected: Cell<Option<u32>>,
     pointer: Cell<Option<(f64, f64)>>,
     conn: Connection,
     parent: u32,
@@ -211,7 +217,9 @@ impl Guard {
     pub(crate) fn fixture(conn: Connection, owner: String) -> Self {
         Self {
             owner,
+            generation: 0,
             display: Vec::new(),
+            selected: Cell::default(),
             pointer: Cell::default(),
             bus: RefCell::new(DbusSource::fixture(conn.clone())),
             conn,
@@ -245,7 +253,9 @@ impl Guard {
         }
         let mut guard = Self {
             owner: owner.to_string(),
+            generation: 0,
             display: Vec::new(),
+            selected: Cell::default(),
             pointer: Cell::default(),
             conn,
             parent,
@@ -258,7 +268,7 @@ impl Guard {
                 .counters()
                 .map_err(|_| "Freefall needs the KWin safety plugin to verify capture and user takeover")?,
         );
-        guard.display = guard.outputs()?;
+        (guard.generation, guard.display) = guard.outputs()?;
         Ok(guard)
     }
 
@@ -289,15 +299,19 @@ impl Guard {
         Ok(layout)
     }
 
-    fn outputs(&self) -> Result<Vec<i32>, &'static str> {
-        self.read("outputs", &())?
+    fn outputs(&self) -> Result<(u64, Vec<i32>), &'static str> {
+        let data = self.read("outputLayout", &())?;
+        let (generation, rows) = data.split_first().ok_or(UNAVAILABLE)?;
+        let layout = rows
             .iter()
             .map(|n| n.parse().map_err(|_| UNAVAILABLE))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((generation.parse().map_err(|_| UNAVAILABLE)?, layout))
     }
 
     pub fn bind(&self, stream: &mut Stream) -> Result<(), &'static str> {
-        bind_display(stream, &self.display)
+        self.selected.set(Some(bind_display(stream, &self.display)?));
+        Ok(())
     }
 
     pub fn activity(&self) -> u64 {
@@ -360,7 +374,8 @@ impl Guard {
     }
 
     fn desktop(&self, op: Option<&Op>) -> Result<Desktop, &'static str> {
-        if self.outputs()? != self.display {
+        let (generation, rows) = self.outputs()?;
+        if generation != self.generation || rows != self.display {
             return Err(UNAVAILABLE);
         }
         let point = match op {
@@ -371,7 +386,14 @@ impl Guard {
             }
             _ => (0., 0., 0),
         };
-        Desktop::parse(&self.read("snapshot", &point)?, self.parent).ok_or(UNKNOWN)
+        let args = (
+            point.0,
+            point.1,
+            point.2,
+            self.selected.get().ok_or(UNAVAILABLE)?,
+            generation,
+        );
+        Desktop::parse(&self.read("snapshot", &args)?, self.parent).ok_or(UNKNOWN)
     }
 
     fn inspect(&self, desk: &Desktop) -> Result<Evidence, &'static str> {
@@ -476,6 +498,61 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Layout(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+    #[zbus::interface(name = "ai.freefall.Guard")]
+    impl Layout {
+        #[zbus(name = "outputLayout")]
+        fn outputs(&self) -> Vec<String> {
+            let generation = self.0.load(std::sync::atomic::Ordering::Relaxed);
+            [generation as i32, 0, 0, 1920, 1080, -1280, -100, 1280, 720]
+                .map(|v| v.to_string())
+                .to_vec()
+        }
+        #[zbus(name = "snapshot")]
+        fn snapshot(&self, _x: f64, _y: f64, _kind: u32, selected: u32, generation: u64) -> Vec<String> {
+            assert_eq!((selected, generation), (1, 7));
+            ["2", "42", "0", "0", "0", "front", "front", "0"]
+                .map(String::from)
+                .to_vec()
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn selected_output_clock_expires_even_if_hotplug_restores_the_same_geometry() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let bus = crate::test_bus::TestBus::start();
+        let service = bus.connect();
+        let generation = Arc::new(AtomicU64::new(7));
+        service
+            .object_server()
+            .at("/FreefallGuard", Layout(generation.clone()))
+            .unwrap();
+        let mut guard = Guard::fixture(bus.connect(), service.unique_name().unwrap().to_string());
+        (guard.generation, guard.display) = guard.outputs().unwrap();
+        let mut stream = Stream {
+            size: Some([1280, 720]),
+            source_type: Some(SOURCE_MONITOR),
+            ..Default::default()
+        };
+        guard.bind(&mut stream).unwrap();
+        assert_eq!(guard.desktop(None).unwrap().presented, 42);
+        let map = freefall_client_core::plan::Mapping {
+            region: stream.bounds(None).unwrap(),
+            frame: [1920, 1080],
+        };
+        let (x, y) = map.to_global(301, 151).unwrap();
+        assert_eq!((x, y), (-1079., 1.));
+        let [left, top] = stream.origin(false);
+        assert_eq!((x - left, y - top), (201., 101.));
+        generation.store(8, Ordering::Relaxed);
+        assert!(guard.desktop(Some(&Op::Motion { x, y })).is_err());
+    }
+
     #[test]
     fn missing_position_needs_one_matching_output_and_never_widens_private() {
         let mut s = Stream {
@@ -487,6 +564,10 @@ mod tests {
         assert!(bind_display(&mut s, &[]).is_err());
         assert!(bind_display(&mut s, &[one, one].concat()).is_err());
         assert!(bind_display(&mut s, &[0, 0, 1920, 1080]).is_err());
+        let other = [0, 40, 1920, 1080];
+        bind_display(&mut s, &[other, one].concat()).unwrap();
+        let twin = [0, 40, 1280, 720];
+        bind_display(&mut s, &[twin, one].concat()).unwrap();
         bind_display(&mut s, &one).unwrap();
         assert_eq!(s.position, Some([-1280, 0]));
         assert!(bind_display(&mut s, &[0, 0, 1280, 720]).is_err());

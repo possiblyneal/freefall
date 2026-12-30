@@ -29,6 +29,15 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
     quint64 stop = 0;
     quint64 generation = 0;
     quint64 scene = 0;
+    quint64 layoutGeneration = 0;
+    void layoutChanged() { ++layoutGeneration; }
+    void trackOutput(Output* output)
+    {
+        layoutChanged();
+        connect(output, &Output::scaleChanged, this, &Guard::layoutChanged);
+        connect(output, &Output::geometryChanged, this, &Guard::layoutChanged);
+        connect(output, &Output::transformChanged, this, &Guard::layoutChanged);
+    }
     void changed() { ++scene; }
     void observe(Window* w)
     {
@@ -76,6 +85,11 @@ public:
     Guard()
     {
         connect(workspace(), &Workspace::windowActivated, this, [this] { ++generation; });
+        connect(workspace(), &Workspace::outputAdded, this, &Guard::trackOutput);
+        connect(workspace(), &Workspace::outputRemoved, this, &Guard::layoutChanged);
+        connect(workspace(), &Workspace::outputsChanged, this, &Guard::layoutChanged);
+        for (auto* output : workspace()->outputs())
+            trackOutput(output);
         // Remember transient changes too. An endpoint comparison alone
         // misses a vault that moved and returned while a frame was queued.
         connect(workspace(), &Workspace::windowAdded, this, &Guard::observe);
@@ -203,11 +217,11 @@ public Q_SLOTS:
         return { QStringLiteral("1") };
     }
 
-    Q_SCRIPTABLE QStringList outputs()
+    Q_SCRIPTABLE QStringList outputLayout()
     {
         if (!authorized())
             return {};
-        QStringList boxes;
+        QStringList boxes { QString::number(layoutGeneration) };
         for (auto* output : workspace()->outputs()) {
             if (!output->isEnabled())
                 continue;
@@ -218,7 +232,7 @@ public Q_SLOTS:
         return boxes;
     }
 
-    Q_SCRIPTABLE QStringList snapshot(double x, double y, uint kind)
+    Q_SCRIPTABLE QStringList snapshot(double x, double y, uint kind, uint selected, quint64 layout)
     {
         if (!authorized())
             return {};
@@ -232,7 +246,16 @@ public Q_SLOTS:
         auto* hit = input()->findToplevel(usePoint ? QPointF(x, y) : input()->globalPointer());
         if (!usePoint && hit && seat->focusedPointerSurface() != hit->surface())
             hit = nullptr;
-        auto* output = workspace()->activeOutput();
+        // The active output follows the user, independently of sharing.
+        if (layout != layoutGeneration)
+            return {};
+        Output* output = nullptr;
+        for (auto* candidate : workspace()->outputs()) {
+            if (candidate->isEnabled() && selected-- == 0) {
+                output = candidate;
+                break;
+            }
+        }
         if (!output || !output->isEnabled() || !output->renderLoop())
             return {};
         // KWin's OutputScreenCastSource uses this clock for SPA_META_Header.

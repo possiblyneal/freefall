@@ -405,22 +405,27 @@ fn private_query_maps_target_windows_from_the_last_frame() {
     assert_eq!(meta["region"], json!([0.0, 92.0, 640.0, 200.0]));
     brain.expect("ax.elements");
 
-    // A refused capture and a subsequent move cannot change the frame already sent.
-    h.windows.borrow_mut().clear();
-    assert!(!c.capture_once().unwrap());
-    assert!(brain.expect("client.state")["frames_held"].is_string());
-    *h.windows.borrow_mut() = vec![visible(APP, [100.0, 100.0, 800.0, 500.0])];
     brain.say("ax.query", json!({"query_id": "q1", "app": "Other"}));
     c.pump(T).unwrap();
     let res = brain.expect("ax.result");
     assert_eq!(res["frame"], json!([1280, 800]));
     assert_eq!(res["windows"], json!([[0, 32, 200, 200], [1104, 552, 160, 216]]));
 
+    // A refused capture invalidates the old crop, even if the window reappears.
+    h.windows.borrow_mut().clear();
+    assert!(!c.capture_once().unwrap());
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+    *h.windows.borrow_mut() = vec![visible(APP, [100.0, 100.0, 800.0, 500.0])];
+    brain.say("ax.query", json!({"query_id": "held"}));
+    c.pump(T).unwrap();
+    let held = brain.expect("ax.result");
+    assert!(held.get("windows").is_none() && held.get("frame").is_none());
+
     assert!(c.capture_once().unwrap());
     assert!(brain.expect("client.state").get("frames_held").is_none());
     brain.expect("media");
     brain.expect("media.frame.meta");
-    assert_eq!(brain.expect("ax.elements")["unchanged"], true);
+    assert_ne!(brain.expect("ax.elements")["unchanged"], true);
     brain.say("ax.query", json!({"query_id": "q2"}));
     c.pump(T).unwrap();
     assert_eq!(brain.expect("ax.result")["windows"], json!([[12, 12, 1255, 776]]));
@@ -837,6 +842,13 @@ fn each_capture_cycle_reads_the_live_display_layout() {
         brain.expect("media.frame.meta")["region"],
         json!([1282.0, 202.0, 416.0, 316.0])
     );
+    brain.expect("ax.elements");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id":"old","line":"click 10 10","frame_seq":1,"mode":"dry-run"}]),
+    );
+    assert_eq!(r[0]["error"], "no_frame_mapping");
 }
 
 #[test]

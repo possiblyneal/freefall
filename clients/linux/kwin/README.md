@@ -44,9 +44,16 @@ control blocks input and a change of focus cancels approval.
 
 ## Sharing and interruption
 
-Only a monitor whose logical geometry matches the single enabled output
-is accepted. The Debian KDE portal can omit its position. Freefall checks
-the output again on each probe. A Private request stops before the picker
+Choose one monitor in the KDE picker. Its logical size and any reported
+origin must identify one enabled output. When the portal omits position,
+identical logical resolutions are ambiguous. Reconnect after changing the
+layout, scale or attached displays. The plugin checks the layout generation
+and reads presentation time from the shared monitor on every snapshot.
+
+Frame coordinates use the encoded image size. The client maps pixel centers
+through the capture region into global logical points, then subtracts the
+output origin for portal input. Changing a crop, visible Private regions or
+frame dimensions invalidates retained coordinates. A Private request stops before the picker
 because the KDE window stream lacks owner evidence. It never falls back
 to a monitor. Other compositors cannot supply the required KWin checks.
 
