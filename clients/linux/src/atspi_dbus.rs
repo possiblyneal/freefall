@@ -423,6 +423,18 @@ impl Source for DbusSource {
         use freefall_client_core::backend::FieldEdit;
         const SELECTION: &str = "selection_unverified";
         const WRITE: &str = "action_unverified: could not confirm replacement";
+        if let FieldEdit::Answer(text) = edit {
+            return self.insert_checked(o, Some(value), text, true, || Ok(()));
+        }
+        if matches!(edit, FieldEdit::Destination) {
+            if value.encode_utf16().count() >= crate::atspi::MAX_TEXT as usize
+                || self.matches_value(o, value) != Ok(true)
+                || self.call::<_, i32>(&o.bus, &o.path, TEXT, "GetNSelections", &()) != Ok(0)
+            {
+                return Err(INSERT_UNAVAILABLE.into());
+            }
+            return Ok(());
+        }
         if !fully_shown(value) {
             return Err(INSERT_UNAVAILABLE.into());
         }
@@ -469,7 +481,7 @@ impl Source for DbusSource {
     }
 
     fn insert_text(&mut self, o: &ObjRef, value: &str, text: &str) -> Result<(), String> {
-        self.insert_checked(o, Some(value), text, || Ok(()))
+        self.insert_checked(o, Some(value), text, false, || Ok(()))
     }
 }
 
@@ -484,7 +496,7 @@ impl DbusSource {
         if !interfaces.iter().any(|i| i == EDITABLE) {
             return Err("bad_command: field does not support Unicode typing".into());
         }
-        self.insert_checked(o, None, text, verify)
+        self.insert_checked(o, None, text, true, verify)
     }
 
     fn insert_checked(
@@ -492,6 +504,7 @@ impl DbusSource {
         o: &ObjRef,
         value: Option<&str>,
         text: &str,
+        check_caret: bool,
         verify: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         let caret: i32 = self.prop(&o.bus, &o.path, TEXT, "CaretOffset").unwrap_or(-1);
@@ -522,15 +535,15 @@ impl DbusSource {
         // A portal and focus check can take several bus round trips. The
         // application may have moved its caret or selected text meanwhile.
         verify()?;
-        if value.is_none() {
-            // Drive cannot safely emulate replacing a selection with two edits.
-            if caret < 0
+        if check_caret
+            && (caret < 0
                 || self.call::<_, i32>(&o.bus, &o.path, TEXT, "GetNSelections", &()) != Ok(0)
                 || self.prop::<i32>(&o.bus, &o.path, TEXT, "CaretOffset") != Ok(caret)
-                || self.matches_value(o, &format!("{prefix}{suffix}")) != Ok(true)
-            {
-                return Err("stale_target".into());
-            }
+                || self.matches_value(o, &format!("{prefix}{suffix}")) != Ok(true))
+        {
+            return Err("stale_target".into());
+        }
+        if value.is_none() {
             let flags: Vec<u32> = self.call(&o.bus, &o.path, ACCESSIBLE, "GetState", &())?;
             if !crate::atspi::has_state(&flags, crate::atspi::state::FOCUSED) {
                 return Err("off_target_window".into());
@@ -843,6 +856,7 @@ mod tests {
         }
         *widget.0.lock().unwrap() = "AB".into();
         assert_eq!(src.edit_field(&field, "AB", FieldEdit::SelectAll), Ok(()));
+        assert!(src.edit_field(&field, "AB", FieldEdit::Answer("x")).is_err());
         assert_eq!(
             src.edit_field(&field, "ABC", FieldEdit::Replace("new")),
             Err("stale_target".into())

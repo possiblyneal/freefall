@@ -862,3 +862,24 @@ def test_background_slider_bounds():
     assert (grid_to_px(32, W), grid_to_px(105, H)) == (4, 10)
     assert (grid_to_px(664, W), grid_to_px(156, H)) == (84, 14)
     assert " to " not in t.lines()[0]
+
+
+def test_background_insert_uses_the_verified_field_for_approval():
+    async def run():
+        async with client(platform="linux") as (ws, s):
+            await send(
+                ws, "ax.elements", **payload(dict(FIELD, role="field", placeholder="Credit card number"), SEARCH)
+            )
+            await send(ws, "answer.insert", text="Reply", element=dict(table="t1", n=1))
+            q = await until(ws, "confirm.request")
+            assert "Credit card number" in q["summary"]
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"] == 'type #1 "Reply"'
+            assert cmd["cmd_id"].startswith("insert_") and cmd["element"] == dict(table="t1", n=1)
+            await send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)])
+            await s.job
+            await send(ws, "answer.insert", text="Reply", element=dict(table="old", n=1))
+            await until(ws, "error", code="insert")
+
+    asyncio.run(run())

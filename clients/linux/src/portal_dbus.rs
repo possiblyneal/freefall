@@ -657,6 +657,11 @@ fn frame_time(now: Instant, now_ns: i64, pts: i64) -> Option<Instant> {
 }
 
 impl Capture for PortalCapture {
+    fn foreground_process(&self) -> Option<TargetBinding> {
+        self.session.active().ok()?;
+        self.guard.foreground_process()
+    }
+
     fn set_see_freefall(&mut self, see: bool) {
         self.see = see;
     }
@@ -1172,7 +1177,7 @@ fn guarded_post(
 }
 
 impl Input for RemoteInput {
-    fn check_open(&self, mode: Mode) -> Result<(), String> {
+    fn check_open(&self, mode: Mode, _deadline: std::time::Instant) -> Result<(), String> {
         if mode == Mode::Drive {
             self.verify_drive()?;
         }

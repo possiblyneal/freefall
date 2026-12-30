@@ -644,6 +644,7 @@ RECOVERY_HINTS = {
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
     "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
     "in an app that is already open.",
+    "private_link_unverified": "Private links need a single compatible handler verified for the shared process. No link was sent.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     # Mac, Background mode: a click in a Chrome or Electron page that found
@@ -1401,20 +1402,19 @@ class SessionBrain(Brain):
             return None
         if resolve_platform(s.platform) != "linux":
             return super().planner_notes()
-        # A Private target string is a selector, not a verified executable.
-        # KDE reports the active executable with fresh whole-screen captures.
-        name = s.state.get("frontmost_bundle")
-        if (
-            s.capture_mode != "screen"
-            or s.target_app
-            or s.frames_held
-            or not isinstance(name, str)
-            or not name
-            or name != s.state.get("frontmost_app")
-            or "/" in name
-            or time.monotonic() - s.state_t > 2
-            or s.state_t < s.focus_moved_t + FOCUS_REPORT_LAG_S
-        ):
+        if s.closing or s.frame_hold() or not 0 <= time.monotonic() - s.state_t <= 2:
+            return None
+        if s.private_capture:
+            # The selector can be a window name. Only the client has the
+            # bound process and can verify its executable.
+            name = s.private_executable
+        elif s.capture_mode == "screen" and not s.target_app:
+            name = s.state.get("frontmost_bundle")
+            if name != s.state.get("frontmost_app") or s.state_t < s.focus_moved_t + FOCUS_REPORT_LAG_S:
+                return None
+        else:
+            return None
+        if not isinstance(name, str) or not name or "/" in name or not name.isprintable() or len(name) > 255:
             return None
         match = self.app_notes.for_app(name)
         return match if match and match[0] == name else None

@@ -814,6 +814,7 @@ def test_linux_background_type_uses_the_listed_field_without_a_model(monkeypatch
         # stop stays an app, and a host keeps its https link.
         ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
         ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
+        ("open example.com", 'open "https://example.com"', "private_link_unverified", "No link was sent"),
         ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
     ],
 )

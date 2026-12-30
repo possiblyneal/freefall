@@ -29,6 +29,7 @@ pub(super) struct Runtime {
     panel_field: Option<String>,
     answer_task: Option<Value>,
     answer_field: Option<String>,
+    offered_answer: Option<String>,
     insert: Option<String>,
     confirmation: Option<String>,
     hold: Option<String>,
@@ -58,6 +59,7 @@ impl Runtime {
             panel_field: None,
             answer_task: None,
             answer_field: None,
+            offered_answer: None,
             insert: None,
             confirmation: None,
             hold: None,
@@ -412,10 +414,27 @@ impl Runtime {
         Ok(())
     }
 
+    fn begin_answer(&mut self, c: &mut Session) -> Result<(), String> {
+        if c.cfg.mode == Mode::Background && c.stopped() {
+            c.resume_input();
+            c.capture_once()?;
+            self.report_hold(c)?;
+        }
+        self.answer_task = None;
+        self.offered_answer = None;
+        self.answer_field = if c.cfg.mode == Mode::Background {
+            c.editable_field()
+        } else {
+            self.panel_field.take()
+        };
+        Ok(())
+    }
+
     fn clear_insert(&mut self) {
         self.panel_field = None;
         self.answer_task = None;
         self.answer_field = None;
+        self.offered_answer = None;
         self.insert = None;
     }
 
@@ -445,7 +464,7 @@ impl Runtime {
         let cmd = match cmd {
             Command::Key(Shortcut::Talk(down)) => {
                 if down && !self.panel_open {
-                    self.panel_field = c.editable_field();
+                    self.panel_field = (c.cfg.mode == Mode::Drive).then(|| c.editable_field()).flatten();
                 }
                 Command::Ptt { down, pointer: None }
             }
@@ -470,7 +489,7 @@ impl Runtime {
             Command::Memory { text } => c.set_memory(&text)?,
             Command::Prepare | Command::Key(Shortcut::Open) => {
                 if !self.panel_open {
-                    self.panel_field = c.editable_field();
+                    self.panel_field = (c.cfg.mode == Mode::Drive).then(|| c.editable_field()).flatten();
                     self.panel_open = c.cfg.mode == Mode::Drive && self.hold.is_none();
                     c.panel_transition()?;
                 }
@@ -495,9 +514,11 @@ impl Runtime {
             }
             Command::Text { text } if !text.trim().is_empty() => {
                 Session::reset_input_interrupt();
+                self.begin_answer(c)?;
+                if self.hold.is_some() {
+                    return Ok(true);
+                }
                 c.resume_input();
-                self.answer_task = None;
-                self.answer_field = self.panel_field.take();
                 c.send_text(&text)?;
             }
             Command::Replay { text } if !text.trim().is_empty() => {
@@ -522,6 +543,15 @@ impl Runtime {
                     c.capture_once()?;
                     self.report_hold(c)?;
                 }
+                if c.cfg.mode == Mode::Background
+                    && (self.offered_answer.take().as_ref() != Some(&text)
+                        || self.hold.is_some()
+                        || self.stopping.load(Ordering::Acquire) > 0
+                        || self.halted)
+                {
+                    emit(json!({"type":"inserted","ok":false}));
+                    return Ok(true);
+                }
                 if !text.is_empty() && c.insert_answer(&text, self.answer_field.take())? {
                     self.insert = Some(String::new());
                 } else {
@@ -530,13 +560,15 @@ impl Runtime {
             }
             Command::Ptt { down, pointer } => {
                 if down {
-                    self.answer_task = None;
-                    self.answer_field = self.panel_field.take();
                     if self.settings.voice_local && (remote || created.voice_local != Some(true)) {
                         error("The brain does not keep voice local. Check Settings > Voice.");
                         return Ok(true);
                     }
                     Session::reset_input_interrupt();
+                    self.begin_answer(c)?;
+                    if self.hold.is_some() {
+                        return Ok(true);
+                    }
                 }
                 self.voice.talk(c, &self.settings, self.fake, down, when, pointer)?;
             }
@@ -589,6 +621,22 @@ impl Runtime {
                     && matches!(task.state.as_str(), "stopped" | "failed"))
             {
                 self.answer_field = None;
+            }
+        }
+        if c.cfg.mode == Mode::Background {
+            if let BrainEvent::Say(say) = &event {
+                let text = insert_text(&say.text);
+                let verified = !text.is_empty()
+                    && self.answer_task.is_some()
+                    && self.answer_field.is_some()
+                    && self.hold.is_none()
+                    && !self.halted
+                    && self.stopping.load(Ordering::Acquire) == 0
+                    && self.answer_field == c.editable_field();
+                self.offered_answer = verified.then_some(text);
+                raw["data"]["can_insert"] = json!(verified);
+            } else if raw["type"] == ev::SAY_PARTIAL {
+                self.offered_answer = None;
             }
         }
         match event {
@@ -735,7 +783,9 @@ fn insert_text(text: &str) -> String {
         .join(" ")
         .chars()
         .take(freefall_client_core::lines::MAX_TYPE_CHARS)
-        .collect()
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -772,6 +822,7 @@ mod tests {
     fn answer_insert_strips_bidi_and_control_characters_and_limits_scalars() {
         assert_eq!(insert_text(" a\n\u{200b} b\u{ad}\u{1}\u{202c} "), "a b");
         let limit = freefall_client_core::lines::MAX_TYPE_CHARS;
+        assert_eq!(insert_text(&format!("{} b", "a".repeat(limit - 1))).len(), limit - 1);
         assert_eq!(insert_text(&"é".repeat(limit + 1)).chars().count(), limit);
     }
 }

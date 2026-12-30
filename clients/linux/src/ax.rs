@@ -353,6 +353,10 @@ mod tests {
         ax.src.acted.clear();
         assert_eq!(ax.act(target, &pw, &AxAction::Focus), Ok("ax-focus"));
         assert_eq!(ax.act(target, &pw, &AxAction::Press), Ok("ax-focus"));
+        assert!(
+            ax.edit_field(target, &pw, freefall_client_core::backend::FieldEdit::Destination)
+                .is_err()
+        );
         assert!(ax.act(target, &pw, &AxAction::Insert("x".into())).is_err());
         assert_eq!(
             ax.src.acted,

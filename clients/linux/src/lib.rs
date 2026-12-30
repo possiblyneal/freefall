@@ -453,12 +453,16 @@ mod linux {
                         ax.window = Some(window.clone());
                         Box::new(crate::window::Controls::new(window)?)
                     };
+                    let input = crate::window::NoDesktopInput {
+                        window: ax.window.clone(),
+                        src: ax.src.clone(),
+                    };
                     (
                         Some(owner),
                         Backends {
                             capture,
                             ax: Box::new(ax),
-                            input: Box::new(crate::window::NoDesktopInput),
+                            input: Box::new(input),
                             probe: Box::new(ProcProbe),
                         },
                     )

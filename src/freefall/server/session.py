@@ -514,6 +514,7 @@ class Session:
         # MCP reports them as needing input, not completed.
         self.asked = set()
         self.state = {}
+        self.private_executable = None
         self.state_t = 0.0  # monotonic time of the last client.state
         # When a client.state first named another front app (name or bundle
         # id): its ax_focus, and the next ones for FRONT_STALE_S, may still be
@@ -1269,6 +1270,10 @@ class Session:
                 self.state.pop("frames_held_since", None)
                 self.state.pop("page_unreadable", None)  # absent: the page reads again
                 self.state.update(d)
+                # This identity belongs to App Notes alone. Keep it out of
+                # the planner state, keyboard focus and permission checks.
+                executable = self.state.pop("private_executable", None)
+                self.private_executable = executable if self.private_capture and not self.frames_held else None
                 self.state_t = time.monotonic()
                 front_now = (self.state.get("frontmost_app"), self.state.get("frontmost_bundle"))
                 # Focus can move without a visible pixel or element change.
@@ -1325,7 +1330,7 @@ class Session:
                 # companies, and before any request it queued.
                 self.start_warming()
             case "answer.insert":
-                await self.insert_answer(d.get("text"))
+                await self.insert_answer(d.get("text"), d.get("element"))
             case "draw.event":
                 self.draw_event(d)
             case "live.start":
@@ -2203,6 +2208,7 @@ class Session:
         "open_scheme_refused": "only HTTP, HTTPS and mailto drafts are supported",
         "open_invalid_url": "check the link or mail address",
         "open_not_found": "no app or folder by that name",
+        "private_link_unverified": "Private links need a single compatible handler verified for the shared process. No link was sent.",
         "off_target_app": "this session only acts in its target app",
         "stale_target": "the screen changed; try again",
         "type_not_delivered": "the text did not reach a text field; click the field and try again",
@@ -3045,8 +3051,8 @@ class Session:
             finally:
                 await self.label("Listening")
 
-    async def insert_answer(self, text):
-        """Type an answer Freefall gave into the focused field: one `type`
+    async def insert_answer(self, text, element=None):
+        """Type an answer into the focused field or a verified Background element: one `type`
         line through the same path as MCP act (safety gate, current mode,
         client acknowledgement). Runs as the session job so Stop cancels it."""
         if not isinstance(text, str):
@@ -3072,7 +3078,32 @@ class Session:
                 await self.fresh()
                 brain = self.brain()
                 brain.inserting = True
-                result = await brain.raw(["type " + quote(text)])
+                if element is None:
+                    result = await brain.raw(["type " + quote(text)])
+                else:
+                    # Assess the actual Background destination, independently
+                    # of keyboard focus. The client checks the same reference.
+                    if (
+                        self.mode != "background"
+                        or resolve_platform(self.platform) != "linux"
+                        or not self.private_capture
+                        or not isinstance(element, dict)
+                        or type(n := element.get("n")) is not int
+                    ):
+                        return result
+
+                    def verify(table):
+                        if (
+                            table is None
+                            or table.table != element.get("table")
+                            or (table.get(n) or {}).get("role") != "field"
+                        ):
+                            raise ValueError("stale insertion field")
+
+                    try:
+                        result = await brain.raw([f"type #{n} " + quote(text)], check=verify)
+                    except ValueError:
+                        return result
                 return result
             except AgentActing as exc:
                 # Say why first; the insert error below still closes the app's note.
@@ -3168,6 +3199,7 @@ class Session:
         # A task list must not start its next task while the session closes
         # (the provider warm-up below can take a moment): it reads this.
         self.closing = True
+        self.private_executable = None
         for future in list(self.pending.values()):
             if not future.done():
                 future.set_result(None)

@@ -73,6 +73,18 @@ class App:
 
 
 class Bus:
+    interfaces = ["org.freedesktop.Application"]
+    fail = False
+
+    def lookup_interface(self, name):
+        if name in self.interfaces:
+            signatures = ["as", "a{sv}"]
+            if name == "org.gtk.Application":
+                signatures.insert(1, "s")
+            method = SimpleNamespace(in_args=[SimpleNamespace(signature=s) for s in signatures], out_args=[])
+            return SimpleNamespace(lookup_method=lambda key: method if key == "Open" else None)
+        return None
+
     def __init__(self, owner_pid):
         self.owner_pid = owner_pid
         self.calls = []
@@ -83,7 +95,13 @@ class Bus:
         if method == "GetConnectionUnixProcessID":
             assert args == (":1.24",)
             return (self.owner_pid,)
+        if method == "Introspect":
+            assert dest == ":1.24"
+            return ("fixture",)
+        self.interface = interface
         self.calls.append((dest, method, args))
+        if self.fail:
+            raise RuntimeError("Reply lost")
         return ()
 
 
@@ -91,6 +109,7 @@ def launch(name, *apps, dry=False, private=False, previous="", bus=None, activat
     identity = [str(os.getpid()), Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]] if private else []
     gio = SimpleNamespace(
         AppInfo=SimpleNamespace(get_all=lambda: apps),
+        DBusNodeInfo=SimpleNamespace(new_for_xml=lambda xml: bus),
         BusType=SimpleNamespace(SESSION=0),
         DBusCallFlags=SimpleNamespace(NO_AUTO_START=2, NONE=0),
         bus_get_sync=lambda *_: bus,
@@ -159,7 +178,7 @@ def test_browser_routing_dry_run_and_private(tmp_path):
         assert refused.value.code == 22
     with pytest.raises(SystemExit) as ambiguous:
         launch(link, app, App("Other", "other.desktop"), private=True)
-    assert ambiguous.value.code == 22
+    assert ambiguous.value.code == 24
     file = tmp_path / "script"
     file.touch(mode=0o700)
     with pytest.raises(SystemExit) as refused:
@@ -248,3 +267,64 @@ def test_helper_waits_for_permission_and_returns_only_the_desktop_id(tmp_path, a
         parent.sendall(answer)
         assert helper.wait(5) == (10 if answer == b"+" else 1)
         assert parent.recv(512) == (desktop.encode() if answer == b"+" else b"")
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="Linux process binding")
+def test_task_then_foreground_then_default():
+    url = "https://example.org"
+    task = App("Navegador", "org.example.Task.desktop")
+    front = App("Navigateur", "org.example.Front.desktop")
+    task.get_executable = lambda: "/bin/true"
+    defaults = []
+    identity = [str(os.getpid()), Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]]
+    gio = SimpleNamespace(
+        AppInfo=SimpleNamespace(
+            get_all=lambda: [front, task],
+            launch_default_for_uri=lambda uri, _: defaults.append(uri) or True,
+        )
+    )
+
+    def route(previous="", focus=identity):
+        return xdg.dispatch(url, previous, False, None, gio, None, foreground=focus)
+
+    assert route(task.desktop) == (12, "")
+    assert task.calls == [[url]] and not front.calls and not defaults
+    assert route("gone.desktop") == (12, "")
+    assert front.calls == [[url]] and not defaults
+    route(focus=[identity[0], "0"])
+    assert defaults == [url]
+    task.get_executable = front.get_executable
+    route()
+    assert defaults == [url, url]
+    task.get_executable = lambda: "/bin/true"
+    xdg.dispatch(url, "", False, None, gio, None, foreground=identity, confirm_front=lambda: False)
+    assert defaults == [url, url, url] and front.calls == [[url]]
+    front.launch_uris = lambda urls, _: front.calls.append(urls) or False
+    with pytest.raises(SystemExit) as failed:
+        route()
+    assert failed.value.code == 1 and front.calls == [[url], [url]] and len(defaults) == 3
+
+
+@pytest.mark.parametrize(
+    "interfaces", [[], ["org.gtk.Application"], ["org.gtk.Application", "org.freedesktop.Application"]]
+)
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="Linux process binding")
+def test_private_interface_selected_before_single_dispatch(interfaces):
+    url = "https://example.org"
+    app = App("Navigateur", "org.example.Web.desktop")
+    bus = Bus(os.getpid())
+    bus.interfaces = interfaces
+    if not interfaces:
+        with pytest.raises(SystemExit) as refused:
+            launch(url, app, private=True, bus=bus)
+        assert refused.value.code == 24 and not bus.calls
+    else:
+        launch(url, app, private=True, bus=bus)
+        gtk = len(interfaces) == 1
+        assert bus.interface == ("org.gtk.Application" if gtk else "org.freedesktop.Application")
+        assert bus.calls == [(":1.24", "Open", ([url], "", {}) if gtk else ([url], {}))]
+        bus.fail = True
+        with pytest.raises(RuntimeError):
+            launch(url, app, private=True, bus=bus)
+        assert len(bus.calls) == 2
+    assert not app.calls

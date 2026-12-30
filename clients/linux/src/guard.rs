@@ -168,6 +168,17 @@ impl Desktop {
         }
     }
 
+    fn foreground_process(&self, output: [i32; 4]) -> Option<freefall_client_core::privacy::TargetBinding> {
+        self.on_output(output).ok()?;
+        let front = self.front().ok()?;
+        if front.own || front.vault || front.indicator {
+            return None;
+        }
+        let pid = front.pid;
+        let start_time = proc::ProcProbe.start_time(pid)?;
+        Some(freefall_client_core::privacy::TargetBinding { pid, start_time })
+    }
+
     fn check_action(&self, output: [i32; 4], baseline: [u64; 5], modifiers: u32) -> Result<(), &'static str> {
         if self.activity != baseline[0] || self.stop != baseline[1] || input_interrupted() {
             return Err(INTERRUPT);
@@ -648,6 +659,10 @@ impl Guard {
         self.display.as_chunks::<4>().0.get(index).copied().ok_or(UNAVAILABLE)
     }
 
+    pub fn foreground_process(&self) -> Option<freefall_client_core::privacy::TargetBinding> {
+        self.desktop(None).ok()?.foreground_process(self.selected_rect().ok()?)
+    }
+
     pub fn visual_context(&self) -> Option<(String, Vec<Rect>)> {
         let (fresh, desk) = self.checked_probe(None).ok()?;
         desk.on_output(self.selected_rect().ok()?).ok()?;
@@ -878,7 +893,12 @@ mod tests {
         raw[12] = "12.25".into();
         let op = Op::Motion { x: 20., y: 20. };
         let output = [0, 0, 40, 40];
+        assert!(desk.foreground_process(output).is_none());
         desk.windows[0].own = false;
+        let browser = desk.foreground_process(output).unwrap();
+        assert_eq!(browser.pid, std::process::id());
+        assert_eq!(Some(browser.start_time), proc::ProcProbe.start_time(browser.pid));
+        assert!(desk.foreground_process([40, 0, 40, 40]).is_none());
         assert!(desk.check(output, [3, 0, 0, 0, 0], &op, 0).is_err());
         assert!(desk.check_action(output, [3, 0, 0, 0, 0], 0).is_err());
         desk.windows[0].indicator = true;

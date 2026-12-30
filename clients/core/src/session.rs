@@ -326,6 +326,7 @@ pub struct Client<T: Transport> {
     refresh_before_capture: bool,
     frame_focus: VecDeque<(u32, String)>,
     pending_insert: Option<(String, String)>,
+    insert_approval: Option<(String, Instant)>,
     asked: std::collections::HashSet<String>,
     pub cfg: ClientConfig,
     t: T,
@@ -338,6 +339,7 @@ pub struct Client<T: Transport> {
     /// Only ax.query needs the mask, and it always uses the newest frame.
     last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
+    private_program: Option<std::path::PathBuf>,
     tables: VecDeque<(String, privacy::ActionTable)>,
     table_since: u32,
     /// The gate-only rows and frame size also have to match for `unchanged`.
@@ -412,6 +414,11 @@ const KEEP_UNREAD: usize = 256;
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
+        let private_program = cfg
+            .scope
+            .binding()
+            .filter(|_| cfg.platform.as_deref() == Some("linux"))
+            .and_then(|target| b.probe.executable(target.pid));
         Client {
             interactive: false,
             takeover_pending: false,
@@ -422,6 +429,7 @@ impl<T: Transport> Client<T> {
             refresh_before_capture: false,
             frame_focus: VecDeque::new(),
             pending_insert: None,
+            insert_approval: None,
             asked: Default::default(),
             cfg,
             t,
@@ -433,6 +441,7 @@ impl<T: Transport> Client<T> {
             frames: VecDeque::new(),
             last_keep: None,
             guard,
+            private_program,
             tables: VecDeque::new(),
             table_since: 0,
             last_table_context: None,
@@ -800,6 +809,9 @@ impl<T: Transport> Client<T> {
             .as_secs_f64();
         let focus = self.b.capture.frame_focus_identity();
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
+            if self.private_program.is_some() {
+                self.send_state(self.b.input.held(), Point { x: 0., y: 0. }, None)?;
+            }
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
@@ -1052,6 +1064,13 @@ impl<T: Transport> Client<T> {
         }
         if !approved {
             self.pending_insert = None;
+        }
+        if self.cfg.mode == Mode::Background && self.pending_insert.is_some() {
+            self.insert_approval = q
+                .command
+                .clone()
+                .filter(|id| approved && id.starts_with("insert_"))
+                .map(|id| (id, q.start));
         }
         if approved && self.cfg.mode == Mode::Drive {
             // Let the overlay resize. The next capture tick publishes
@@ -1470,7 +1489,7 @@ impl<T: Transport> Client<T> {
         }
         // An insertion is a one-shot capability. A later command cannot
         // reuse it, even under a new id or after an approval.
-        if self.cfg.mode == Mode::Drive
+        if (self.cfg.mode == Mode::Drive || self.linux_background())
             && (self.pending_insert.is_some() || c.cmd_id.starts_with("insert_"))
             && !matches!(&line, Line::Release { key } if key == "all")
         {
@@ -1478,10 +1497,32 @@ impl<T: Transport> Client<T> {
                 return Err("stale_target".into());
             };
             if !c.cmd_id.starts_with("insert_")
-                || !matches!(&line, Line::Type {text} if *text == answer)
-                || self.editable_field().as_ref() != Some(&original)
+                || (self.cfg.mode == Mode::Drive
+                    && (!matches!(&line, Line::Type {text} if *text == answer)
+                        || self.editable_field().as_ref() != Some(&original)))
             {
                 return Err("stale_target".into());
+            }
+            if self.linux_background() {
+                let approval = self.insert_approval.take();
+                if (approval.is_some() || self.requires_decision.contains(&c.cmd_id) || c.confirmed == Some(true))
+                    && !approval.is_some_and(|(id, t)| id == c.cmd_id && t.elapsed() < CONFIRM_TIMEOUT)
+                {
+                    return Err("stale_target".into());
+                }
+                let (token, target, row) = self.background_destination().ok_or("stale_target")?;
+                let reference = c.element.as_ref().ok_or("stale_target")?;
+                if token != original
+                    || row.n != Some(reference.n)
+                    || self.tables.back().is_none_or(|(id, _)| id != &reference.table)
+                    || !matches!(&line,Line::TypeElement{n,text} if *n==reference.n && *text==answer)
+                    || !self.dispatched.insert(c.cmd_id.clone())
+                {
+                    return Err("stale_target".into());
+                }
+                self.b.ax.edit_field(target, &row, FieldEdit::Answer(&answer))?;
+                self.record_action();
+                return Ok(json!({"via":"ax-insert","verified":true}));
             }
         }
         if self.linux_background() && matches!(&line,Line::Press{keys} if keys==&["ctrl","a"] || keys==&["control","a"])
@@ -1520,7 +1561,11 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
-            return self.open(target, c.activate.unwrap_or(false));
+            let observed = self.open(target, c.activate.unwrap_or(false))?;
+            if self.linux_background() && observed.get("open").and_then(Value::as_str) == Some("url") {
+                self.dispatched.insert(c.cmd_id.clone());
+            }
+            return Ok(observed);
         }
         let mapping = if plan::needs_mapping(&line) {
             let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
@@ -1702,8 +1747,8 @@ impl<T: Transport> Client<T> {
     }
 
     fn open(&mut self, name: &str, activate: bool) -> Result<Value, String> {
-        if let Some(open) = self.b.input.opener() {
-            let binding = self.binding();
+        let binding = self.binding();
+        if let Some(open) = self.b.input.opener_for(binding, name) {
             if let Some(target) = binding {
                 if self.b.probe.start_time(target.pid) != Some(target.start_time) {
                     return Err("target_exited".into());
@@ -1718,9 +1763,15 @@ impl<T: Transport> Client<T> {
                     return Err("target_not_shown".into());
                 }
             }
-            let kind = open(name, self.cfg.mode, activate, binding, &mut self.opened_app, &|| {
-                self.b.input.check_open(self.cfg.mode)
-            })?;
+            let kind = open(
+                name,
+                self.cfg.mode,
+                activate,
+                binding,
+                &mut self.opened_app,
+                &|| self.b.capture.foreground_process(),
+                &|deadline| self.b.input.check_open(self.cfg.mode, deadline),
+            )?;
             let via = if self.cfg.mode == Mode::DryRun {
                 "dry-run"
             } else {
@@ -1973,7 +2024,28 @@ impl<T: Transport> Client<T> {
         }
         self.b.capture.desktop_context(identity, point)
     }
+    fn private_executable(&self) -> Option<String> {
+        let original = self.private_program.as_ref()?;
+        let target = self.binding()?;
+        if self.stopped
+            || self.seq == 0
+            || self.capture_revoked()
+            || self.frames_held.is_some()
+            || self.b.capture.privacy_hold().is_some()
+            || self.b.probe.start_time(target.pid) != Some(target.start_time)
+            || self.b.probe.executable(target.pid).as_ref() != Some(original)
+            || self.b.probe.start_time(target.pid) != Some(target.start_time)
+        {
+            return None;
+        }
+        let name = original.file_name()?.to_str()?;
+        (name.len() <= 255 && !name.chars().any(char::is_control)).then(|| name.to_owned())
+    }
+
     fn report_desktop(&mut self) -> Result<(), String> {
+        if self.private_program.is_some() {
+            return self.send_state(self.b.input.held(), Point { x: 0., y: 0. }, None);
+        }
         if !self.has_desktop_context() {
             return Ok(());
         }
@@ -2007,6 +2079,7 @@ impl<T: Transport> Client<T> {
         let state = ClientState {
             focus_changed: (identity != self.reported_desktop).then_some(true),
             frontmost_bundle: app.clone(),
+            private_executable: self.private_executable(),
             // A role with no name cannot prove what Return or Delete would do.
             focus_role: context.as_ref().map(|c| c.role.clone()),
             pointer_role: context
@@ -2017,7 +2090,9 @@ impl<T: Transport> Client<T> {
             frontmost_app: app.or_else(|| privacy::frontmost_for_wire(frontmost, &self.cfg.scope)),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
-            ax_focus: if self.frames_held.is_some() {
+            // Private identity heartbeats also update the server's focus
+            // timestamp. Only a settled AX reread may restore focus after a command.
+            ax_focus: if self.frames_held.is_some() || (self.private_program.is_some() && !self.focus_settled) {
                 None
             } else {
                 self.reported_focus.clone()

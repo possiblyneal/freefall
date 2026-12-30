@@ -1131,8 +1131,14 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
         }
 
         fn opener(&self) -> Option<freefall_client_core::backend::Opener> {
-            Some(|name, mode, activate, target, _, check| {
-                check()?;
+            Some(|name, mode, activate, target, _, _, check| {
+                check(std::time::Instant::now() + T)?;
+                if name == "https://example.org/success" {
+                    return Ok("url");
+                }
+                if name == "https://example.org" {
+                    return Err("action_unverified: delivery".into());
+                }
                 assert_eq!(name, "Kate");
                 assert_eq!(mode, Mode::Background);
                 assert!(activate);
@@ -1141,7 +1147,7 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
             })
         }
 
-        fn check_open(&self, mode: Mode) -> Result<(), String> {
+        fn check_open(&self, mode: Mode, _deadline: std::time::Instant) -> Result<(), String> {
             if mode == Mode::Drive {
                 return Err("overlay_missing".into());
             }
@@ -1159,6 +1165,7 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
         backends.input = Box::new(Desktop);
         let mut cfg = ClientConfig::new("freefall-linux/0.4");
         cfg.mode = mode;
+        cfg.platform = Some("linux".into());
         cfg.drive_consent = true;
         let mut brain = Brain(brain_end);
         brain.say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
@@ -1171,6 +1178,21 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
             assert_eq!(result[0]["error"], "overlay_missing");
         } else {
             assert_eq!(result[0]["observed"], json!({"via":"workspace", "open":"app"}));
+            let link = json!([{"cmd_id":"web","line":"open \"https://example.org\"","mode":"background"}]);
+            assert_eq!(
+                command(&mut brain, &mut c, link.clone())[0]["observed"]["unverified"],
+                "delivery"
+            );
+            assert_eq!(
+                command(&mut brain, &mut c, link)[0]["error"],
+                "bad_command: action already attempted"
+            );
+            let sent = json!([{"cmd_id":"sent","line":"open \"https://example.org/success\"","mode":"background"}]);
+            assert_eq!(command(&mut brain, &mut c, sent.clone())[0]["ok"], true);
+            assert_eq!(
+                command(&mut brain, &mut c, sent)[0]["error"],
+                "bad_command: action already attempted"
+            );
             let press = json!([{"cmd_id":"c2","line":"press a","mode":"background"}]);
             assert_eq!(command(&mut brain, &mut c, press)[0]["ok"], false);
         }
@@ -2731,4 +2753,81 @@ fn private_background_click_cannot_reach_through_blank_dialog_space() {
         assert_eq!(h.acted.borrow().is_empty(), covered);
         assert!(h.posted.borrow().is_empty());
     }
+}
+
+#[test]
+fn private_executable_is_rechecked_before_history_replay() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    struct Probe(Rc<Cell<u64>>, Rc<Cell<&'static str>>);
+    impl privacy::ProcessProbe for Probe {
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            assert_eq!(pid, APP.pid);
+            Some(self.0.get())
+        }
+        fn executable(&self, pid: u32) -> Option<std::path::PathBuf> {
+            assert_eq!(pid, APP.pid);
+            Some(self.1.get().into())
+        }
+    }
+    let (t, peer) = mem_pair();
+    let mut brain = Brain(peer);
+    let (mut b, h) = fakes::backends(Some(APP));
+    let start = Rc::new(Cell::new(APP.start_time));
+    let path = Rc::new(Cell::new("/usr/bin/kate"));
+    b.probe = Box::new(Probe(start.clone(), path.clone()));
+    let mut cfg = ClientConfig::new("freefall-linux/0.1");
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "mail".into(),
+    };
+    let mut c = Client::new(cfg, t, b);
+    brain.say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
+    c.start(T).unwrap();
+    brain.expect("session.create");
+    let mut field = button("Submit", [10, 10, 60, 20], true);
+    field.focused = true;
+    *h.tree.borrow_mut() = vec![field];
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    c.replay("summary").unwrap();
+    let state = brain.expect("client.state");
+    assert_eq!(state["private_executable"], "kate");
+    assert_eq!(state["frontmost_app"], Value::Null);
+    assert!(!state.to_string().contains("/usr/bin"));
+    brain.expect("input.text.append");
+    assert_eq!(state["ax_focus"]["title"], "Submit");
+    // An identity refresh must not promote an unsettled AX sample to
+    // fresh focus just because the server receives it later.
+    let cmds = json!([{"cmd_id":"c_1", "line":"click 10 10", "frame_seq":1, "mode":"dry-run"}]);
+    assert_eq!(command(&mut brain, &mut c, cmds)[0]["ok"], true);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    std::thread::sleep(freefall_client_core::session::FOCUS_SETTLE);
+    c.replay("summary").unwrap();
+    let state = brain.expect("client.state");
+    assert_eq!(state["private_executable"], "kate");
+    assert!(state["ax_focus"].is_null(), "{state}");
+    brain.expect("input.text.append");
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    c.replay("summary").unwrap();
+    assert_eq!(brain.expect("client.state")["ax_focus"]["after_cmd"], "c_1");
+    brain.expect("input.text.append");
+    // A different executable, even with the same filename, is not this app.
+    path.set("/opt/other/kate");
+    c.replay("summary").unwrap();
+    assert!(brain.expect("client.state").get("private_executable").is_none());
+    brain.expect("input.text.append");
+    path.set("/usr/bin/kate");
+    start.set(APP.start_time + 1);
+    c.replay("summary").unwrap();
+    assert!(brain.expect("client.state").get("private_executable").is_none());
+    brain.expect("input.text.append");
+    start.set(APP.start_time);
+    h.windows.borrow_mut().clear();
+    assert!(!c.capture_once().unwrap());
+    let hold = brain.expect("client.state");
+    assert!(hold["frames_held"].is_string() && hold.get("private_executable").is_none());
 }
