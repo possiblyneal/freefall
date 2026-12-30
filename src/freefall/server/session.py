@@ -1247,7 +1247,7 @@ class Session:
                 front_before = (
                     (self.state.get("frontmost_app"), self.state.get("frontmost_bundle")) if self.state_t else None
                 )
-                self.state.pop("ax_focus", None)
+                focus_before = self.state.pop("ax_focus", None)
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
@@ -1261,6 +1261,10 @@ class Session:
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 front_now = (self.state.get("frontmost_app"), self.state.get("frontmost_bundle"))
+                # Focus can move without a visible pixel or element change.
+                # Expire the observation even if focus later moves back.
+                if focus_before != self.state.get("ax_focus") or front_now != (front_before or (None, None)):
+                    self.observation_generation += 1
                 if front_before is not None and front_now != front_before:
                     self.front_changed_t = self.state_t
                 if "drive_consent" in d:

@@ -285,3 +285,27 @@ def test_switched_dry_run_simulates_private_controls(monkeypatch):
                 assert "simulated" in result[0] and "(ok)" in result[0]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", [{"frontmost_app": "Other"}, {"ax_focus": {"role": "field", "title": "Address"}}])
+def test_reported_target_change_expires_observation_even_after_return(monkeypatch, change):
+    async def run():
+        async with running(monkeypatch) as (bridge, url), desktop(url, mode="drive") as ws:
+            original = dict(frontmost_app="Fixture", ax_focus={"role": "field", "title": "Name"})
+
+            async def report(state):
+                await send(ws, "client.state", **state)
+                await send(ws, "bad")
+                await until(ws, "error")
+
+            await report(original)
+            seen = await bridge.call("observe")
+            await report(original)
+            assert (await bridge.call("observe"))["observation"] == seen["observation"]
+            await report(original | change)
+            await report(original)
+            async with asyncio.timeout(3):
+                with pytest.raises(ValueError, match="stale"):
+                    await bridge.call("act", lines=["press tab"], observation=seen["observation"])
+
+    asyncio.run(run())
