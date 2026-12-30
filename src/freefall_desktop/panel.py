@@ -1,7 +1,7 @@
 """Tray command box. The Rust session alone owns input and capture."""
 
 from math import exp
-from time import monotonic
+from time import time
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QProgressBar,
     QScrollArea,
-    QListWidget,
     QDialog,
     QDialogButtonBox,
 )
@@ -20,6 +19,9 @@ from freefall import accounts, __version__
 from freefall.redact import redact
 from freefall.commands import MAX_TYPE_CHARS
 from freefall.server.session import insert_text
+from . import storage
+from .memory import sensitive_request
+from .history import History, ACTIONS, CLOCKS, saved_task, restored
 from .config import MODES, KEYS, PROVIDERS
 from .settings import label, row, button, modes, display
 
@@ -111,9 +113,14 @@ class Panel(QWidget):
         self.reconnecting = False
         self.current = None
         self.consent = None
-        self.history = QListWidget()
-        self.history.setWindowTitle("Freefall History")
-        self.history.resize(600, 440)
+        self.queued_replay = None
+        self.history = History(self.replay)
+        self.archive = p.directory / "history.json"
+        try:
+            self.tasks = restored(storage.read(self.archive, []))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            self.archive = None
+            self.history.notice.setText("Could not load History. New tasks will stay in this session.")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 9)
         self.status = label("Not connected")
@@ -212,7 +219,9 @@ class Panel(QWidget):
         self.clock.start()
         self.refresh()
         self.resize(max(360, self.minimumSizeHint().width()), 510)
+        self.update_tasks(save=False)
         runtime.event.connect(self.receive)
+        p.memory.changed.connect(self.sync_memory)
 
     def refresh(self):
         p = self.p
@@ -349,9 +358,43 @@ class Panel(QWidget):
             self.level = 0
         self.meter.setValue(round(self.level * 100))
 
+    def replay(self, task):
+        if (
+            self.current
+            or self.status.text() in ("Thinking", "Working", "Waiting")
+            or self.held
+            or self.pending
+            or self.live.isChecked()
+            or self.mic.isChecked()
+            or self.queued_replay
+        ):
+            self.history.notice.setText("Finish or stop the current request before replaying.")
+            return
+        if self.p["mode"] != "dry-run":
+            self.pick("dry-run")
+        self.queued_replay = (task["title"], self.p.consent_summary())
+        if self.connected:
+            self.send_replay()
+        elif self.status.text() != "Connecting":
+            self.retry()
+
+    def send_replay(self):
+        text, scope = self.queued_replay
+        self.queued_replay = None
+        if (
+            not self.held
+            and self.p.mode == "dry-run"
+            and self.p.consent_summary() == scope
+            and self.runtime.send("replay", text=text)
+        ):
+            self.state("Thinking")
+            self.history.notice.setText("Replaying in Dry-run")
+        else:
+            self.history.notice.setText("Replay cancelled. Check the sharing settings and try again.")
+
     def submit(self):
         text = self.ask.text().strip()
-        if not text or self.pending or self.held:
+        if not text or self.pending or self.held or self.queued_replay:
             return
         if self.p.mode == "drive":
             self.hide()
@@ -365,8 +408,11 @@ class Panel(QWidget):
                 self.retry()
 
     def stop(self):
-        self.reset_task()
+        self.activity.cancel()
+        if self.consent:
+            self.consent.reject()
         self.runtime.send("cancel")
+        self.reset_task()
 
     def reset_task(self):
         self.activity.cancel()
@@ -377,12 +423,14 @@ class Panel(QWidget):
         if not self.connected:
             self.held = False
         self.pending.clear()
+        self.queued_replay = None
         self.ask.setEnabled(True)
         self.live.setChecked(False)
         self.microphone(False)
         self.detail.setText("Talk while it watches and acts")
         for task in self.tasks.values():
-            if task["state"] == "active":
+            if task["state"] in ("active", "queued"):
+                task["end"] = time()
                 task["state"] = "stopped"
         self.current = None
         self.update_tasks()
@@ -413,36 +461,58 @@ class Panel(QWidget):
 
     def tick(self):
         if self.current:
-            seconds = int(monotonic() - self.current["start"])
+            seconds = int(time() - self.current["start"])
             self.elapsed.setText(f"{seconds // 60}:{seconds % 60:02}")
 
-    def update_tasks(self):
+    def update_tasks(self, save=True):
+        finished = [k for k, v in self.tasks.items() if v["state"] not in ("active", "queued")]
+        for old in finished[:-200]:
+            del self.tasks[old]
+        if save and self.archive:
+            try:
+                storage.write(self.archive, [saved_task(t) for t in self.tasks.values()])
+            except (OSError, ValueError):
+                self.history.notice.setText("Could not save History.")
         tasks = list(reversed(self.tasks.values()))
         recent = [t for t in tasks if t["state"] != "active"]
         self.recent.setText("\n".join(t["title"] for t in recent[:3]) or "Nothing yet. Ask for something above.")
-        self.history.clear()
-        for t in tasks:
-            self.history.addItem(t["state"].capitalize() + "   " + t["title"] + "\n" + "\n".join(t["steps"]))
+        self.history.tasks = tasks
+        self.history.filter()
         self.now.setVisible(bool(self.current))
         if self.current:
             self.title.setText(self.current["title"])
             self.steps.setText("\n".join(self.current["steps"]))
             self.tick()
 
+    def sync_memory(self):
+        if self.connected:
+            self.runtime.send("memory", text=self.p.memory.context if self.p["remember"] else "")
+
     def task(self, data):
         key = (self.connection, str(data["task_id"]))
-        t = self.tasks.setdefault(key, dict(start=monotonic(), steps=[]))
+        t = self.tasks.setdefault(key, dict(start=time(), steps=[], actions=[], mode=self.p.mode))
+        notes = data.get("notes")
+        if isinstance(notes, str):
+            notes = [notes]
+        if notes is not None:
+            t["notes"] = [redact(n) for n in notes]
+        t.setdefault("notes", [])
         t.update(title=redact(data["title"]), state=data["state"])
+        if sensitive_request(t["title"]):
+            t.update(title="type [typed text]" if t["title"].lower().startswith("type ") else "[redacted]", notes=[])
+        if t["state"] in ("done", "stopped"):
+            t.setdefault("end", time())
         if t["state"] == "active":
+            if data.get("origin") == "user" and not t.get("remembered"):
+                t["remembered"] = True
+                if self.p["remember"]:
+                    self.p.memory.record(data["title"])
             self.current = t
             self.state("Working")
         elif self.current is t:
             self.current = None
             self.activity.cancel()
             self.state("Done" if t["state"] == "done" else "Ready")
-        finished = [k for k, v in self.tasks.items() if v["state"] != "active"]
-        for old in finished[:-200]:
-            del self.tasks[old]
         self.update_tasks()
 
     def receive(self, event):
@@ -488,6 +558,8 @@ class Panel(QWidget):
             if not self.connected:
                 self.connection += 1
             self.connected = True
+            if self.p["remember"] and self.p.memory.context:
+                self.sync_memory()
             self.reconnecting = False
             self.local_voice = data.get("voice_local", self.local_voice)
             if data.get("missing_key_env"):
@@ -500,6 +572,8 @@ class Panel(QWidget):
             self.retry_button.hide()
             self.state("Ready")
             self.refresh()
+            if self.queued_replay:
+                self.send_replay()
             if self.pending:
                 self.pending.clear()
                 self.ask.setEnabled(True)
@@ -532,6 +606,7 @@ class Panel(QWidget):
             if self.held:
                 self.session += 1
                 self.pending.clear()
+                self.queued_replay = None
                 self.microphone(False)
                 self.live.setChecked(False)
                 self.detail.setText("Talk while it watches and acts")
@@ -554,18 +629,37 @@ class Panel(QWidget):
                 if not steps or detail != steps[-1]:
                     steps.append(redact(detail))
                     del steps[:-50]
-                    self.update_tasks()
+                    self.update_tasks(save=False)
             elif detail:
                 self.message.setText(redact(detail))
+        elif kind in ("clock.report", "step_result"):
+            for (connection, _), task in reversed(self.tasks.items()):
+                if connection != self.connection:
+                    continue
+                for step in task["actions"]:
+                    if step["id"] == data["cmd_id"]:
+                        if kind == "step_result":
+                            step["ok"] = data["ok"]
+                        else:
+                            step["clock"] = {
+                                k: data[k]
+                                for k in CLOCKS
+                                if isinstance(data.get(k), (float, int)) and 0 <= data[k] < 1e10
+                            }
+                        self.update_tasks(save="end" in task)
+                        return
         elif kind == "computer.commands" and self.current:
             for cmd in data.get("cmds", []):
                 verb = cmd["line"].partition(" ")[0]
+                if verb not in ACTIONS:
+                    continue
+                self.current["actions"].append(dict(id=cmd["cmd_id"], verb=verb, ok=None, clock={}))
                 self.current["steps"].append(
                     {"type": "Type text", "press": "Press", "open": "Open", "click": "Click"}.get(
                         verb, verb.capitalize()
                     )
                 )
-            self.update_tasks()
+            self.update_tasks(save=False)
         elif kind in ("say", "say.partial", "error"):
             if kind == "say.partial" and data.get("withdrawn"):
                 self.answer.hide()

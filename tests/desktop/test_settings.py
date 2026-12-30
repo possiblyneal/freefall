@@ -13,7 +13,8 @@ from freefall_desktop.settings import Settings, portal
 
 
 @pytest.fixture
-def prefs(tmp_path):
+def prefs(tmp_path, monkeypatch):
+    monkeypatch.setattr("freefall_desktop.settings.applications", lambda: ["kate", "kate2"])
     return config.Preferences(QSettings(str(tmp_path / "prefs.ini"), QSettings.IniFormat))
 
 
@@ -110,7 +111,7 @@ def test_settings_pages(prefs):
     settings.close()
 
 
-@pytest.mark.parametrize("page", ["Voice", "Shortcuts"])
+@pytest.mark.parametrize("page", ["Voice", "Shortcuts", "Memory", "App Notes"])
 def test_form_instructions_fit_their_field(prefs, page):
     from PySide6.QtWidgets import QLabel
 
@@ -428,3 +429,57 @@ def test_no_brain_and_unresponsive_worker_shutdown(prefs, monkeypatch):
     assert "did not answer" in events[-1]["message"]
     assert client.worker is None
     proc.kill.assert_called_once()
+
+
+def test_manage_app_notes_with_cli(prefs, monkeypatch):
+    from freefall.app_notes import AppNotes
+    from PySide6.QtWidgets import QMessageBox
+
+    app = QApplication.instance() or QApplication([])
+    settings = Settings(prefs, lambda: None, lambda: None)
+    settings.open_page("App Notes")
+    notes = settings.notes
+    notes.app.setCurrentText("kate")
+    notes.line.setText("Use plain text")
+    store = AppNotes.in_data_dir(prefs.directory)
+    with store._locked():
+        notes.add.click()
+        assert "Try again" in notes.message.text()
+        assert notes.line.text() == "Use plain text"
+    notes.add.click()
+    assert store.all() == {"kate": ["Use plain text"]}
+    store.add("mail", "Short subjects")
+    settings.open_page("App Notes")
+    notes = settings.notes
+    notes.rows.setCurrentRow(0)
+    notes.line.setText("Use markdown")
+    notes.edit.click()
+    assert store.all()["kate"] == ["Use markdown"]
+    notes.rows.setCurrentRow(0)
+    notes.remove.click()
+    assert store.all() == {"mail": ["Short subjects"]}
+    for answer in (QMessageBox.No, QMessageBox.Yes):
+        monkeypatch.setattr(QMessageBox, "question", lambda *args, reply=answer: reply)
+        notes.clear.click()
+        assert bool(store.all()) == (answer == QMessageBox.No)
+    settings.close()
+    app.processEvents()
+
+
+@pytest.mark.parametrize("typed", ["Kate", "kat"])
+def test_notes_tab_keeps_exact_executable(prefs, typed):
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import Qt
+
+    app = QApplication.instance() or QApplication([])
+    settings = Settings(prefs, lambda: None, lambda: None)
+    settings.open_page("App Notes")
+    app.processEvents()
+    editor = settings.notes
+    editor.app.setFocus()
+    QTest.keyClicks(editor.app, typed)
+    QTest.keyClick(editor.app, Qt.Key_Tab)
+    QTest.keyClicks(editor.line, "Keep tabs")
+    editor.add.click()
+    assert editor.store.all() == {typed: ["Keep tabs"]}
+    settings.close()
