@@ -176,6 +176,7 @@ def applications():
 
 class Preferences(QObject):
     selection_changed = Signal()
+    accounts_changed = Signal()
 
     def __init__(self, store=None):
         super().__init__()

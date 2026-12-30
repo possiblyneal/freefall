@@ -55,9 +55,11 @@ class Desktop:
 
     def initial(self, result):
         if result:
-            (self.p.saved, self.p.accounts, spec), self.p.devices = result
+            (self.p.saved, states, spec), self.p.devices = result
+            if not self.settings.account_request:
+                self.p.accounts = states
             self.settings.refresh_accounts()
-            if not self.p.store.contains("provider"):
+            if not self.settings.account_request and not self.p.store.contains("provider"):
                 self.p.select(*spec.split(":", 1))
         if not self.p["chosen"] and not self.p["drive_step"] and not self.p["drive_consent"] and ConfirmPill:
             self.p.set("drive_step", True)
@@ -143,12 +145,14 @@ class Desktop:
     def close(self):
         self.restart.stop()
         self.disconnect()
-        for proc in (self.settings.login, self.settings.download):
-            if proc:
-                proc.terminate()
-                if not proc.waitForFinished(1000):
-                    proc.kill()
-                    proc.waitForFinished(1000)
+        if self.settings.login:
+            self.settings.cancel_login(closing=True)
+        proc = self.settings.download
+        if proc:
+            proc.terminate()
+            if not proc.waitForFinished(1000):
+                proc.kill()
+                proc.waitForFinished(1000)
         jobs = self.runtime.findChildren(Job) + self.settings.findChildren(Job)
         for job in jobs:
             job.requestInterruption()

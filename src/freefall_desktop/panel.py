@@ -225,6 +225,7 @@ class Panel(QWidget):
         runtime.speech.status.connect(self.copy_note.setText)
         self.update_tasks(save=False)
         runtime.event.connect(self.receive)
+        self.p.accounts_changed.connect(self.refresh)
         p.memory.changed.connect(self.sync_memory)
 
     def refresh(self):
