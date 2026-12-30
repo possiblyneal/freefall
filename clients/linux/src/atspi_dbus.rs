@@ -258,17 +258,62 @@ impl Source for DbusSource {
 
     fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
         let caret: i32 = self.prop(&o.bus, &o.path, TEXT, "CaretOffset").unwrap_or(-1);
-        let position = if caret >= 0 {
-            caret
-        } else {
-            self.prop(&o.bus, &o.path, TEXT, "CharacterCount").unwrap_or(0)
-        };
+        let count = || self.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount");
+        let before = count().map_err(|_| crate::ax::INSERT_UNAVAILABLE)?;
+        let position = if caret >= 0 { caret } else { before };
+        if before < 0 || position > before {
+            return Err(crate::ax::INSERT_UNAVAILABLE.into());
+        }
         let length = insert_length(text, || self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName"))?;
-        let ok: bool = self.call(&o.bus, &o.path, EDITABLE, "InsertText", &(position, text, length))?;
-        if ok {
-            Ok(())
-        } else {
-            Err("bad_command: the field refused the text".into())
+        // A lost reply can follow a successful edit. Never suggest retrying it.
+        let result = self
+            .conn
+            .call_method(
+                Some(o.bus.as_str()),
+                o.path.as_str(),
+                Some(EDITABLE),
+                "InsertText",
+                &(position, text, length),
+            )
+            .and_then(|reply| reply.body().deserialize::<bool>());
+        const UNCONFIRMED: &str = "at-spi: could not confirm insertion. Check the field before trying again.";
+        match result {
+            // Firefox can acknowledge InsertText without changing the field.
+            // Check growth as well as the slice so existing text cannot pass.
+            Ok(true) => {
+                let confirmed = || -> Result<bool, String> {
+                    let after = count()?;
+                    if after <= before || (after - before) as usize > text.len() {
+                        return Ok(false);
+                    }
+                    // Never read back a field that has become a password.
+                    let role: u32 = self.call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())?;
+                    let name: String = self.call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())?;
+                    if role == crate::atspi::ROLE_PASSWORD_TEXT || crate::atspi::role(&name).1 {
+                        return Ok(false);
+                    }
+                    let end = position + (after - before);
+                    let inserted: String = self.call(&o.bus, &o.path, TEXT, "GetText", &(position, end))?;
+                    Ok(inserted == text)
+                };
+                if confirmed() == Ok(true) {
+                    Ok(())
+                } else {
+                    Err(UNCONFIRMED.into())
+                }
+            }
+            Ok(false) => Err(crate::ax::INSERT_UNAVAILABLE.into()),
+            Err(zbus::Error::MethodError(name, _, _))
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.UnknownMethod"
+                        | "org.freedesktop.DBus.Error.UnknownInterface"
+                        | "org.freedesktop.DBus.Error.NotSupported"
+                ) =>
+            {
+                Err(crate::ax::INSERT_UNAVAILABLE.into())
+            }
+            Err(_) => Err(UNCONFIRMED.into()),
         }
     }
 }
@@ -276,6 +321,108 @@ impl Source for DbusSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Field(std::sync::Arc<std::sync::Mutex<String>>);
+
+    struct Text(Field);
+
+    #[zbus::interface(name = "org.a11y.atspi.Text")]
+    impl Text {
+        #[zbus(property)]
+        fn character_count(&self) -> i32 {
+            self.0.0.lock().unwrap().len() as i32
+        }
+
+        fn get_text(&self, start: i32, end: i32) -> String {
+            self.0.0.lock().unwrap()[start as usize..end as usize].to_owned()
+        }
+    }
+
+    struct Accessible;
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Accessible {
+        fn get_role(&self) -> u32 {
+            60
+        }
+        fn get_role_name(&self) -> &str {
+            "text"
+        }
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.EditableText")]
+    impl Field {
+        async fn insert_text(&self, _position: i32, text: &str, _length: i32) -> zbus::fdo::Result<bool> {
+            match text {
+                "supported" => {
+                    self.0.lock().unwrap().push_str(text);
+                    Ok(true)
+                }
+                "silent" => {
+                    self.0.lock().unwrap().push_str(text);
+                    std::future::pending().await
+                }
+                "noop" => Ok(true),
+                "refused" => Ok(false),
+                "unsupported" => Err(zbus::fdo::Error::UnknownMethod("InsertText".into())),
+                _ => Err(zbus::fdo::Error::Failed("unknown outcome".into())),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn a_silent_insert_is_unconfirmed_and_never_repeated() {
+        let bus = crate::test_bus::TestBus::start();
+        let app = bus.connect();
+        let widget = Field::default();
+        app.object_server().at("/field", widget.clone()).unwrap();
+        app.object_server().at("/field", Text(widget.clone())).unwrap();
+        let field = ObjRef {
+            bus: app.unique_name().unwrap().to_string(),
+            path: "/field".into(),
+        };
+        let conn = crate::bus::connect(bus.connection(), CALL_TIMEOUT).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(DbusSource::fixture(conn).insert_text(&field, "silent"));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(6)).expect("InsertText stalled");
+        assert!(result.unwrap_err().contains("could not confirm"));
+        assert_eq!(*widget.0.lock().unwrap(), "silent");
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn only_definite_insert_refusals_allow_recovery() {
+        let bus = crate::test_bus::TestBus::start();
+        let app = bus.connect();
+        let widget = Field::default();
+        app.object_server().at("/field", widget.clone()).unwrap();
+        app.object_server().at("/field", Text(widget)).unwrap();
+        app.object_server().at("/field", Accessible).unwrap();
+        let field = ObjRef {
+            bus: app.unique_name().unwrap().to_string(),
+            path: "/field".into(),
+        };
+        let mut src = DbusSource::fixture(bus.connect());
+        assert_eq!(src.insert_text(&field, "supported"), Ok(()));
+        assert!(
+            src.insert_text(&field, "noop")
+                .unwrap_err()
+                .contains("could not confirm")
+        );
+        for text in ["refused", "unsupported"] {
+            let error = src.insert_text(&field, text).unwrap_err();
+            assert!(error.starts_with("atspi_insert_unavailable:"), "{error}");
+        }
+        assert!(
+            !src.insert_text(&field, "uncertain")
+                .unwrap_err()
+                .starts_with("atspi_insert_unavailable:")
+        );
+    }
 
     #[test]
     fn insert_length_uses_bytes_except_for_qt_utf16_units() {

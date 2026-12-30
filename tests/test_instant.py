@@ -728,6 +728,23 @@ def test_linux_type_keeps_the_element_id_out_of_the_text(text):
     assert instant.plan(intent, 128, 96) == ['type #8 "hello"']
 
 
+@pytest.mark.parametrize("request_text", ["scroll down", "next tab", "previous tab", "click"])
+def test_linux_background_refuses_instant_pointer_and_key_commands_locally(monkeypatch, request_text):
+    from test_server import until as until_without_commands
+
+    network = NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("background", platform="linux") as (ws, s):
+            await send(ws, "input.text.append", text=request_text)
+            message = (await until_without_commands(ws, "error", code="instant"))["message"]
+            assert "Linux Background" in message and "manually" in message
+            await asyncio.wait_for(s.job, 2)
+            assert not network.calls
+
+    asyncio.run(run())
+
+
 def test_linux_background_type_without_a_client_platform_needs_a_field(monkeypatch):
     as_brain_host(monkeypatch, "linux")
     network = NoNetwork(monkeypatch)

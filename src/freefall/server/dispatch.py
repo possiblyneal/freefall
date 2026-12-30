@@ -989,6 +989,11 @@ def recoverable(error, mode, platform=None):
             return DRIVE_HINTS.get(code)
         return RECOVERY_HINTS.get(code) if code in DRIVE_RETRYABLE else None
     if mode == "background" and resolve_platform(platform) == "linux":
+        if code == "atspi_insert_unavailable":
+            return (
+                "The field cannot accept text through AT-SPI. Do not retry or send keys. "
+                "Use say to ask the user to enter it manually. Drive requires a client with a consent flow."
+            )
         if error.startswith(LINUX_BACKGROUND_REFUSAL):
             return LINUX_BACKGROUND_RECOVERY
         if code == "background_focus":

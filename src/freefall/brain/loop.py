@@ -10507,7 +10507,7 @@ class Brain:
     async def _table_shows_effect(self) -> bool:
         """Public #3394: the pixels did not change, but the app behind the
         window in front (Background mode) did: the client's element table read
-        for a frame captured after the last action differs from the one before
+        after the last action differs from the one before
         it. Never a success by itself: True only lets step_done judge the done
         (verify_done on), and _app_state puts that same table in its question
         (frame_seq at or after the frame it judges). A table that did not
@@ -10525,20 +10525,33 @@ class Brain:
         if frame is None or frame.seq <= self._seq_at_mutation:
             return False
         posted_t, client_t = self._last_dispatch_t or 0.0, self._last_posted_client_t
-        wait_next = getattr(self.ring, "wait_next_after", None)
-        if wait_next is not None:
-            # Rechecked without waiting: the ring holds back a frame whose
-            # split metadata has not arrived yet, so it never counts as after
-            # the line (port of public #3409).
-            frame = await wait_next(self._seq_at_mutation, posted_t, 0, client_t, accepted=frame)
-            if frame is None:
-                return False
-        elif not shows_after(frame, posted_t, client_t):
-            return False
         t = self.elements.for_frame(frame.width, frame.height) if self.elements is not None else None
         # A capped table may miss rows that are still there: it proves nothing.
         if t is None or getattr(t, "truncated", False) or t.frame_seq < frame.seq:
             return False
+        # Wayland may reuse pre-action pixels for a fresh AT-SPI read.
+        # Only the same frame's targeted table change can back this action.
+        if (
+            self.cfg.background
+            and self.cfg.platform == "linux"
+            and not frame.changed
+            and client_t is not None
+            and t.read_t is not None
+            and t.frame_seq == frame.seq
+            and self._last_mutating_cmd is not None
+            and self._last_mutating_cmd.verb in ELEMENT_VERBS
+        ):
+            if t.read_t <= client_t:
+                return False
+        else:
+            wait_next = getattr(self.ring, "wait_next_after", None)
+            if wait_next is not None:
+                # A split frame without its metadata cannot prove timing.
+                frame = await wait_next(self._seq_at_mutation, posted_t, 0, client_t, accepted=frame)
+                if frame is None:
+                    return False
+            elif not shows_after(frame, posted_t, client_t):
+                return False
         if self._table_key() == self._table_at_mutation:
             return False
         before, after = self._table_at_mutation[3], dict(t.elements)

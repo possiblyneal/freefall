@@ -153,6 +153,34 @@ def test_prompt_lists_elements_in_the_models_space():
     assert 'statictext "result-label" = "No search yet"' in t.state_text()
 
 
+@pytest.mark.parametrize("empty", [False, True])
+def test_delayed_table_cannot_replace_newer_bindings_or_notify_live(empty):
+    async def run():
+        store = ElementStore()
+        store.receive(payload(FIELD, seq=1))
+        if empty:
+            store.receive(payload(table="empty", seq=3))
+        else:
+            store.receive(dict(table="t1", frame_seq=3, frame=[W, H], unchanged=True))
+        current = store.latest
+        confirmed = current.confirmed_t
+        listener = asyncio.create_task(store.next_table(current))
+        await asyncio.sleep(0)
+        store.receive(payload(SEND, table="late", seq=2))
+        store.receive(dict(table=current.table, frame_seq=2, frame=[W, H], unchanged=True))
+        await asyncio.sleep(0)
+        assert store.latest is current and store.received == 2
+        assert current.confirmed_t == confirmed
+        assert not listener.done()
+        store.receive(payload(SEARCH, table="same-frame", seq=3))
+        assert (await asyncio.wait_for(listener, 1)).table == "same-frame"
+        store.clear()
+        store.receive(payload(FIELD, seq=1))
+        assert store.latest.frame_seq == 1
+
+    asyncio.run(run())
+
+
 def test_store_waits_for_a_table_of_the_frame():
     async def run():
         s = ElementStore()

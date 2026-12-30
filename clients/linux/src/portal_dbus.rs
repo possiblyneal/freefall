@@ -626,6 +626,15 @@ fn mask(
     Ok(())
 }
 
+// KWin and PipeWire supply monotonic nanoseconds. Sample Instant first
+// so time spent reading the clock can only make the frame look older.
+fn frame_time(now: Instant, now_ns: i64, pts: i64) -> Option<Instant> {
+    if pts <= 0 || pts > now_ns {
+        return None;
+    }
+    now.checked_sub(Duration::from_nanos((now_ns - pts) as u64))
+}
+
 impl Capture for PortalCapture {
     fn set_see_freefall(&mut self, see: bool) {
         self.see = see;
@@ -797,11 +806,19 @@ impl Capture for PortalCapture {
             });
             return Err(reason.into());
         }
+        let now = Instant::now();
+        let clock = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let now_ns = clock.tv_sec * 1_000_000_000 + i64::from(clock.tv_nsec as u32);
+        let Some(captured) = frame_time(now, now_ns, presented) else {
+            self.hold = Some(UNKNOWN);
+            return Err(UNKNOWN.into());
+        };
         self.before = Some(after.clone());
         self.guard.frame.replace(Some(after));
         self.hold = None;
         let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {
+            captured: Some(captured),
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
             height: canvas.height,
@@ -1381,6 +1398,19 @@ pub(crate) fn bind_shortcuts(tx: Sender<monitor::Signal>, desktop: Option<Shortc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_queued_before_click_keeps_its_presentation_time() {
+        let read = Instant::now();
+        let click = read - Duration::from_millis(100);
+        let now = 120_000_000_000;
+        assert!(frame_time(read, now, now - 400_000_000).unwrap() < click);
+        assert!(frame_time(read, now, now - 25_000_000).unwrap() > click);
+        for invalid in [i64::MIN, 0, now + 1] {
+            assert_eq!(frame_time(read, now, invalid), None);
+        }
+    }
+
     use zbus::Message;
 
     const OWNER: &str = ":1.42";

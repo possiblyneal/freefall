@@ -2540,8 +2540,14 @@ class Session:
                 # make the first update terminal and end the CLI session.
                 await self.publish_tasks()
                 announced = True
+                linux = resolve_platform(self.platform) == "linux"
+                if linux and self.mode == "background" and intent.kind in ("scroll", "repeat", "press", "click"):
+                    raise instant.InstantError(
+                        "Linux Background can only use listed controls. Name a button to press, "
+                        "or perform this step manually. Drive requires a client with a consent flow."
+                    )
                 await self.fresh(allow_held=True)
-                linux_type = intent.kind == "type" and resolve_platform(self.platform) == "linux"
+                linux_type = intent.kind == "type" and linux
                 b = self.brain(decider=decider, model=NoModel(), offline=linux_type)
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:

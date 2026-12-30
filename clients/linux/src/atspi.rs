@@ -413,6 +413,17 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
+    read_apps(src, target, probe, region, frame, &apps)
+}
+
+pub(crate) fn read_apps(
+    src: &mut dyn Source,
+    target: TargetBinding,
+    probe: &dyn ProcessProbe,
+    region: [f64; 4],
+    frame: [u32; 2],
+    apps: &[ObjRef],
+) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
         src,
@@ -427,12 +438,12 @@ pub fn read_tree(
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
-    for app in &apps {
+    for app in apps {
         if let Some(a) = w.node(app, 0) {
             roots.push(to_ax(&a, target));
         }
     }
-    if w.src.window_relative() && (w.windows != 1 || w.incomplete_windows) {
+    if !apps.is_empty() && w.src.window_relative() && (w.windows != 1 || w.incomplete_windows) {
         return Err("ambiguous target: share an app with a single visible window on Wayland".into());
     }
     Ok((roots, w.listed))

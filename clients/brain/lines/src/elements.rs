@@ -278,6 +278,9 @@ pub struct ElementStore {
 
 impl ElementStore {
     pub fn put(&mut self, table: ElementTable) {
+        if self.latest.as_ref().is_some_and(|t| table.frame_seq < t.frame_seq) {
+            return;
+        }
         self.latest = Some(table);
         self.received += 1;
     }
@@ -290,11 +293,12 @@ impl ElementStore {
             if let Some(t) = &mut self.latest
                 && data.get("table").and_then(Value::as_str) == Some(t.table.as_str())
                 && let Some(seq) = int(data.get("frame_seq"))
+                && seq >= t.frame_seq
                 && let Some([a, b]) = data.get("frame").and_then(Value::as_array).map(Vec::as_slice)
                 && py_number(a) == Some(t.width as f64)
                 && py_number(b) == Some(t.height as f64)
             {
-                t.frame_seq = t.frame_seq.max(seq);
+                t.frame_seq = seq;
                 self.received += 1;
             }
             return Ok(());
@@ -362,6 +366,24 @@ mod tests {
             "elements": [onscreen],
         }));
         assert!(parse_table(&single).is_ok());
+    }
+
+    #[test]
+    fn older_tables_cannot_replace_a_confirmed_list() {
+        let mut store = ElementStore::default();
+        let full = |id, seq| obj(json!({"table": id, "frame_seq": seq, "frame": [10, 10], "elements": []}));
+        store.receive(&full("current", 2)).unwrap();
+        let mut update = full("current", 5);
+        update.insert("unchanged".into(), Value::Bool(true));
+        store.receive(&update).unwrap();
+        store.receive(&full("old", 4)).unwrap();
+        assert_eq!(store.latest.as_ref().unwrap().table, "current");
+        assert_eq!(store.received, 2);
+        store.receive(&full("same", 5)).unwrap();
+        assert_eq!(store.latest.as_ref().unwrap().table, "same");
+        store.clear();
+        store.receive(&full("reset", 1)).unwrap();
+        assert_eq!(store.latest.unwrap().table, "reset");
     }
 
     #[test]
