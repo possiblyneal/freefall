@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QScrollArea,
     QSpinBox,
+    QSlider,
     QKeySequenceEdit,
     QButtonGroup,
     QMessageBox,
@@ -126,8 +127,9 @@ class Settings(QWidget):
         "About": "help-about",
     }
 
-    def __init__(self, p, changed, retry):
+    def __init__(self, p, changed, retry, speech=None):
         super().__init__()
+        self.speech = speech
         self.p = p
         self.changed = changed
         self.retry = retry
@@ -289,6 +291,88 @@ class Settings(QWidget):
             )
         )
         self.speech_models()
+        if self.speech:
+            self.spoken_replies()
+
+    def spoken_replies(self):
+        from .speech import CLOUD, SYSTEM
+
+        form = self.group("Spoken replies")
+        enabled = QCheckBox("Speak replies")
+        enabled.setChecked(self.p["speak"])
+        form.addRow(enabled)
+        form.addRow(
+            label(
+                "Off by default. Answers stay on screen. Talk, Esc or Stop interrupts playback. Live stays text-only."
+            )
+        )
+
+        def change(key, value):
+            self.speech.stop()
+            self.p.set(key, value)
+            status.clear()
+
+        def choose(value):
+            if value == self.p["voice_engine"]:
+                return
+            if (
+                value == "openai"
+                and QMessageBox.question(
+                    self,
+                    "Use OpenAI speech?",
+                    "Send reply text and test replies to OpenAI for speech using your saved key? Charges may apply. This also applies with local microphone recognition.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                != QMessageBox.Yes
+            ):
+                engine.setCurrentIndex(0)
+                return
+            change("voice_engine", value)
+            self.p.set("voice_name", "")
+            update()
+
+        def update():
+            cloud = self.p["voice_engine"] == "openai"
+            voice.clear()
+            for key, title in {"": "Default", **(CLOUD if cloud else SYSTEM)}.items():
+                voice.addItem(title, key)
+            voice.setCurrentIndex(max(0, voice.findData(self.p["voice_name"])))
+            for control in (engine, voice, rate, test):
+                control.setEnabled(enabled.isChecked())
+            note.setText(
+                "OpenAI receives reply text and test replies. Save a key in Models. If unavailable, Freefall uses the system voice."
+                if cloud
+                else "eSpeak NG speaks on this computer without sending text to a service."
+            )
+
+        def toggle(on):
+            change("speak", on)
+            update()
+
+        engine = picker({"system": "On this computer", "openai": "OpenAI (cloud)"}, self.p["voice_engine"], choose)
+        form.addRow("Voice engine", engine)
+        voice = picker({}, "", lambda v: change("voice_name", v))
+        form.addRow("Voice", voice)
+        rate = QSlider(Qt.Horizontal)
+        rate.setRange(0, 100)
+        rate.setValue(self.p["voice_rate"])
+        rate.setAccessibleName("Speech rate")
+        rate.valueChanged.connect(lambda n: change("voice_rate", n))
+        form.addRow("Rate", row(label("Slow"), rate, label("Fast")))
+        test = button("Play a test reply", self.speech.preview, "media-playback-start")
+        form.addRow(test)
+        note, status = label(), label()
+        form.addRow(note)
+        form.addRow(status)
+        self.speech.status.connect(status.setText)
+        enabled.clicked.connect(toggle)
+        update()
+
+    def keyPressEvent(self, event):
+        if self.speech and event.key() == Qt.Key_Escape:
+            self.speech.stop()
+        super().keyPressEvent(event)
 
     def privacy(self):
         f = self.group("What leaves your computer")

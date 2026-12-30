@@ -45,16 +45,39 @@ Long Whisper recordings use pause-based splitting adapted from
 The existing loopback client supports a compatible whisper.cpp server
 without the extra CLI fallback in [PR 186](https://github.com/walidboulanouar/freefall/pull/186).
 
-Voice output and speed
-adjustment are unavailable. Plasma makes the final decision on global
-shortcut assignments.
+## Spoken replies
+
+Enable **Speak replies** in Voice to hear final answers. Speech starts
+off. Pick a voice and rate, then **Play a test reply** without recording.
+Talk, Stop, Esc in the panel or settings, another request and session
+loss interrupt playback. Live stays text-only. Written replies remain
+available if audio fails.
+
+- **On this computer** uses Debian’s `espeak-ng`. Text travels through
+  standard input to a private process.
+- **OpenAI** asks before enabling cloud speech. It sends reply text
+  (up to 4,000 characters per line) or the fixed preview to OpenAI,
+  even with local recognition. It uses the OpenAI key from Secret
+  Service and streams audio through `pacat` from `pulseaudio-utils`.
+  A missing key or failure before playback falls back to local speech.
+
+The panel adapts the opt-in and stdin approach in
+[PR 1770](https://github.com/walidboulanouar/freefall/pull/1770),
+the private queue and stub player tests in
+[PR 501](https://github.com/walidboulanouar/freefall/pull/501) and
+the interruption cases in [PR 944](https://github.com/walidboulanouar/freefall/pull/944).
+It stops only its own player.
+
+## Verification
+
+Plasma makes the final decision on global shortcut assignments.
 
 The process boundary adapts the isolated launcher and loopback checks in
 [PR 1706](https://github.com/walidboulanouar/freefall/pull/1706) and the
 credential and session reset cases in
 [PR 2405](https://github.com/walidboulanouar/freefall/pull/2405).
 The one-shot task flow in [PR 2603](https://github.com/walidboulanouar/freefall/pull/2603)
-would lose the persistent session. Run `pytest tests/desktop/test_settings.py`
+would lose the persistent session. Run `pytest tests/desktop tests/test_whisper_windows.py tests/test_voice_local.py`
 with the desktop extra. The suite uses simulated wallet responses and
 temporary preferences. Verify actual wallet unlock prompts, browser login,
 model downloads and shortcut assignment in a Plasma session.

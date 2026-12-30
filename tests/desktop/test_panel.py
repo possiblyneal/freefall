@@ -459,3 +459,144 @@ def test_missing_disclosure_id_cannot_authorize(panel):
     view.receive(dict(type="consent", message="Unknown"))
     assert not view.consent and sent == [dict(type="stop")]
     assert "disclosure" in view.message.text()
+
+
+def test_reply_speech_is_opt_in_final_once_and_interruptible(panel, monkeypatch, tmp_path):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    player = view.runtime.speech
+    script = tmp_path / "reader"
+    log = tmp_path / "spoken"
+    script.write_text(f'#!/bin/sh\ncat >>"{log}"\nexec sleep 20\n')
+    script.chmod(0o700)
+    monkeypatch.setattr(speech, "ESPEAK", str(script))
+    monkeypatch.setattr(speech, "secret", lambda *_: pytest.fail("unexpected key lookup"))
+    view.receive(dict(type="ready"))
+    answer = dict(type="say", id="first", data=dict(text="--voices 'hello'"))
+    view.receive(answer)
+    assert not player.busy and view.text.text() == "--voices 'hello'"
+    view.p.set("speak", True)
+    view.receive(dict(type="say.partial", data=dict(text="draft")))
+    assert not player.busy
+    view.receive(dict(answer, id="second"))
+    view.receive(dict(answer, id="second"))
+    for _ in range(100):
+        QTest.qWait(10)
+        if log.exists() and log.read_text():
+            break
+    assert log.read_text() == "--voices 'hello'"
+    assert player.busy
+    view.ask.setText("next")
+    view.submit()
+    assert not player.busy
+    view.receive(dict(answer, id="third"))
+    view.receive(dict(type="microphone", on=True))
+    assert not player.busy
+    view.receive(dict(answer, id="fourth"))
+    assert not player.busy
+    view.receive(dict(type="microphone", on=False))
+    view.receive(dict(answer, id="fifth"))
+    view.stop()
+    assert not player.busy
+    view.receive(dict(answer, id="sixth"))
+    view.receive(dict(type="reconnecting"))
+    assert not player.busy
+
+
+def test_hosted_output_stops_before_key_arrives_and_never_replays(panel, monkeypatch):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    player = view.runtime.speech
+    view.receive(dict(type="ready"))
+    callbacks = []
+    monkeypatch.setattr(speech.Job, "start", lambda job: callbacks.append(job.result.emit))
+    sent = []
+    monkeypatch.setattr(speech.QNetworkAccessManager, "post", lambda *args: sent.append(args))
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.receive(dict(type="say", id="a", data=dict(text="never send")))
+    view.talk()
+    callbacks[0]("fake-key")
+    QApplication.processEvents()
+    assert not sent and not player.busy
+
+
+def test_missing_speaker_preserves_written_answer(panel, monkeypatch, tmp_path):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    monkeypatch.setattr(speech, "ESPEAK", str(tmp_path / "absent"))
+    view.receive(dict(type="ready"))
+    view.p.set("speak", True)
+    view.receive(dict(type="say", id="missing", data=dict(text="Written")))
+    for _ in range(100):
+        QTest.qWait(10)
+        if view.copy_note.text():
+            break
+    assert "Speech unavailable" in view.copy_note.text()
+    assert view.text.text() == "Written"
+
+
+def test_hosted_voice_stream_is_private_and_interruptible(panel, monkeypatch, tmp_path):
+    import json
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtNetwork import QNetworkRequest
+    from freefall_desktop import speech
+
+    class Stream(QObject):
+        readyRead = Signal()
+        finished = Signal()
+        aborted = False
+
+        def attribute(self, attr):
+            return 200
+
+        def readAll(self):
+            return bytes(4800)
+
+        def abort(self):
+            self.aborted = True
+            self.finished.emit()
+
+    view, _ = panel
+    view.receive(dict(type="ready"))
+    player = view.runtime.speech
+    script = tmp_path / "sink"
+    output = tmp_path / "pcm"
+    script.write_text(f'#!/bin/sh\nexec cat >"{output}"\n')
+    script.chmod(0o700)
+    monkeypatch.setattr(speech, "PACAT", str(script))
+    monkeypatch.setattr(speech, "secret", lambda account: "synthetic")
+    requests = []
+    stream = Stream()
+
+    def submit(manager, request, body):
+        requests.append((request, json.loads(body)))
+        return stream
+
+    monkeypatch.setattr(speech.QNetworkAccessManager, "post", submit)
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.p.set("voice_name", "coral")
+    view.p.set("voice_local", True)
+    player.preview()
+    for _ in range(200):
+        QTest.qWait(10)
+        if requests:
+            break
+    [(request, payload)] = requests
+    assert request.url().toString() == "https://api.openai.com/v1/audio/speech"
+    assert request.attribute(QNetworkRequest.RedirectPolicyAttribute) == QNetworkRequest.ManualRedirectPolicy
+    assert payload == dict(
+        model="gpt-4o-mini-tts", voice="coral", response_format="pcm", speed=1, input=speech.TEST_REPLY
+    )
+    stream.readyRead.emit()
+    for _ in range(100):
+        QTest.qWait(10)
+        if output.exists() and output.stat().st_size:
+            break
+    assert output.read_bytes() == bytes(4800)
+    view.stop()
+    assert stream.aborted and not player.busy

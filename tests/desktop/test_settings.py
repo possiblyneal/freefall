@@ -115,7 +115,10 @@ def test_form_instructions_fit_their_field(prefs, page):
     from PySide6.QtWidgets import QLabel
 
     app = QApplication.instance() or QApplication([])
-    settings = Settings(prefs, lambda: None, lambda: None)
+    from freefall_desktop.runtime import Runtime
+
+    runtime = Runtime(app, prefs)
+    settings = Settings(prefs, lambda: None, lambda: None, runtime.speech)
     settings.open_page(page)
     try:
         for width in (700, 850):
@@ -497,4 +500,36 @@ def test_refresh_recovers_saved_input_and_applies_whisper_language(prefs, monkey
     runtime.shutdown()
     args = build_parser().parse_args(launched[0][3:])
     assert (args.stt, args.stt_language) == ("whisper:small", "es")
+    view.close()
+
+
+def test_spoken_replies_disclose_hosted_audio_before_switching(prefs, monkeypatch):
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QMessageBox, QPushButton
+    from freefall_desktop.runtime import Runtime
+
+    app = QApplication.instance() or QApplication([])
+    runtime = Runtime(app, prefs)
+    previews = []
+    monkeypatch.setattr(runtime.speech, "preview", lambda: previews.append(prefs["voice_engine"]))
+    view = Settings(prefs, lambda: pytest.fail("restarted session"), lambda: None, runtime.speech)
+    view.open_page("Voice")
+    toggle = next(w for w in view.findChildren(QCheckBox) if w.text() == "Speak replies")
+    engine = next(w for w in view.findChildren(QComboBox) if w.findData("system") >= 0)
+    test = next(w for w in view.findChildren(QPushButton) if w.text() == "Play a test reply")
+    assert not toggle.isChecked() and not engine.isEnabled() and not test.isEnabled()
+    toggle.click()
+    test.click()
+    assert previews == ["system"]
+    for answer, expected in [(QMessageBox.No, "system"), (QMessageBox.Yes, "openai")]:
+
+        def confirm(parent, title, message, *args, answer=answer):
+            assert "reply text" in message and "OpenAI" in message
+            return answer
+
+        monkeypatch.setattr(QMessageBox, "question", confirm)
+        engine.setCurrentIndex(engine.findData("openai"))
+        engine.activated.emit(engine.currentIndex())
+        assert prefs["voice_engine"] == engine.currentData() == expected
+    toggle.click()
+    assert not prefs["speak"] and not test.isEnabled()
     view.close()

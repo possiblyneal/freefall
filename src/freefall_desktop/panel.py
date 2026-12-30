@@ -212,6 +212,7 @@ class Panel(QWidget):
         self.clock.start()
         self.refresh()
         self.resize(max(360, self.minimumSizeHint().width()), 510)
+        runtime.speech.status.connect(self.copy_note.setText)
         runtime.event.connect(self.receive)
 
     def refresh(self):
@@ -281,6 +282,7 @@ class Panel(QWidget):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
+            self.runtime.speech.stop()
             if self.activity.pill:
                 self.activity.cancel()
             else:
@@ -333,6 +335,7 @@ class Panel(QWidget):
         QTimer.singleShot(350, send)
 
     def talk(self):
+        self.runtime.speech.stop()
         self.runtime.send("ptt", down=self.mic.isChecked())
 
     def microphone(self, on, live=False, level=0):
@@ -353,6 +356,7 @@ class Panel(QWidget):
         text = self.ask.text().strip()
         if not text or self.pending or self.held:
             return
+        self.runtime.speech.stop()
         if self.p.mode == "drive":
             self.hide()
         if self.connected and self.runtime.send("text", text=text):
@@ -369,6 +373,8 @@ class Panel(QWidget):
         self.runtime.send("cancel")
 
     def reset_task(self):
+        self.runtime.speech.stop()
+        self.runtime.speech.microphone(False)
         self.activity.cancel()
         if self.consent:
             self.consent.reject()
@@ -530,6 +536,8 @@ class Panel(QWidget):
             self.activity.cancel()
             self.held = bool(message)
             if self.held:
+                self.runtime.speech.stop()
+                self.runtime.speech.microphone(False)
                 self.session += 1
                 self.pending.clear()
                 self.microphone(False)
@@ -576,6 +584,8 @@ class Panel(QWidget):
             if kind == "error":
                 self.activity.cancel()
                 self.state("Error")
+            elif kind == "say" and self.connected and not self.held and not self.live.isChecked():
+                self.runtime.speech.answer(event)
         elif kind == "inserted":
             self.copy_note.setText(
                 "Dry run" if data.get("dry_run") else "Inserted" if data.get("ok") else "Could not insert"
@@ -590,6 +600,7 @@ class Panel(QWidget):
         elif kind == "live.activity":
             self.detail.setText("Speaking" if data["who"] == "agent" and data["active"] else "Listening and watching")
         elif kind == "microphone":
+            self.runtime.speech.microphone(data["on"])
             self.microphone(data["on"], data.get("live"), data.get("level", 0))
             if not data.get("live") and not self.current:
                 status = "Listening" if data["on"] else "Ready"
