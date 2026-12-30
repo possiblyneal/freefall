@@ -32,6 +32,13 @@ requires one visible window and matching client bounds. Sharing stays
 paused when Freefall cannot verify the compositor or locate password
 fields safely.
 
+If Orca IDE exposes an empty accessibility tree, add
+`--force-renderer-accessibility` to its KDE launcher and restart Orca.
+Some Chromium apps omit the active flag on their window. In that case
+Freefall requires one visible frame matching the window with keyboard
+focus in KWin and one visible focused control. Ambiguous focus or missing
+field bounds keep sharing paused.
+
 Use the Rust and PipeWire build dependencies in the
 [client guide](../README.md), Python with venv, `python3-gi`,
 `libsecret-tools`, a Secret Service provider, `pulseaudio-utils` for
