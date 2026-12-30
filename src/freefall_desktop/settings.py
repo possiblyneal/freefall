@@ -557,7 +557,7 @@ class Settings(QWidget):
         def save_url():
             value = url.text().strip()
             try:
-                endpoint(value, False)
+                endpoint(value, self.p["auto"] and value.startswith("wss://"))
             except ValueError as exc:
                 url.setText(self.p["brain"])
                 QMessageBox.warning(self, "Freefall", str(exc))
@@ -569,7 +569,7 @@ class Settings(QWidget):
         self.toggle(f, "Start the brain automatically", "auto")
         f.addRow(
             label(
-                "Only local connections are supported. Automatic startup uses a free port and verifies ownership. A separately started brain manages its own model and keys."
+                "Automatic startup runs a local brain. Turn it off to use wss://host:port/v1/session. A separate brain manages its own model and keys. Choose only a server you trust."
             )
         )
         self.provider_box = picker(PROVIDERS, self.p["provider"], self.provider)

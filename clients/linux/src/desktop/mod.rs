@@ -10,7 +10,7 @@ mod voice;
 use crate::{CLIENT_NAME, display, monitor};
 use freefall_client_core::privacy::CaptureScope;
 use freefall_client_core::protocol::{Mode, Point};
-use freefall_client_core::transport::{WsTransport, loopback_addrs};
+use freefall_client_core::transport::{WsTransport, validate_desktop_url};
 use freefall_client_core::{Client, ClientConfig, fakes, owner};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -204,7 +204,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let ["--brain", url] = args.as_slice() else {
         return Err("desktop --brain URL [--fake]".into());
     };
-    loopback_addrs(url)?;
+    validate_desktop_url(url)?;
     let (tx, rx) = mpsc::channel();
     let stopping = Arc::new(AtomicUsize::new(0));
     let gate = audio::Gate::default();
@@ -221,7 +221,9 @@ fn run(args: &[String]) -> Result<(), String> {
         _ => return Err("Expected start".into()),
     };
     let mut cfg = ClientConfig::new(CLIENT_NAME);
-    cfg.owner_token = owner::from_env(url);
+    if !url.starts_with("wss://") {
+        cfg.owner_token = owner::from_env(url);
+    }
     if std::env::var_os(owner::TOKEN_ENV).is_some() && cfg.owner_token.is_none() {
         return Err("Brain address or owner token mismatch".into());
     }

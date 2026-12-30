@@ -1,5 +1,7 @@
 """Desktop preferences and the Secret Service boundary."""
 
+import ipaddress
+import re
 import json
 import os
 import subprocess
@@ -64,6 +66,19 @@ DEFAULTS = dict(
     see_freefall=False,
     companion=True,
 )
+
+
+def remote_url(url):
+    match = re.fullmatch(r"wss://([a-zA-Z0-9.-]{1,253})(?::([0-9]{1,5}))?/v1/session", url)
+    if not match or not 1 <= int(match[2] or 443) <= 65535:
+        return False
+    host = match[1]
+    if re.fullmatch(r"[0-9.]+", host):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+    return all(1 <= len(part) <= 63 and not part.startswith("-") and not part.endswith("-") for part in host.split("."))
 
 
 def clean_env():
@@ -237,11 +252,15 @@ class Preferences(QObject):
     @property
     def mode(self):
         mode = self["mode"]
-        if self["provider"] == "fake" and mode != "guide":
+        if not self.remote and self["provider"] == "fake" and mode != "guide":
             return "dry-run"
         if mode == "drive" and not self["drive_consent"]:
             return "background"
         return mode
+
+    @property
+    def remote(self):
+        return not self["auto"] and remote_url(self["brain"])
 
     @property
     def voice_local(self):
@@ -288,13 +307,17 @@ class Preferences(QObject):
             scope = f"Only {self['app']}’s accessible controls (one window, no screen pixels)"
             if self["private_pixels"]:
                 scope = f"After KWin approval, pixels and controls of {self['app']}’s windows and dialogs"
-        summary = f"{scope}, including covered text, can be sent to the brain. Your voice is shared while you talk or use Live.\n\n"
+        summary = f"{scope}, including covered text, can be sent to the brain."
+        if not (self.remote and self.voice_local):
+            summary += " Your voice is shared while you talk or use Live."
+        summary += "\n\n"
         summary += (
             "Selected model: " + PROVIDERS[self["provider"]] + " (" + self.model + ")"
             if self["auto"]
-            else "A brain you started manages the model and keys."
+            else ("Remote brain " + self["brain"] if self.remote else "A brain you started")
+            + " manages the model and keys."
         )
-        summary += "\nLocal MCP clients with access to the brain can see shared frames and request actions."
+        summary += "\nMCP clients with access to the brain can see shared frames and request actions."
         summary += "\nFreefall will confirm the recipients before sharing."
         if self["remember"]:
             summary += "\nMemory is on. Recent requests, results and stated preferences may reach the selected model. Change this in Settings > Memory."
@@ -303,7 +326,11 @@ class Preferences(QObject):
         if self["see_freefall"]:
             summary += "\nFreefall windows are visible."
         if self.voice_local:
-            summary += "\nVoice stays on this computer. Live is off."
+            summary += (
+                "\nMicrophone and Live are off for a remote brain."
+                if self.remote
+                else "\nVoice stays on this computer. Live is off."
+            )
         return summary
 
     def key_vendors(self):
