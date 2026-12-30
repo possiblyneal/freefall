@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Freefall
+Comment=Ask Freefall to do something
+Exec=freefall-desktop
+Icon=ai.freefall.app
+Terminal=false
+Categories=Utility;Accessibility;
+StartupNotify=true

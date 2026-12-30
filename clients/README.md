@@ -45,6 +45,8 @@ commands and stops.
 
 ## Linux client
 
+For the native Plasma tray, command box and Settings, see [Freefall for Debian Plasma](linux/DESKTOP.md).
+
 Dry-run prints each planned or refused step in order. It shows coordinates,
 field numbers and text lengths, and hides typed values, key names and open
 targets. No input reaches the app.

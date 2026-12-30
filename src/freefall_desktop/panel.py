@@ -1,0 +1,613 @@
+"""Tray command box. The Rust session alone owns input and capture."""
+
+from math import exp
+from time import monotonic
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication,
+    QWidget,
+    QVBoxLayout,
+    QLineEdit,
+    QCheckBox,
+    QGroupBox,
+    QProgressBar,
+    QScrollArea,
+    QListWidget,
+    QDialog,
+    QDialogButtonBox,
+)
+from freefall import accounts, __version__
+from freefall.redact import redact
+from freefall.commands import MAX_TYPE_CHARS
+from freefall.server.session import insert_text
+from .config import MODES, KEYS, PROVIDERS
+from .settings import label, row, button, modes, display
+
+try:
+    from freefall.desktop.controls import ConfirmPill, StopButton
+except ModuleNotFoundError as exc:
+    if exc.name not in ("freefall.desktop", "freefall.desktop.controls"):
+        raise
+    ConfirmPill = StopButton = None
+
+
+class Activity(QWidget):
+    def __init__(self, stop, send):
+        super().__init__(None, Qt.Tool | Qt.WindowStaysOnTopHint)
+        self.setWindowTitle("Freefall Controls")
+        self.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.request = None
+        self.send = send
+        self.pill = None
+        self.layout_box = QVBoxLayout(self)
+        self.status = label()
+        self.basic = row(self.status, StopButton(stop) if StopButton else button("Stop", stop, "process-stop"))
+        self.layout_box.addWidget(self.basic)
+
+    def cancel(self):
+        if self.pill:
+            self.pill.cancel()
+            self.clear()
+
+    def clear(self):
+        if self.pill:
+            self.pill.hide()
+            self.pill.deleteLater()
+            self.pill = None
+        self.request = None
+        self.basic.show()
+        self.adjustSize()
+
+    def confirm(self, event, limit):
+        self.cancel()
+        identity = event["id"]
+
+        def reply(request, allow):
+            if self.pill is pill and request == identity:
+                self.send("confirm", id=identity, allow=allow)
+                self.clear()
+
+        if ConfirmPill is None:
+            self.send("confirm", id=identity, allow=False)
+            return
+        pill = ConfirmPill(identity, event["message"], event["countdown_s"], reply, limit=limit)
+        self.pill = pill
+        self.request = identity
+        self.basic.hide()
+        self.layout_box.addWidget(pill)
+        self.show()
+        self.raise_()
+        self.adjustSize()
+
+    def change(self, status, drive):
+        self.status.setText(status)
+        self.setVisible(
+            drive or self.pill is not None or status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error")
+        )
+        self.adjustSize()
+
+    def closeEvent(self, event):
+        self.cancel()
+        self.send("cancel")
+        super().closeEvent(event)
+
+
+class Panel(QWidget):
+    def __init__(self, p, runtime, settings, changed, retry):
+        super().__init__(None, Qt.Tool | Qt.WindowStaysOnTopHint)
+        self.setWindowTitle("Freefall")
+        self.setAccessibleName("Freefall command box")
+        self.p, self.runtime, self.settings, self.changed, self.retry = p, runtime, settings, changed, retry
+        self.activity = Activity(self.stop, runtime.send)
+        self.connected = False
+        self.local_voice = False
+        self.last_status = 0
+        self.held = False
+        self.pending = []
+        self.tasks = {}
+        self.session = 0
+        self.connection = 0
+        self.reconnecting = False
+        self.current = None
+        self.consent = None
+        self.history = QListWidget()
+        self.history.setWindowTitle("Freefall History")
+        self.history.resize(600, 440)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 9)
+        self.status = label("Not connected")
+        gear = button("", settings, "configure")
+        gear.setAccessibleName("Settings")
+        if gear.icon().isNull():
+            gear.setText("Settings")
+        layout.addWidget(row(label("Freefall"), None, self.status, gear))
+        self.message = label()
+        self.retry_button = button("Retry", retry)
+        self.retry_button.hide()
+        layout.addWidget(row(self.message, self.retry_button))
+        self.offer = label()
+        self.choose = button("Pick a real model", self.accept_offer)
+        self.other = button("Other models", lambda: settings("Models"))
+        layout.addWidget(self.offer)
+        layout.addWidget(row(self.choose, self.other, None))
+        self.ask = QLineEdit(placeholderText="Ask Freefall to do something")
+        self.ask.setAccessibleName(self.ask.placeholderText())
+        self.ask.returnPressed.connect(self.submit)
+        self.mic = button("", self.talk, "audio-input-microphone")
+        self.mic.setCheckable(True)
+        self.mic.setAccessibleName("Talk")
+        if self.mic.icon().isNull():
+            self.mic.setText("Talk")
+        layout.addWidget(row(self.mic, self.ask))
+        self.meter = QProgressBar()
+        self.meter.setAccessibleName("Microphone level")
+        self.meter.setTextVisible(False)
+        self.mic_warning = label()
+        layout.addWidget(self.meter)
+        layout.addWidget(self.mic_warning)
+        self.microphone(False)
+        self.hint = label()
+        layout.addWidget(row(self.hint, None, label("Instant: “scroll down”")))
+        self.bound_talk = None
+        self.assignments = ""
+        self.shortcut = label()
+        self.shortcut.hide()
+        layout.addWidget(self.shortcut)
+        self.live = QCheckBox("Live")
+        self.live.clicked.connect(lambda on: runtime.send("live", on=on))
+        self.detail = label("Talk while it watches and acts")
+        layout.addWidget(row(self.live, self.detail))
+        self.mode_box = modes(p, self.pick)
+        layout.addWidget(self.mode_box)
+        self.note = label()
+        layout.addWidget(self.note)
+        self.scroll = QScrollArea(widgetResizable=True)
+        body = QWidget()
+        area = QVBoxLayout(body)
+        area.setContentsMargins(0, 0, 0, 0)
+        self.answer = QGroupBox()
+        card = QVBoxLayout(self.answer)
+        self.text = label()
+        self.text.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        card.addWidget(self.text)
+        self.insert_button = button("Insert", self.insert)
+        self.copy_note = label()
+        self.report_button = button("Copy a report", self.report)
+        card.addWidget(
+            row(
+                button("Copy", self.copy, "edit-copy"),
+                self.insert_button,
+                self.report_button,
+                self.copy_note,
+                None,
+                button("Dismiss", self.answer.hide),
+            )
+        )
+        self.answer.hide()
+        area.addWidget(self.answer)
+        self.now = QGroupBox("Now")
+        now = QVBoxLayout(self.now)
+        self.title, self.elapsed, self.steps = label(), label(), label()
+        now.addWidget(row(self.title, None, self.elapsed, button("Stop", self.stop, "process-stop")))
+        now.addWidget(self.steps)
+        area.addWidget(self.now)
+        self.now.hide()
+        area.addWidget(row(label("Recent"), None, button("See all", self.history.show)))
+        self.recent = label("Nothing yet. Ask for something above.")
+        area.addWidget(self.recent)
+        area.addStretch()
+        self.scroll.setWidget(body)
+        layout.addWidget(self.scroll)
+        layout.addWidget(
+            row(
+                button("History", self.history.show),
+                button("Settings", settings),
+                None,
+                button("Quit", QApplication.quit),
+            )
+        )
+        self.clock = QTimer(self, interval=250)
+        self.clock.timeout.connect(self.tick)
+        self.clock.start()
+        self.refresh()
+        self.resize(max(360, self.minimumSizeHint().width()), 510)
+        runtime.event.connect(self.receive)
+
+    def refresh(self):
+        p = self.p
+        talk = display(p["talk_shortcut"]) if self.bound_talk is None else self.bound_talk
+        self.hint.setText(f"Hold {talk} to talk from any app" if talk else "Talk shortcut unavailable")
+        enabled = self.connected and not self.held
+        self.live.setEnabled(enabled and not (p.voice_local or self.local_voice))
+        self.mic.setEnabled(enabled)
+        self.insert_button.setEnabled(enabled)
+        self.ask.setEnabled(not self.pending and not self.held)
+        for mode, b in zip(MODES, self.mode_box.group.buttons()):
+            b.setEnabled(mode != "drive" or (p["drive_consent"] and ConfirmPill is not None))
+            b.setToolTip(
+                MODES[mode]
+                if b.isEnabled()
+                else "Drive requires the control widgets and permission in Settings > Safety."
+            )
+            b.setChecked(mode == p["mode"])
+        vendor = p["provider"]
+        demo = vendor == "fake"
+        self.note.setText(
+            "The Demo model always runs as a dry run (or Guide): it plans and clicks nothing."
+            if demo and p["mode"] != "guide"
+            else MODES[p.mode]
+        )
+        offer = p["auto"] and (demo or vendor in KEYS and vendor not in p.saved)
+        self.offer.setVisible(offer)
+        self.choose.setVisible(offer)
+        self.offered = (
+            "chatgpt"
+            if p.accounts.get("codex") == accounts.SIGNED_IN
+            else next((v for v in KEYS if v in p.saved), None)
+        )
+        self.other.setVisible(offer and bool(self.offered))
+        self.offer.setText(
+            "This is the Demo model. It is a scripted demo: it shows a plan and where it would act, but it never clicks or types. Pick a real model to get work done."
+            if demo
+            else f"{PROVIDERS[vendor]} needs a key before it can work."
+        )
+        self.choose.setText(
+            "Use my ChatGPT plan"
+            if self.offered == "chatgpt"
+            else "Use " + PROVIDERS[self.offered]
+            if self.offered
+            else "Pick a real model"
+        )
+
+    def accept_offer(self):
+        if self.offered:
+            self.p.select(self.offered)
+            self.changed()
+        else:
+            self.settings("Models")
+
+    def pick(self, mode):
+        if mode != self.p["mode"]:
+            self.p.set("mode", mode)
+            self.changed()
+
+    def present(self):
+        self.setMaximumHeight(max(1, self.screen().availableGeometry().height() - 48))
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.ask.setFocus()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            if self.activity.pill:
+                self.activity.cancel()
+            else:
+                self.hide()
+        else:
+            super().keyPressEvent(event)
+
+    def copy(self):
+        self.copy_text(self.text.text())
+
+    def copy_text(self, text):
+        clipboard = QApplication.clipboard()
+        clipboard.setText(text)
+        self.copy_note.setText("Copied" if clipboard.ownsClipboard() else "Could not copy")
+
+    def report(self):
+        # Allowlist only app-controlled facts. Exclude URLs, user-defined
+        # model names, log lines, requests and model or screen text.
+        p = self.p
+        lines = [
+            f"Freefall {__version__} for Linux",
+            f"Mode: {p.mode}",
+            f"Private: {p['private']}",
+            f"Provider: {p['provider']}",
+            f"Connected: {self.connected}",
+            f"Drive allowed: {p['drive_consent']}",
+            f"Capture paused: {self.held}",
+        ]
+        if self.tasks:
+            last = next(reversed(self.tasks.values()))
+            lines.append(f"Last task steps: {len(last['steps'])}")
+        self.copy_text("\n".join(lines))
+
+    def insert(self):
+        if not self.connected:
+            self.copy_note.setText("Not connected to the brain.")
+            return
+        text = insert_text(self.text.text())[:MAX_TYPE_CHARS]
+        if not text:
+            self.copy_note.setText("Nothing to insert")
+            return
+        self.hide()
+        generation = self.session
+
+        def send():
+            if generation == self.session and self.connected and not self.held and not self.isVisible():
+                self.runtime.send("insert", text=text)
+                self.copy_note.setText("Inserting")
+
+        QTimer.singleShot(350, send)
+
+    def talk(self):
+        self.runtime.send("ptt", down=self.mic.isChecked())
+
+    def microphone(self, on, live=False, level=0):
+        self.mic.setChecked(on and not live)
+        self.mic.setAccessibleName("Stop listening" if self.mic.isChecked() else "Talk")
+        self.mic_warning.hide()
+        self.meter.setVisible(on)
+        if on:
+            # Each worker sample spans 40 ms. Match BuddyModel's attack and release.
+            target = min(level, 1) if level > 0.001 else 0
+            tau = 40 if target > self.level else 180
+            self.level += (target - self.level) * (1 - exp(-40 / tau))
+        else:
+            self.level = 0
+        self.meter.setValue(round(self.level * 100))
+
+    def submit(self):
+        text = self.ask.text().strip()
+        if not text or self.pending or self.held:
+            return
+        if self.p.mode == "drive":
+            self.hide()
+        if self.connected and self.runtime.send("text", text=text):
+            self.ask.clear()
+            self.state("Thinking")
+        else:
+            self.pending = [text]
+            self.ask.setEnabled(False)
+            if self.status.text() != "Connecting":
+                self.retry()
+
+    def stop(self):
+        self.reset_task()
+        self.runtime.send("cancel")
+
+    def reset_task(self):
+        self.activity.cancel()
+        if self.consent:
+            self.consent.reject()
+        self.session += 1
+        self.answer.hide()
+        if not self.connected:
+            self.held = False
+        self.pending.clear()
+        self.ask.setEnabled(True)
+        self.live.setChecked(False)
+        self.microphone(False)
+        self.detail.setText("Talk while it watches and acts")
+        for task in self.tasks.values():
+            if task["state"] == "active":
+                task["state"] = "stopped"
+        self.current = None
+        self.update_tasks()
+        self.state("Ready" if self.connected else "Not connected")
+        self.refresh()
+
+    def state(self, status):
+        if self.held:
+            status = "Paused"
+        self.last_status += 1
+        sequence = self.last_status
+        self.status.setText(status)
+        self.activity.change(status, self.connected and self.p.mode == "drive")
+        if status in ("Done", "Error"):
+            QTimer.singleShot(
+                2000, lambda: self.state("Ready") if self.last_status == sequence and self.connected else None
+            )
+
+    def show_answer(self, text, problem=False, partial=False):
+        if text.strip():
+            self.text.setText(text.strip())
+            self.copy_note.clear()
+            self.answer.setTitle("What happened" if problem else "Answer")
+            self.insert_button.setVisible(not problem and not partial)
+            self.report_button.setVisible(problem)
+            self.answer.show()
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def tick(self):
+        if self.current:
+            seconds = int(monotonic() - self.current["start"])
+            self.elapsed.setText(f"{seconds // 60}:{seconds % 60:02}")
+
+    def update_tasks(self):
+        tasks = list(reversed(self.tasks.values()))
+        recent = [t for t in tasks if t["state"] != "active"]
+        self.recent.setText("\n".join(t["title"] for t in recent[:3]) or "Nothing yet. Ask for something above.")
+        self.history.clear()
+        for t in tasks:
+            self.history.addItem(t["state"].capitalize() + "   " + t["title"] + "\n" + "\n".join(t["steps"]))
+        self.now.setVisible(bool(self.current))
+        if self.current:
+            self.title.setText(self.current["title"])
+            self.steps.setText("\n".join(self.current["steps"]))
+            self.tick()
+
+    def task(self, data):
+        key = (self.connection, str(data["task_id"]))
+        t = self.tasks.setdefault(key, dict(start=monotonic(), steps=[]))
+        t.update(title=redact(data["title"]), state=data["state"])
+        if t["state"] == "active":
+            self.current = t
+            self.state("Working")
+        elif self.current is t:
+            self.current = None
+            self.activity.cancel()
+            self.state("Done" if t["state"] == "done" else "Ready")
+        finished = [k for k, v in self.tasks.items() if v["state"] != "active"]
+        for old in finished[:-200]:
+            del self.tasks[old]
+        self.update_tasks()
+
+    def receive(self, event):
+        kind = event["type"]
+        data = event.get("data") or event
+        message = data.get("message", "")
+        if kind == "open":
+            self.present()
+        elif kind == "consent":
+            if self.consent:
+                self.consent.reject()
+            worker = self.runtime.generation
+            identity = event.get("id")
+            if not isinstance(identity, str) or not identity or not message:
+                self.runtime.fail("The Linux client returned an invalid sharing disclosure.")
+                return
+            dialog = self.consent = QDialog(self)
+            dialog.setWindowTitle("Before Freefall starts")
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(label(message))
+            buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+            buttons.addButton("I understand", QDialogButtonBox.AcceptRole)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            buttons.button(QDialogButtonBox.Cancel).setDefault(True)
+            layout.addWidget(buttons)
+            n = self.session
+
+            def answer(result):
+                if self.consent is not dialog:
+                    return
+                self.consent = None
+                if n == self.session and worker == self.runtime.generation:
+                    self.runtime.send("consent", id=identity, allow=result == QDialog.Accepted)
+                dialog.deleteLater()
+
+            dialog.finished.connect(answer)
+            dialog.open()
+        elif kind == "reconnected" and self.connected:
+            # The worker sends ready with the new disclosure immediately before this notice.
+            self.message.setText("\n".join(filter(None, (self.message.text(), message))))
+        elif kind in ("ready", "reconnected"):
+            if not self.connected:
+                self.connection += 1
+            self.connected = True
+            self.reconnecting = False
+            self.local_voice = data.get("voice_local", self.local_voice)
+            if data.get("missing_key_env"):
+                message += " Missing key: " + str(data["missing_key_env"]) + ". Open Settings > Models."
+            if data.get("verified") is False:
+                message += " The brain was started separately."
+            if self.local_voice:
+                message += " Voice stays on this computer. Live is off."
+            self.message.setText(message.strip())
+            self.retry_button.hide()
+            self.state("Ready")
+            self.refresh()
+            if self.pending:
+                self.pending.clear()
+                self.ask.setEnabled(True)
+                self.submit()
+        elif kind in ("stopped", "failure", "reconnecting"):
+            self.connected = False
+            if kind != "reconnecting":
+                self.bound_talk = None
+                self.assignments = ""
+                self.shortcut.hide()
+            if kind != "reconnecting" or not self.reconnecting:
+                self.reset_task()
+            elif self.consent:
+                self.consent.reject()
+            self.reconnecting = kind == "reconnecting"
+            self.state("Connecting" if kind == "reconnecting" else "Not reachable")
+            self.message.setText(message)
+            self.retry_button.setVisible(kind != "reconnecting")
+            self.refresh()
+            if kind != "reconnecting":
+                self.present()
+        elif kind == "cancelled":
+            self.reset_task()
+        elif kind == "confirm_closed":
+            if event.get("id") == self.activity.request:
+                self.activity.cancel()
+        elif kind == "capture_hold":
+            self.activity.cancel()
+            self.held = bool(message)
+            if self.held:
+                self.session += 1
+                self.pending.clear()
+                self.microphone(False)
+                self.live.setChecked(False)
+                self.detail.setText("Talk while it watches and acts")
+            self.refresh()
+            self.message.setText(message or "")
+            self.state("Working" if self.current else "Ready")
+        elif kind == "confirm":
+            self.activity.confirm(event, self.p["countdown_s"])
+        elif kind == "task.updated":
+            self.task(data)
+        elif kind == "computer.label.updated":
+            status = data.get("label")
+            if status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error", "Ready", "Listening"):
+                if status != self.status.text():
+                    self.activity.cancel()
+                self.state(status)
+            detail = data.get("detail")
+            if detail and self.current:
+                steps = self.current["steps"]
+                if not steps or detail != steps[-1]:
+                    steps.append(redact(detail))
+                    del steps[:-50]
+                    self.update_tasks()
+            elif detail:
+                self.message.setText(redact(detail))
+        elif kind == "computer.commands" and self.current:
+            for cmd in data.get("cmds", []):
+                verb = cmd["line"].partition(" ")[0]
+                self.current["steps"].append(
+                    {"type": "Type text", "press": "Press", "open": "Open", "click": "Click"}.get(
+                        verb, verb.capitalize()
+                    )
+                )
+            self.update_tasks()
+        elif kind in ("say", "say.partial", "error"):
+            if kind == "say.partial" and data.get("withdrawn"):
+                self.answer.hide()
+                return
+            self.show_answer(
+                message if kind == "error" else data.get("text", ""), kind == "error", kind == "say.partial"
+            )
+            if kind == "error":
+                self.activity.cancel()
+                self.state("Error")
+        elif kind == "inserted":
+            self.copy_note.setText(
+                "Dry run" if data.get("dry_run") else "Inserted" if data.get("ok") else "Could not insert"
+            )
+        elif kind == "microphone_warning" and not self.meter.isHidden():
+            self.mic_warning.setText(message)
+            self.mic_warning.show()
+            self.meter.setValue(0)
+            self.level = 0
+        elif kind == "live.transcript":
+            self.detail.setText(data.get("text", ""))
+        elif kind == "live.activity":
+            self.detail.setText("Speaking" if data["who"] == "agent" and data["active"] else "Listening and watching")
+        elif kind == "microphone":
+            self.microphone(data["on"], data.get("live"), data.get("level", 0))
+            if not data.get("live") and not self.current:
+                status = "Listening" if data["on"] else "Ready"
+                if status != self.status.text():
+                    self.state(status)
+        elif kind == "live.state":
+            self.live.setChecked(data["on"])
+            self.detail.setText(
+                data.get("error") or ("Listening and watching" if data["on"] else "Talk while it watches and acts")
+            )
+        elif kind == "shortcut_error":
+            self.shortcut.setText("\n".join(filter(None, (self.assignments, message))))
+            self.shortcut.show()
+        elif kind == "shortcuts":
+            self.bound_talk = data.get("talk") or ""
+            self.assignments = "   ".join(
+                f"{name}: {data[key]}" for key, name in (("open", "Open"), ("stop", "Stop")) if data.get(key)
+            )
+            self.shortcut.setText(self.assignments)
+            self.shortcut.setVisible(bool(self.shortcut.text()))
+            self.refresh()

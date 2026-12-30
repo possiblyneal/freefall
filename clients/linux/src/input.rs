@@ -14,6 +14,9 @@ use freefall_client_core::protocol::Mode;
 
 use crate::keysyms;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod opener;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     /// Absolute pointer position in global points (X11 root pixels).
@@ -140,6 +143,11 @@ pub const BACKGROUND_REFUSAL: &str = "bad_command: background mode on Linux acts
 pub struct ElementsOnly;
 
 impl Input for ElementsOnly {
+    #[cfg(target_os = "linux")]
+    fn opener(&self) -> Option<freefall_client_core::backend::Opener> {
+        Some(crate::input::opener::open)
+    }
+
     fn name(&self) -> &'static str {
         "at-spi"
     }

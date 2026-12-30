@@ -1,0 +1,11 @@
+[Freefall Controls]
+Description=Freefall Controls
+wmclass=ai.freefall.app
+wmclasscomplete=false
+wmclassmatch=1
+title=Freefall Controls
+titlematch=1
+above=true
+aboverule=2
+acceptfocus=false
+acceptfocusrule=2
