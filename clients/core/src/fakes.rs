@@ -97,6 +97,10 @@ impl Capture for FakeCapture {
         }
         self.context.borrow().clone()
     }
+
+    fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
+        Some((self.frame_focus_identity()?, Vec::new()))
+    }
     fn frame_focus_identity(&self) -> Option<String> {
         self.focus.borrow().clone()
     }

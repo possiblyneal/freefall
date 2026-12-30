@@ -51,6 +51,11 @@ pub trait Capture {
     fn unchanged(&self) -> bool {
         false
     }
+    /// Verified current focus and areas reserved for controls or masked content.
+    /// A backend without compositor evidence cannot place an overlay.
+    fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
+        None
+    }
     /// Local-only focus identity associated with the last masked frame.
     fn frame_focus_identity(&self) -> Option<String> {
         None

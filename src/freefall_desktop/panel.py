@@ -19,6 +19,7 @@ from freefall import accounts, __version__
 from freefall.redact import redact
 from freefall.commands import MAX_TYPE_CHARS
 from freefall.server.session import insert_text
+from .visuals import Buddy, Layers
 from . import storage
 from .memory import sensitive_request
 from .history import History, ACTIONS, CLOCKS, saved_task, restored
@@ -40,11 +41,15 @@ class Activity(QWidget):
         self.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.request = None
+        self.stop = stop
         self.send = send
         self.pill = None
         self.layout_box = QVBoxLayout(self)
         self.status = label()
-        self.basic = row(self.status, StopButton(stop) if StopButton else button("Stop", stop, "process-stop"))
+        self.buddy = Buddy()
+        self.basic = row(
+            self.buddy, self.status, StopButton(stop) if StopButton else button("Stop", stop, "process-stop")
+        )
         self.layout_box.addWidget(self.basic)
 
     def cancel(self):
@@ -82,16 +87,20 @@ class Activity(QWidget):
         self.raise_()
         self.adjustSize()
 
-    def change(self, status, drive):
+    def change(self, status, drive, companion):
+        self.buddy.change(status)
+        self.buddy.setVisible(companion)
         self.status.setText(status)
         self.setVisible(
-            drive or self.pill is not None or status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error")
+            drive
+            or companion
+            or self.pill is not None
+            or status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error")
         )
         self.adjustSize()
 
     def closeEvent(self, event):
-        self.cancel()
-        self.send("cancel")
+        self.stop()
         super().closeEvent(event)
 
 
@@ -101,9 +110,13 @@ class Panel(QWidget):
         self.setWindowTitle("Freefall")
         self.setAccessibleName("Freefall command box")
         self.p, self.runtime, self.settings, self.changed, self.retry = p, runtime, settings, changed, retry
+        self.layers = Layers(self)
         self.activity = Activity(self.stop, runtime.send)
         self.connected = False
         self.local_voice = False
+        self.speech_stopped = False
+        self.pending_stops = 0
+        self.text_after_stop = False
         self.last_status = 0
         self.held = False
         self.pending = []
@@ -193,6 +206,11 @@ class Panel(QWidget):
         )
         self.answer.hide()
         area.addWidget(self.answer)
+        self.direction = label()
+        self.direction.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        self.direction.setAccessibleName("Guide directions")
+        self.direction.hide()
+        area.addWidget(self.direction)
         self.now = QGroupBox("Now")
         now = QVBoxLayout(self.now)
         self.title, self.elapsed, self.steps = label(), label(), label()
@@ -219,19 +237,31 @@ class Panel(QWidget):
         self.clock.start()
         self.refresh()
         self.resize(max(360, self.minimumSizeHint().width()), 510)
+        runtime.speech.status.connect(self.copy_note.setText)
         self.update_tasks(save=False)
         runtime.event.connect(self.receive)
         self.p.accounts_changed.connect(self.refresh)
         p.memory.changed.connect(self.sync_memory)
 
+    def update_activity(self):
+        if not self.connected or self.held or (self.p.mode != "guide" and not self.p["companion"]):
+            self.clear_visuals()
+        self.activity.change(
+            self.status.text(), self.connected and self.p.mode == "drive", self.connected and self.p["companion"]
+        )
+
     def refresh(self):
+        self.update_activity()
         p = self.p
         talk = display(p["talk_shortcut"]) if self.bound_talk is None else self.bound_talk
         self.hint.setText(f"Hold {talk} to talk from any app" if talk else "Talk shortcut unavailable")
         enabled = self.connected and not self.held
-        self.live.setEnabled(enabled and not (p.voice_local or self.local_voice))
-        self.mic.setEnabled(enabled)
-        self.insert_button.setEnabled(enabled)
+        # A pending Stop resets both checkboxes before the worker can
+        # confirm a new recording. Keep the toggles in sync with it.
+        can_record = enabled and not self.pending_stops
+        self.live.setEnabled(can_record and not (p.voice_local or self.local_voice))
+        self.mic.setEnabled(can_record)
+        self.insert_button.setEnabled(enabled and p.mode != "guide")
         self.ask.setEnabled(not self.pending and not self.held)
         for mode, b in zip(MODES, self.mode_box.group.buttons()):
             b.setEnabled(mode != "drive" or (p["drive_consent"] and ConfirmPill is not None))
@@ -291,6 +321,7 @@ class Panel(QWidget):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
+            self.runtime.speech.stop()
             if self.activity.pill:
                 self.activity.cancel()
             else:
@@ -325,6 +356,8 @@ class Panel(QWidget):
         self.copy_text("\n".join(lines))
 
     def insert(self):
+        if self.p.mode == "guide":
+            return
         if not self.connected:
             self.copy_note.setText("Not connected to the brain.")
             return
@@ -343,6 +376,7 @@ class Panel(QWidget):
         QTimer.singleShot(350, send)
 
     def talk(self):
+        self.runtime.speech.stop()
         self.runtime.send("ptt", down=self.mic.isChecked())
 
     def microphone(self, on, live=False, level=0):
@@ -371,6 +405,7 @@ class Panel(QWidget):
         ):
             self.history.notice.setText("Finish or stop the current request before replaying.")
             return
+        self.runtime.speech.stop()
         if self.p["mode"] != "dry-run":
             self.pick("dry-run")
         self.queued_replay = (task["title"], self.p.consent_summary())
@@ -388,7 +423,7 @@ class Panel(QWidget):
             and self.p.consent_summary() == scope
             and self.runtime.send("replay", text=text)
         ):
-            self.state("Thinking")
+            self.submitted()
             self.history.notice.setText("Replaying in Dry-run")
         else:
             self.history.notice.setText("Replay cancelled. Check the sharing settings and try again.")
@@ -397,25 +432,44 @@ class Panel(QWidget):
         text = self.ask.text().strip()
         if not text or self.pending or self.held or self.queued_replay:
             return
+        self.runtime.speech.stop()
         if self.p.mode == "drive":
             self.hide()
         if self.connected and self.runtime.send("text", text=text):
             self.ask.clear()
-            self.state("Thinking")
+            self.submitted()
         else:
             self.pending = [text]
             self.ask.setEnabled(False)
             if self.status.text() != "Connecting":
                 self.retry()
 
+    def submitted(self):
+        if self.pending_stops:
+            self.text_after_stop = True
+        else:
+            self.speech_stopped = self.live.isChecked()
+        self.state("Thinking")
+
     def stop(self):
         self.activity.cancel()
         if self.consent:
             self.consent.reject()
-        self.runtime.send("cancel")
+        if self.runtime.send("cancel") and self.connected:
+            self.pending_stops += 1
         self.reset_task()
 
+    def clear_visuals(self):
+        self.layers.clear()
+        self.direction.clear()
+        self.direction.hide()
+
     def reset_task(self):
+        self.clear_visuals()
+        self.text_after_stop = False
+        self.speech_stopped = True
+        self.runtime.speech.stop()
+        self.runtime.speech.microphone(False)
         self.activity.cancel()
         if self.consent:
             self.consent.reject()
@@ -443,8 +497,10 @@ class Panel(QWidget):
             status = "Paused"
         self.last_status += 1
         sequence = self.last_status
+        if status in ("Error", "Paused", "Thinking") or (self.p.mode != "guide" and status in ("Done", "Ready")):
+            self.clear_visuals()
         self.status.setText(status)
-        self.activity.change(status, self.connected and self.p.mode == "drive")
+        self.update_activity()
         if status in ("Done", "Error"):
             QTimer.singleShot(
                 2000, lambda: self.state("Ready") if self.last_status == sequence and self.connected else None
@@ -455,7 +511,7 @@ class Panel(QWidget):
             self.text.setText(text.strip())
             self.copy_note.clear()
             self.answer.setTitle("What happened" if problem else "Answer")
-            self.insert_button.setVisible(not problem and not partial)
+            self.insert_button.setVisible(not problem and not partial and self.p.mode != "guide")
             self.report_button.setVisible(problem)
             self.answer.show()
             self.scroll.verticalScrollBar().setValue(0)
@@ -513,7 +569,10 @@ class Panel(QWidget):
         elif self.current is t:
             self.current = None
             self.activity.cancel()
-            self.state("Done" if t["state"] == "done" else "Ready")
+            if t["state"] != "done":
+                self.clear_visuals()
+            if self.status.text() != "Error":
+                self.state({"done": "Done", "failed": "Error"}.get(t["state"], "Ready"))
         self.update_tasks()
 
     def receive(self, event):
@@ -557,7 +616,9 @@ class Panel(QWidget):
             self.message.setText("\n".join(filter(None, (self.message.text(), message))))
         elif kind in ("ready", "reconnected"):
             if not self.connected:
+                self.pending_stops = 0
                 self.connection += 1
+                self.speech_stopped = False
             self.connected = True
             if self.p["remember"] and self.p.memory.context:
                 self.sync_memory()
@@ -569,6 +630,8 @@ class Panel(QWidget):
                 message += " The brain was started separately."
             if self.local_voice:
                 message += " Voice stays on this computer. Live is off."
+            if data.get("verified") and hasattr(self.runtime, "port"):
+                message += f" MCP brain port: {self.runtime.port}."
             self.message.setText(message.strip())
             self.retry_button.hide()
             self.state("Ready")
@@ -597,7 +660,18 @@ class Panel(QWidget):
             if kind != "reconnecting":
                 self.present()
         elif kind == "cancelled":
+            # The worker drains earlier events before acknowledging Stop.
+            # Clear any stale task or meter state, preserving only text sent
+            # after the last local Stop. A shortcut Stop has no local reset.
+            if self.pending_stops:
+                self.pending_stops -= 1
+                if self.pending_stops:
+                    return
+            resume = self.text_after_stop
             self.reset_task()
+            if resume:
+                self.speech_stopped = False
+                self.state("Thinking")
         elif kind == "confirm_closed":
             if event.get("id") == self.activity.request:
                 self.activity.cancel()
@@ -605,6 +679,8 @@ class Panel(QWidget):
             self.activity.cancel()
             self.held = bool(message)
             if self.held:
+                self.runtime.speech.stop()
+                self.runtime.speech.microphone(False)
                 self.session += 1
                 self.pending.clear()
                 self.queued_replay = None
@@ -614,12 +690,32 @@ class Panel(QWidget):
             self.refresh()
             self.message.setText(message or "")
             self.state("Working" if self.current else "Ready")
+        elif kind == "visual_clear":
+            self.clear_visuals()
+        elif kind in ("guide", "companion") and (self.pending_stops or self.held or not self.connected):
+            # The worker can still drain marks from the cancelled task.
+            return
+        elif kind == "guide" and self.p.mode == "guide":
+            if "region" not in event:
+                self.layers.clear()
+            lines = self.direction.text().splitlines()
+            self.direction.setText("\n".join([*lines[-5:], event["direction"]]))
+            self.direction.show()
+            self.layers.guide(event)
+        elif kind == "companion":
+            if self.p["companion"] and self.p.mode == "drive" and not self.activity.pill:
+                self.layers.target(event)
         elif kind == "confirm":
+            self.clear_visuals()
             self.activity.confirm(event, self.p["countdown_s"])
         elif kind == "task.updated":
             self.task(data)
         elif kind == "computer.label.updated":
             status = data.get("label")
+            # The brain publishes Listening after task completion even with
+            # the microphone closed. Only local audio events start listening.
+            if status == "Listening" and self.meter.isHidden():
+                status = None if self.status.text() in ("Done", "Error") else "Ready"
             if status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error", "Ready", "Listening"):
                 if status != self.status.text():
                     self.activity.cancel()
@@ -671,6 +767,15 @@ class Panel(QWidget):
             if kind == "error":
                 self.activity.cancel()
                 self.state("Error")
+            elif (
+                kind == "say"
+                and self.connected
+                and not self.held
+                and not self.live.isChecked()
+                and not self.pending_stops
+                and not self.speech_stopped
+            ):
+                self.runtime.speech.answer(event)
         elif kind == "inserted":
             self.copy_note.setText(
                 "Dry run" if data.get("dry_run") else "Inserted" if data.get("ok") else "Could not insert"
@@ -685,12 +790,24 @@ class Panel(QWidget):
         elif kind == "live.activity":
             self.detail.setText("Speaking" if data["who"] == "agent" and data["active"] else "Listening and watching")
         elif kind == "microphone":
+            if self.pending_stops:
+                return
+            if data["on"]:
+                self.speech_stopped = bool(data.get("live"))
+            self.runtime.speech.microphone(data["on"])
+            if data["on"] and self.meter.isHidden():
+                self.clear_visuals()
             self.microphone(data["on"], data.get("live"), data.get("level", 0))
-            if not data.get("live") and not self.current:
+            if not self.current and (data["on"] or self.status.text() == "Listening"):
                 status = "Listening" if data["on"] else "Ready"
                 if status != self.status.text():
                     self.state(status)
         elif kind == "live.state":
+            # The worker reports Live off before the brain has drained its
+            # replies. Only a fresh text or Talk request can resume playback.
+            if data["on"]:
+                self.speech_stopped = True
+                self.runtime.speech.stop()
             self.live.setChecked(data["on"])
             self.detail.setText(
                 data.get("error") or ("Listening and watching" if data["on"] else "Talk while it watches and acts")

@@ -116,7 +116,10 @@ def test_form_instructions_fit_their_field(prefs, page):
     from PySide6.QtWidgets import QLabel
 
     app = QApplication.instance() or QApplication([])
-    settings = Settings(prefs, lambda: None, lambda: None)
+    from freefall_desktop.runtime import Runtime
+
+    runtime = Runtime(app, prefs)
+    settings = Settings(prefs, lambda: None, lambda: None, runtime.speech)
     settings.open_page(page)
     try:
         for width in (700, 850):
@@ -439,6 +442,149 @@ def test_private_background_discloses_accessibility_only(prefs):
     assert "no screen pixels" in prefs.consent_summary()
     prefs.set("mode", "guide")
     assert "no screen pixels" not in prefs.consent_summary()
+
+
+def test_recognition_never_accepts_a_hosted_model_as_local(prefs):
+    prefs.set("speech_model", "openai:unexpected")
+    with pytest.raises(ValueError, match="speech model"):
+        prefs.start()
+
+
+def test_missing_model_remains_local_and_recoverable(prefs, monkeypatch):
+    from PySide6.QtWidgets import QLabel
+    from freefall.audio import local_speech
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(local_speech, "installed", lambda _: False)
+    prefs.set("speech_model", "whisper:small")
+    settings = Settings(prefs, lambda: None, lambda: None)
+    settings.open_page("Voice")
+    app.processEvents()
+    assert any("whisper:small is missing" in w.text() for w in settings.findChildren(QLabel))
+    assert prefs.start()["voice_local"]
+    settings.close()
+
+
+def test_remove_selected_model_keeps_audio_local(prefs, monkeypatch, tmp_path):
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
+    prefs.set("speech_model", "whisper:small")
+    loop = QEventLoop()
+    settings = Settings(prefs, loop.quit, lambda: None)
+    settings.open_page("Voice")
+    settings.manage_model("whisper:small", "remove")
+    QTimer.singleShot(5000, loop.quit)
+    loop.exec()
+    app.processEvents()
+    assert not prefs["speech_model"]
+    assert prefs.start()["voice_local"]
+    settings.close()
+
+
+def test_refresh_recovers_saved_input_and_applies_whisper_language(prefs, monkeypatch):
+    from PySide6.QtCore import QEventLoop, QTimer
+    from freefall_desktop import settings
+    from freefall_desktop.runtime import Runtime
+    from freefall.cli import build_parser
+
+    app = QApplication.instance() or QApplication([])
+    prefs.set("microphone", "fixture.usb")
+    prefs.set("speech_model", "whisper:small")
+    prefs.set("language", "es")
+    monkeypatch.setattr(settings, "microphones", lambda: {"fixture.usb": "Test microphone"})
+    loop = QEventLoop()
+    view = Settings(prefs, loop.quit, lambda: None)
+    view.open_page("Voice")
+    view.refresh_inputs()
+    QTimer.singleShot(5000, loop.quit)
+    loop.exec()
+    app.processEvents()
+    assert prefs.start()["microphone"] == "fixture.usb"
+    runtime = Runtime(app, prefs)
+    runtime.port = 8765
+    runtime.owner = {}
+    launched = []
+    monkeypatch.setattr(settings.QProcess, "start", lambda self, program, args: launched.append(args))
+    runtime.run_brain({})
+    runtime.shutdown()
+    args = build_parser().parse_args(launched[0][3:])
+    assert (args.stt, args.stt_language) == ("whisper:small", "es")
+    view.close()
+
+
+def test_spoken_replies_disclose_hosted_audio_before_switching(prefs, monkeypatch):
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QMessageBox, QPushButton
+    from freefall_desktop.runtime import Runtime
+
+    app = QApplication.instance() or QApplication([])
+    runtime = Runtime(app, prefs)
+    previews = []
+    monkeypatch.setattr(runtime.speech, "preview", lambda: previews.append(prefs["voice_engine"]))
+    view = Settings(prefs, lambda: pytest.fail("restarted session"), lambda: None, runtime.speech)
+    view.open_page("Voice")
+    toggle = next(w for w in view.findChildren(QCheckBox) if w.text() == "Speak replies")
+    engine = next(w for w in view.findChildren(QComboBox) if w.findData("system") >= 0)
+    test = next(w for w in view.findChildren(QPushButton) if w.text() == "Play a test reply")
+    assert not toggle.isChecked() and not engine.isEnabled() and not test.isEnabled()
+    toggle.click()
+    test.click()
+    assert previews == ["system"]
+    for answer, expected in [(QMessageBox.No, "system"), (QMessageBox.Yes, "openai")]:
+
+        def confirm(parent, title, message, *args, answer=answer):
+            assert "reply text" in message and "OpenAI" in message
+            return answer
+
+        monkeypatch.setattr(QMessageBox, "question", confirm)
+        engine.setCurrentIndex(engine.findData("openai"))
+        engine.activated.emit(engine.currentIndex())
+        assert prefs["voice_engine"] == engine.currentData() == expected
+    toggle.click()
+    assert not prefs["speak"] and not test.isEnabled()
+    view.close()
+
+
+def test_refresh_uses_the_input_selected_during_the_scan(prefs, monkeypatch):
+    from freefall_desktop import settings
+
+    app = QApplication.instance() or QApplication([])
+    scans = []
+    monkeypatch.setattr(settings.Job, "start", lambda job: scans.append(job))
+    prefs.devices = {"a": "A", "b": "B"}
+    changes = []
+    view = Settings(prefs, lambda: changes.append(prefs.start()["microphone"]), lambda: None)
+    view.open_page("Voice")
+    view.refresh_inputs()
+    view.set("microphone", "b")
+    scans[0].result.emit({"a": "A"})
+    app.processEvents()
+    assert changes == ["b", None]
+    view.close()
+
+
+def test_replaced_page_cannot_enable_hosted_voice(prefs, monkeypatch):
+    from PySide6.QtWidgets import QComboBox, QMessageBox
+    from freefall_desktop.runtime import Runtime
+
+    app = QApplication.instance() or QApplication([])
+    prefs.set("speak", True)
+    runtime = Runtime(app, prefs)
+    view = Settings(prefs, lambda: None, lambda: None, runtime.speech)
+    view.open_page("Voice")
+
+    def confirm(*args):
+        view.render()
+        app.processEvents()
+        return QMessageBox.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    engine = next(w for w in view.findChildren(QComboBox) if w.findData("system") >= 0)
+    engine.setCurrentIndex(engine.findData("openai"))
+    engine.activated.emit(engine.currentIndex())
+    assert prefs["voice_engine"] == "system"
+    view.close()
 
 
 def test_cancel_during_login_status_ignores_late_success(prefs, monkeypatch, tmp_path):

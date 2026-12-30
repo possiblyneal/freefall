@@ -71,11 +71,15 @@ const VIDEO_FLAG_MODIFIER: u32 = 1 << 2;
 const PROP_DONT_FIXATE: u32 = 1 << 4;
 
 pub struct PipeWireFrames {
+    output: String,
     slot: Arc<FrameSlot>,
     stop: pw::channel::Sender<()>,
 }
 
 impl FrameSource for PipeWireFrames {
+    fn output(&self) -> &str {
+        &self.output
+    }
     fn take_frame(&self, timeout: Duration) -> Result<FrameRead, String> {
         self.slot.take_frame(timeout)
     }
@@ -533,18 +537,21 @@ enum Phase {
 }
 
 impl PipeWireFrames {
-    /// `private`: the stream is a Private-mode window, so frames that are not
-    /// drawn yet are dropped ([`FrameSlot::private`]).
-    pub fn start(fd: zbus::zvariant::OwnedFd, portal_stream: &Stream, private: bool) -> Result<PipeWireFrames, String> {
-        let portal_stream = portal_stream.clone();
+    /// Bind metadata for granted monitors, then link video only for the
+    /// requested one. Private window grants never reach this path.
+    pub fn start(
+        fd: zbus::zvariant::OwnedFd,
+        sources: Vec<Stream>,
+        wanted: Option<&str>,
+    ) -> Result<(PipeWireFrames, Stream), String> {
+        if sources.len() != 1 && wanted.is_none() {
+            return Err("Select one display in Freefall before starting Drive.".into());
+        }
+        let wanted = wanted.map(str::to_owned);
         let fd: std::os::fd::OwnedFd = fd.into();
-        let slot = Arc::new(if private {
-            FrameSlot::private()
-        } else {
-            FrameSlot::new()
-        });
+        let slot = Arc::new(FrameSlot::new());
         let (stop, stop_rx) = pw::channel::channel::<()>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(String, Stream), String>>();
         let state_slot = slot.clone();
         let param_slot = slot.clone();
         let proc_slot = slot.clone();
@@ -552,7 +559,7 @@ impl PipeWireFrames {
         std::thread::Builder::new()
             .name("freefall-pipewire".into())
             .spawn(move || {
-                let fail = |tx: &std::sync::mpsc::Sender<Result<(), String>>, e: pw::Error| {
+                let fail = |tx: &std::sync::mpsc::Sender<Result<(String, Stream), String>>, e: pw::Error| {
                     let _ = tx.send(Err(format!("pipewire: {e}")));
                 };
                 pw::init();
@@ -581,13 +588,8 @@ impl PipeWireFrames {
                     stop_seen.set(true);
                     quit.quit();
                 });
-                let link = match remote_nodes(&mainloop, &core) {
-                    Ok(Some(remote)) => link_target(&portal_stream, &remote),
-                    Ok(None) => return,
-                    Err(e) => Err(format!("pipewire: {e}")),
-                };
-                let link = match link {
-                    Ok(l) => l,
+                let (link, output, selected) = match selected_output(&mainloop, &core, sources, wanted.as_deref()) {
+                    Ok(pair) => pair,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
@@ -813,7 +815,7 @@ impl PipeWireFrames {
                 ) {
                     return fail(&ready_tx, e);
                 }
-                let _ = ready_tx.send(Ok(()));
+                let _ = ready_tx.send(Ok((output, selected)));
                 mainloop.run();
                 if phase.get() == Phase::WantTiled && !stopped.get() {
                     // Only now, after shared memory and linear DMA-BUF found no
@@ -861,34 +863,104 @@ impl PipeWireFrames {
                 exit_slot.fail("the screen-capture stream stopped");
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
-        ready_rx.recv().map_err(|_| "pipewire thread ended".to_string())??;
-        Ok(PipeWireFrames { slot, stop })
+        let (output, selected) = ready_rx
+            .recv_timeout(crate::portal::FIRST_FRAME_TIMEOUT)
+            .map_err(|_| {
+                let _ = stop.send(());
+                "PipeWire did not identify the shared display in time"
+            })??;
+        Ok((PipeWireFrames { slot, stop, output }, selected))
     }
 }
 
-/// The nodes the portal's PipeWire remote lists, after one core roundtrip.
-/// `None` when the loop was stopped first.
-fn remote_nodes(
+/// KDE reports a region as a monitor too, often without position. KWin
+/// identifies full outputs by connector in the granted node's media.name.
+/// Never guess from size, node order or the active output.
+fn selected_output(
     mainloop: &pw::main_loop::MainLoopRc,
     core: &pw::core::CoreRc,
-) -> Result<Option<Vec<RemoteNode>>, pw::Error> {
-    let registry = core.get_registry_rc()?;
-    let nodes = Rc::new(RefCell::new(Vec::new()));
-    let seen = nodes.clone();
+    sources: Vec<Stream>,
+    wanted: Option<&str>,
+) -> Result<(Link, String, Stream), String> {
+    let registry = core.get_registry_rc().map_err(|e| e.to_string())?;
+    let weak = registry.downgrade();
+    let grants = sources.clone();
+    let proxies = Rc::new(RefCell::new(Vec::new()));
+    let keep = proxies.clone();
+    let names = Rc::new(RefCell::new(vec![None; grants.len()]));
+    let seen = names.clone();
+    let bound = vec![Cell::new(false); grants.len()];
     let _registry_listener = registry
         .add_listener_local()
         .global(move |g| {
-            if g.type_ == pw::types::ObjectType::Node {
-                let serial = g.props.and_then(|p| p.get(OBJECT_SERIAL)).and_then(|s| s.parse().ok());
-                seen.borrow_mut().push(RemoteNode { id: g.id, serial });
+            if g.type_ != pw::types::ObjectType::Node {
+                return;
+            }
+            let serial = g.props.and_then(|p| p.get(OBJECT_SERIAL)).and_then(|s| s.parse().ok());
+            let remote = RemoteNode { id: g.id, serial };
+            for (i, grant) in grants.iter().enumerate() {
+                if !bound[i].get()
+                    && let Ok(link @ Link::Serial(_)) = link_target(grant, &[remote])
+                    && let Some(registry) = weak.upgrade()
+                    && let Ok(node) = registry.bind::<pw::node::Node, _>(g)
+                {
+                    bound[i].set(true);
+                    let result = seen.clone();
+                    let listener = node
+                        .add_listener_local()
+                        .info(move |info| {
+                            if let Some(props) = info.props() {
+                                result.borrow_mut()[i] = props
+                                    .get("media.name")
+                                    .and_then(|s| s.strip_prefix("kwin-screencast-"))
+                                    .map(|s| (link, s.to_owned()));
+                            }
+                        })
+                        .register();
+                    keep.borrow_mut().push((listener, node));
+                }
             }
         })
         .register();
+    // The first roundtrip lists globals. The bind issued by that callback
+    // needs another roundtrip for the node's complete properties.
+    for _ in 0..2 {
+        if !roundtrip(mainloop, core).map_err(|e| e.to_string())? {
+            return Err("The PipeWire connection ended during display selection.".into());
+        }
+    }
+    choose_stream(sources, names.take(), wanted)
+}
+
+fn choose_stream(
+    sources: Vec<Stream>,
+    names: Vec<Option<(Link, String)>>,
+    wanted: Option<&str>,
+) -> Result<(Link, String, Stream), String> {
+    let error = "Cannot identify the selected KWin display. Share one full monitor again.";
+    let mut matches = sources.into_iter().zip(names).filter_map(|(stream, item)| {
+        let (link, name) = item?;
+        wanted.is_none_or(|w| w == name).then_some((link, name, stream))
+    });
+    let selected = matches.next().ok_or(error)?;
+    if matches.next().is_some() {
+        return Err(error.into());
+    }
+    Ok(selected)
+}
+
+fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> Result<bool, pw::Error> {
     let done = Rc::new(RefCell::new(false));
     let pending = core.sync(0)?;
     let (flag, quit) = (done.clone(), mainloop.clone());
+    let failed = mainloop.clone();
     let _core_listener = core
         .add_listener_local()
+        .error(move |id, _, _, _| {
+            if id == pw::core::PW_ID_CORE {
+                failed.quit()
+            }
+        })
         .done(move |id, seq| {
             if id == pw::core::PW_ID_CORE && seq == pending {
                 *flag.borrow_mut() = true;
@@ -897,10 +969,7 @@ fn remote_nodes(
         })
         .register();
     mainloop.run();
-    if !*done.borrow() {
-        return Ok(None);
-    }
-    Ok(Some(nodes.take()))
+    Ok(*done.borrow())
 }
 
 #[cfg(test)]
@@ -913,6 +982,70 @@ mod tests {
     use spa::pod::deserialize::PodDeserializer;
     use spa::pod::{Property, PropertyFlags, Value};
 
+    #[test]
+    fn drive_matches_the_connector_and_uses_its_portal_node() {
+        let streams = vec![
+            Stream {
+                node: 7,
+                ..Default::default()
+            },
+            Stream {
+                node: 5,
+                ..Default::default()
+            },
+        ];
+        let names = vec![
+            Some((Link::Serial(30), "DP-2".into())),
+            Some((Link::Serial(44), "DP-1".into())),
+        ];
+        assert!(choose_stream(streams.clone(), names.clone(), None).is_err());
+        assert!(choose_stream(streams.clone(), names.clone(), Some("HDMI")).is_err());
+        assert_eq!(
+            choose_stream(streams.clone(), names, Some("DP-1")).unwrap(),
+            (Link::Serial(44), "DP-1".into(), streams[1].clone())
+        );
+    }
+
+    #[test]
+    #[ignore = "requires PipeWire client modules"]
+    fn silent_registry_stops_before_waiting_forever() {
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd: std::os::fd::OwnedFd = socket.into();
+        let result = PipeWireFrames::start(fd.into(), vec![Stream::default()], None);
+        assert!(matches!(result,Err(ref message) if message.contains("in time")));
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut buf = Vec::new();
+        let result = std::io::Read::read_to_end(&mut peer, &mut buf);
+        assert!(result.is_ok() || result.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    #[ignore = "needs an isolated PipeWire daemon with synthetic kwin-screencast-Virtual-0 and Virtual-1 sources"]
+    fn named_output_on_private_remote() {
+        let socket = std::path::PathBuf::from(std::env::var_os("PIPEWIRE_RUNTIME_DIR").unwrap()).join("pipewire-0");
+        let first = std::env::var("FREEFALL_TEST_OTHER_NODE").unwrap().parse().unwrap();
+        let second = std::env::var("FREEFALL_TEST_NODE").unwrap().parse().unwrap();
+        let serial = std::env::var("FREEFALL_TEST_SERIAL").unwrap().parse().unwrap();
+        // On v6 the grant's node ID may name a different local node.
+        // Absolute pointer input must still receive the original grant.
+        for (node, serial) in [(second, None), (first, Some(serial))] {
+            let source = Stream {
+                node,
+                serial,
+                ..Default::default()
+            };
+            let other = Stream {
+                node: if serial.is_some() { second } else { first },
+                serial: serial.map(|_| std::env::var("FREEFALL_TEST_OTHER_SERIAL").unwrap().parse().unwrap()),
+                ..Default::default()
+            };
+            let fd: std::os::fd::OwnedFd = std::os::unix::net::UnixStream::connect(&socket).unwrap().into();
+            let (frames, selected) =
+                PipeWireFrames::start(fd.into(), vec![other, source.clone()], Some("Virtual-1")).unwrap();
+            assert_eq!(selected, source);
+            assert_eq!(frames.output, "Virtual-1");
+        }
+    }
     #[test]
     fn copies_fd_ranges_safely_without_closing_descriptor() {
         let path = std::env::temp_dir().join(format!("freefall-pw-test-{}", std::process::id()));

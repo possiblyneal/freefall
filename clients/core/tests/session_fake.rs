@@ -405,22 +405,27 @@ fn private_query_maps_target_windows_from_the_last_frame() {
     assert_eq!(meta["region"], json!([0.0, 92.0, 640.0, 200.0]));
     brain.expect("ax.elements");
 
-    // A refused capture and a subsequent move cannot change the frame already sent.
-    h.windows.borrow_mut().clear();
-    assert!(!c.capture_once().unwrap());
-    assert!(brain.expect("client.state")["frames_held"].is_string());
-    *h.windows.borrow_mut() = vec![visible(APP, [100.0, 100.0, 800.0, 500.0])];
     brain.say("ax.query", json!({"query_id": "q1", "app": "Other"}));
     c.pump(T).unwrap();
     let res = brain.expect("ax.result");
     assert_eq!(res["frame"], json!([1280, 800]));
     assert_eq!(res["windows"], json!([[0, 32, 200, 200], [1104, 552, 160, 216]]));
 
+    // A refused capture invalidates the old crop, even if the window reappears.
+    h.windows.borrow_mut().clear();
+    assert!(!c.capture_once().unwrap());
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+    *h.windows.borrow_mut() = vec![visible(APP, [100.0, 100.0, 800.0, 500.0])];
+    brain.say("ax.query", json!({"query_id": "held"}));
+    c.pump(T).unwrap();
+    let held = brain.expect("ax.result");
+    assert!(held.get("windows").is_none() && held.get("frame").is_none());
+
     assert!(c.capture_once().unwrap());
     assert!(brain.expect("client.state").get("frames_held").is_none());
     brain.expect("media");
     brain.expect("media.frame.meta");
-    assert_eq!(brain.expect("ax.elements")["unchanged"], true);
+    assert_ne!(brain.expect("ax.elements")["unchanged"], true);
     brain.say("ax.query", json!({"query_id": "q2"}));
     c.pump(T).unwrap();
     assert_eq!(brain.expect("ax.result")["windows"], json!([[12, 12, 1255, 776]]));
@@ -671,13 +676,21 @@ fn guide_mode_refuses_every_acting_command_and_posts_nothing() {
             {"cmd_id": "c5", "line": "focus #1", "frame_seq": 1, "mode": "guide", "element": el},
             {"cmd_id": "c6", "line": "scroll 10 10 0 3", "frame_seq": 1, "mode": "guide"},
             {"cmd_id": "c7", "line": "say \"It is the blue button\"", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "c8", "line": "point 50 30 \"Search\"", "frame_seq":1},
+            {"cmd_id": "c9", "line": "arrow 20 40 60 80", "frame_seq":1},
+            {"cmd_id": "c10", "line": "highlight 30 50 60 20", "frame_seq":1},
+            {"cmd_id": "c11", "line": "circle 50 50 30", "frame_seq":1},
+            {"cmd_id": "c12", "line": "clear", "frame_seq":1},
         ]),
     );
+    assert_eq!(r.len(), 12);
     for res in &r[..6] {
         assert_eq!(res["ok"], json!(false), "{res}");
         assert_eq!(res["error"], json!("bad_command: guide mode never acts"), "{res}");
     }
-    assert_eq!(r[6]["observed"]["via"], json!("noop"), "say is not input");
+    for res in &r[6..] {
+        assert_eq!(res["observed"]["via"], json!("noop"), "{res}");
+    }
     assert!(h.posted.borrow().is_empty(), "nothing posted in guide");
     assert!(h.acted.borrow().is_empty(), "no accessibility action in guide");
 }
@@ -837,6 +850,13 @@ fn each_capture_cycle_reads_the_live_display_layout() {
         brain.expect("media.frame.meta")["region"],
         json!([1282.0, 202.0, 416.0, 316.0])
     );
+    brain.expect("ax.elements");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id":"old","line":"click 10 10","frame_seq":1,"mode":"dry-run"}]),
+    );
+    assert_eq!(r[0]["error"], "no_frame_mapping");
 }
 
 #[test]
@@ -2487,4 +2507,22 @@ fn uncertain_background_result_is_never_retried_as_a_new_command() {
     let again = command(&mut brain, &mut c, json!([press]));
     assert_eq!(again[0]["ok"], false);
     assert_eq!(h.acted.borrow().len(), 1);
+}
+
+#[test]
+fn visual_targets_require_the_original_focus_and_shared_frame() {
+    let (mut c, mut brain, h) = session(Mode::Guide, false);
+    *h.focus.borrow_mut() = Some("editor".into());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let (map, _) = c.visual_frame(1).unwrap();
+    assert_eq!(map.to_global(7, 5).unwrap(), (7.5, 5.5));
+    assert!(c.visual_frame(2).is_none());
+    assert!(c.visual_current(1));
+    *h.focus.borrow_mut() = Some("moved".into());
+    assert!(c.visual_frame(1).is_none());
+    assert!(c.capture_once().unwrap());
+    assert!(!c.visual_current(1));
+    assert!(h.posted.borrow().is_empty());
 }

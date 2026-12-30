@@ -8,8 +8,32 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal, QThread
+from PySide6.QtWidgets import QApplication, QInputDialog
 
 from .config import KEYS, clean_env
+
+
+def drive_output(screens):
+    if len(screens) < 2:
+        return None
+    names = [screen.name() for screen in screens]
+    if not all(names) or len(set(names)) != len(names):
+        raise ValueError("Cannot identify the displays. Check Plasma Display Configuration.")
+    labels = []
+    for screen in screens:
+        rect = screen.geometry()
+        labels.append(f"{screen.name()}  ·  {rect.width()} × {rect.height()}  ({rect.x()}, {rect.y()})")
+    selected, ok = QInputDialog.getItem(
+        None,
+        "Share a display with Drive",
+        "KDE grants remote control across the desktop. Freefall reads and acts on one display.\nChoose the display to share.",
+        labels,
+        0,
+        False,
+    )
+    if not ok:
+        raise ValueError("Display sharing cancelled.")
+    return names[labels.index(selected)]
 
 
 class Job(QThread):
@@ -61,6 +85,9 @@ class Runtime(QObject):
     def __init__(self, parent, prefs, client=None):
         super().__init__(parent)
         self.prefs = prefs
+        from .speech import Speech
+
+        self.speech = Speech(self, prefs)
         self.client = client or str(Path(sys.executable).with_name("freefall-linux"))
         self.worker = self.brain = None
         self.generation = 0
@@ -71,11 +98,18 @@ class Runtime(QObject):
     def launch(self):
         self.shutdown()
         p = self.prefs
+        generation = self.generation
         try:
             self.start = p.start()
+            if self.start["mode"] == "drive" and not self.start["private"]:
+                output = drive_output(QApplication.screens())
+                if generation != self.generation:
+                    return
+                self.start["drive_output"] = output
             self.port = endpoint(p["brain"], p["auto"])
         except ValueError as e:
-            self.fail(str(e))
+            if generation == self.generation:
+                self.fail(str(e))
             return
         self.url = f"ws://127.0.0.1:{self.port}/v1/session"
         self.owner = {}
@@ -162,6 +196,8 @@ class Runtime(QObject):
         self.send(**self.start)
 
     def send(self, type, **fields):
+        if type in ("text", "ptt", "cancel", "stop", "live", "insert"):
+            self.speech.stop()
         if self.worker:
             return self.worker.write((json.dumps(dict(type=type, **fields)) + "\n").encode()) >= 0
         return False
@@ -186,6 +222,8 @@ class Runtime(QObject):
         self.event.emit(dict(type="failure", message=message))
 
     def shutdown(self):
+        self.speech.stop()
+        self.speech.microphone(False)
         self.timer.stop()
         self.generation += 1
         self.send("stop")

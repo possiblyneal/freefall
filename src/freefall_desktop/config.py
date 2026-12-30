@@ -45,6 +45,10 @@ DEFAULTS = dict(
     countdown_s=3,
     hide_password_managers=True,
     voice_local=False,
+    speak=False,
+    voice_engine="system",
+    voice_name="",
+    voice_rate=50,
     language="",
     speech_model="",
     microphone="",
@@ -57,6 +61,7 @@ DEFAULTS = dict(
     share="",
     speed=1,
     see_freefall=False,
+    companion=True,
 )
 
 
@@ -242,6 +247,10 @@ class Preferences(QObject):
         return bool(self["speech_model"]) or self["voice_local"]
 
     def start(self):
+        from freefall.audio.local_speech import MODELS
+
+        if self["speech_model"] and self["speech_model"] not in MODELS:
+            raise ValueError("Unknown speech model. Choose a model in Settings > Voice.")
         private = self["app"].strip() if self["private"] else None
         if private == "":
             raise ValueError("Pick an app to share in Private mode.")
@@ -281,6 +290,7 @@ class Preferences(QObject):
             if self["auto"]
             else "A brain you started manages the model and keys."
         )
+        summary += "\nLocal MCP clients with access to the brain can see shared frames and request actions."
         summary += "\nFreefall will confirm the recipients before sharing."
         if self["remember"]:
             summary += "\nMemory is on. Recent requests, results and stated preferences may reach the selected model. Change this in Settings > Memory."

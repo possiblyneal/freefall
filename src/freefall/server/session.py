@@ -386,6 +386,13 @@ def failure_message(result) -> str:
     return text[:300]
 
 
+def _focus_target(focus):
+    """A report can acknowledge a newer command without changing focus."""
+    if isinstance(focus, dict):
+        return {k: v for k, v in focus.items() if k != "after_cmd"}
+    return focus
+
+
 def acting_code(exc: AgentActing) -> str:
     """The error code for a run the acting lock refused (safety/acting.py):
     agent_acting when another run holds it, acting_lock when the lock file
@@ -461,6 +468,10 @@ class Session:
         self.ws = ws
         self.local = ws is None
         self.cfg = cfg
+        self.task_modes: dict[int, str] = {}
+        self.observation_generation = 0
+        self.observed_state = None
+        self.simulate_dry_run = False
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
@@ -774,6 +785,9 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        # Rust advertises dry-run alongside its configured mode, but a
+        # live input backend rejects commands that do not match its mode.
+        self.simulate_dry_run = platform == "linux" and self.mode != "dry-run"
         if data.get("app_notes") is False:
             self.app_notes = False
         # The Windows Start menu checks this connection before prompting, and
@@ -1240,7 +1254,7 @@ class Session:
                 front_before = (
                     (self.state.get("frontmost_app"), self.state.get("frontmost_bundle")) if self.state_t else None
                 )
-                self.state.pop("ax_focus", None)
+                focus_before = self.state.pop("ax_focus", None)
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
@@ -1256,6 +1270,12 @@ class Session:
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 front_now = (self.state.get("frontmost_app"), self.state.get("frontmost_bundle"))
+                # Focus can move without a visible pixel or element change.
+                # Expire the observation even if focus later moves back.
+                if _focus_target(focus_before) != _focus_target(self.state.get("ax_focus")) or front_now != (
+                    front_before or (None, None)
+                ):
+                    self.observation_generation += 1
                 if front_before is not None and front_now != front_before:
                     self.front_changed_t = self.state_t
                 if "drive_consent" in d:
@@ -1396,6 +1416,7 @@ class Session:
         not read the task as done. "completed", "stopped", and None while it
         is active or queued. state, notes and task_id are unchanged."""
         d = self.describe(t)
+        d["mode"] = self.task_modes.get(t.id)
         if d["state"] == "stopped":
             d["outcome"] = "stopped"
         elif d["state"] == "done":
@@ -1720,6 +1741,8 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
+        self.task_modes[t.id] = self.mode
+        self.observation_generation += 1
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
         self.job = asyncio.create_task(self.plan(b, t, routine))
@@ -2516,6 +2539,8 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
+        self.task_modes[t.id] = self.mode
+        self.observation_generation += 1
         # Pin numbered writes before yielding to the receive loop. The same
         # row number can name a different field in the next table.
         table = self.elements.latest if intent.kind == "type" and intent.element is not None else None
@@ -2985,6 +3010,7 @@ class Session:
         if self.turn_busy():
             yield False
             return
+        self.observation_generation += 1
         self.acting, self.acting_owner = True, owner
         try:
             yield True
@@ -3054,6 +3080,7 @@ class Session:
                     await self.emit("error", code="insert", message="Insert did not run")
                 await self.label("Listening")
 
+        self.observation_generation += 1
         self.job = asyncio.create_task(run())
         return self.job
 
@@ -3062,6 +3089,7 @@ class Session:
         shutdown, Session.close); None waits until they end. A timeout alone
         could not bound it: a cancelled gather still waits for its jobs.
         `reason`: why the task stopped, for its stop record."""
+        self.observation_generation += 1
         self.stopping = True
         try:
             cancelled = []
@@ -3154,6 +3182,24 @@ class Session:
                 reason="The session closed",
             )
 
+    def observation(self, frame):
+        # Linux keeps sending frames while an approval is open. Identical
+        # heartbeats (including ax.elements unchanged) keep their token.
+        mapping = tuple(frame.meta.get(k) for k in ("meta_received", "display", "region", "scale", "windows"))
+        table = self.elements.latest
+        state = (
+            self.mode,
+            self.observation_generation,
+            self.ring.changes,
+            self._frame_generation,
+            mapping,
+            table.t if table is not None else None,
+        )
+        if self.observed_state != state:
+            self.observed_state = state
+            self.observation_token = uuid.uuid4().hex
+        return self.observation_token
+
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
@@ -3184,7 +3230,14 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
+                # Clients can watch a running task. Only an idle observation
+                # can authorize the next acting turn.
+                extra = {} if self.local else {"observation": None if self.turn_busy() else self.observation(f)}
+                if self.private_capture:
+                    table = self.elements.for_frame(f.width, f.height)
+                    extra["elements"] = table.lines() if table and table.frame_seq == f.seq else []
                 return dict(
+                    **extra,
                     jpeg=f.b64(),
                     seq=f.seq,
                     label=self.status,
@@ -3204,12 +3257,21 @@ class Session:
             case "set_mode":
                 self.idle()
                 self.validate_mode(args["mode"])
+                self.observation_generation += 1
                 self.mode = args["mode"]
                 return dict(mode=self.mode)
             case "stop":
                 await self.stop(reason="A connected agent stopped the task")  # an MCP client, not the user
                 return dict(stopped=True)
             case "run_task":
+                if args.pop("require_app", False):
+                    newest = self.ring.newest()
+                    if (
+                        self.frame_hold()
+                        or newest is None
+                        or (self.fresh_after is not None and newest.t <= self.fresh_after)
+                    ):
+                        raise ValueError("Waiting for the app to share a fresh frame")
                 args.pop("user", None)
                 # The caller names where frames go only within what the user
                 # configured (public #957): anything else is refused, never
@@ -3221,14 +3283,40 @@ class Session:
                         except ValueError as exc:
                             log(f"refused run_task: {exc}")
                             raise
-                return await self.start(**args, user=False)  # an MCP client, not the user
+                started = await self.start(**args, user=False)
+                return {**started, "mode": self.task_modes.get(started["task_id"])}
             case "act":
                 self.idle()
                 self.validate_mode(self.mode)
 
                 async def act():
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    expected = args.get("observation")
+                    frame = self.ring.newest()
+
+                    def current():
+                        newest = self.ring.newest()
+                        return newest is not None and expected == self.observation(newest)
+
+                    def validate(table):
+                        if not current():
+                            raise ValueError("stale observation, observe again")
+                        if table is not None and table.frame_seq != self.ring.newest().seq:
+                            raise ValueError("stale element table, observe again")
+
+                    if expected is not None:
+                        validate(None)
+                    try:
+                        brain = self.brain()
+                        if expected is None:
+                            return await brain.raw(args["lines"])
+                        brain.executor.observation_current = current
+                        result = await brain.raw(args["lines"], frame=frame, check=validate)
+                        if self.mode == "dry-run":
+                            return [f"Dry run (simulated): {line}" for line in result]
+                        return result
+                    finally:
+                        self.observation_generation += 1
 
                 self.job = asyncio.create_task(act())
                 try:

@@ -26,6 +26,7 @@ pub(super) struct Runtime {
     insert: Option<String>,
     confirmation: Option<String>,
     hold: Option<String>,
+    visual: Option<u32>,
 }
 
 impl Runtime {
@@ -50,6 +51,7 @@ impl Runtime {
             insert: None,
             confirmation: None,
             hold: None,
+            visual: None,
         }
     }
 
@@ -313,6 +315,10 @@ impl Runtime {
             if frame.elapsed() >= Duration::from_millis(250) && !c.stopped() {
                 frame = Instant::now();
                 c.capture_once()?;
+                if self.visual.is_some_and(|seq| !c.visual_current(seq)) {
+                    self.visual = None;
+                    emit(json!({"type":"visual_clear"}));
+                }
                 self.report_hold(c)?;
                 if c.capture_revoked() {
                     return Err("Screen sharing stopped".into());
@@ -377,6 +383,7 @@ impl Runtime {
 
     fn cancel(&mut self, c: &mut Session) -> Result<(), String> {
         self.halted = true;
+        self.visual = None;
         self.insert = None;
         self.voice.interrupted();
         if !c.stopped() {
@@ -439,7 +446,7 @@ impl Runtime {
                     c.replay(&text)?;
                 }
             }
-            Command::Insert { text } => {
+            Command::Insert { text } if c.cfg.mode != Mode::Guide => {
                 let text = insert_text(&text);
                 if !text.is_empty() {
                     Session::reset_input_interrupt();
@@ -501,6 +508,36 @@ impl Runtime {
                     && let Some(cmd) = batch.cmds.iter().find(|v| v.line.starts_with("type "))
                 {
                     self.insert = Some(cmd.cmd_id.clone());
+                }
+                let active =
+                    !self.halted && !c.stopped() && self.stopping.load(Ordering::Acquire) == 0 && self.hold.is_none();
+                if active && c.cfg.mode == Mode::Guide {
+                    for cmd in &batch.cmds {
+                        if cmd.mode.is_none_or(|mode| mode == Mode::Guide)
+                            && let Some(mark) = freefall_client_core::lines::guide(&cmd.line)
+                        {
+                            let seq = cmd.frame_seq.or(cmd.seq).or(batch.frame_seq);
+                            let instruction = guide::instruction(mark, seq.and_then(|s| c.visual_frame(s)));
+                            if instruction.get("region").is_some() {
+                                self.visual = seq;
+                            } else {
+                                self.visual = None;
+                            }
+                            emit(instruction);
+                        }
+                    }
+                }
+                if active && c.cfg.mode == Mode::Drive {
+                    for cmd in &batch.cmds {
+                        if let Some((seq, x, y)) = drive_target(cmd, &c.results)
+                            && let Some((map, avoid)) = c.visual_frame(seq)
+                            && let Ok(point) = map.to_global(x, y)
+                        {
+                            self.visual = Some(seq);
+                            emit(json!({"type":"companion","region":map.region,"avoid":avoid,"point":point}));
+                            break;
+                        }
+                    }
                 }
                 // The panel's progress list needs verbs only. Never hand it
                 // typed values, shortcuts, app names or arbitrary input.
@@ -571,6 +608,18 @@ impl Runtime {
     }
 }
 
+fn drive_target(
+    cmd: &freefall_client_core::protocol::WireCommand,
+    results: &[freefall_client_core::protocol::CommandResult],
+) -> Option<(u32, i64, i64)> {
+    let mut matching = results.iter().filter(|r| r.cmd_id == cmd.cmd_id);
+    if cmd.mode.is_some_and(|m| m != Mode::Drive) || !matching.next()?.ok || matching.next().is_some() {
+        return None;
+    }
+    let (x, y) = freefall_client_core::lines::parse(&cmd.line).ok()?.point()?;
+    Some((cmd.frame_seq.or(cmd.seq)?, x, y))
+}
+
 // A privacy hold waits for recovery. A compositor that cannot deliver
 // its first buffer must not strand a new session or its queued requests.
 fn first_frame(hold: Option<&str>, elapsed: Duration) -> Result<bool, &'static str> {
@@ -601,6 +650,24 @@ fn insert_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_successful_drive_result_can_mark_the_target() {
+        let mut result = freefall_client_core::protocol::CommandResult {
+            cmd_id: "click".into(),
+            ok: false,
+            at: 0.,
+            error: Some("off_target_window".into()),
+            observed: None,
+        };
+        let click = serde_json::from_value(json!({"cmd_id":"click","line":"click 15 15","frame_seq":7})).unwrap();
+        assert_eq!(drive_target(&click, std::slice::from_ref(&result)), None);
+        result.ok = true;
+        result.error = None;
+        assert_eq!(drive_target(&click, &[]), None);
+        assert_eq!(drive_target(&click, std::slice::from_ref(&result)), Some((7, 15, 15)));
+        assert_eq!(drive_target(&click, &[result.clone(), result]), None);
+    }
+
     #[test]
     fn first_frame_timeout_keeps_privacy_holds_resumable() {
         let limit = crate::portal::FIRST_FRAME_TIMEOUT;

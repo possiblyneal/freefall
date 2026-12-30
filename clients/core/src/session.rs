@@ -635,12 +635,40 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// Local desktop IPC only. A Private crop is not proof of a window's
+    /// global position. Never project it onto the underlying monitor.
+    pub fn visual_frame(&self, seq: u32) -> Option<(Mapping, Vec<[f64; 4]>)> {
+        if self.stopped
+            || self.pending.is_some()
+            || self.binding().is_some()
+            || self.frames_held.is_some()
+            || self.b.capture.privacy_hold().is_some()
+        {
+            return None;
+        }
+        let (_, map) = self.frames.iter().find(|(s, _)| *s == seq)?;
+        let (_, original) = self.frame_focus.iter().find(|(s, _)| *s == seq)?;
+        let (focus, reserved) = self.b.capture.visual_context()?;
+        (original == &focus).then_some((*map, reserved))
+    }
+
+    /// Discard displayed marks when a new capture loses their source.
+    pub fn visual_current(&self, seq: u32) -> bool {
+        self.frames
+            .back()
+            .zip(self.frame_focus.back())
+            .is_some_and(|((latest, _), (s, focus))| {
+                latest == s && self.frame_focus.iter().any(|(n, f)| *n == seq && f == focus)
+            })
+    }
+
     fn discard_frame_context(&mut self) {
         self.frames.clear();
         self.frame_focus.clear();
         self.tables.clear();
         self.reported_focus = None;
         self.last_table_context = None;
+        self.last_keep = None;
     }
 
     fn invalidate_input_target(&mut self) {
@@ -710,6 +738,7 @@ impl<T: Transport> Client<T> {
         let mut plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
+                self.discard_frame_context();
                 self.log.push(format!("no frame: {why:?}"));
                 // Tell the brain at once: its last picture is old now. Its
                 // settle waits 1.5 s after an action and the next turn
@@ -762,6 +791,13 @@ impl<T: Transport> Client<T> {
             let held = self.b.input.held();
             self.send_state(held, Point { x: 0.0, y: 0.0 }, None)?;
         }
+        let mapping = Mapping {
+            region: plan.region,
+            frame: [frame.width, frame.height],
+        };
+        if self.frames.back().is_some_and(|(_, old)| old != &mapping) || self.last_keep != plan.keep {
+            self.discard_frame_context();
+        }
         self.seq += 1;
         let seq = self.seq;
         if let Some(focus) = focus {
@@ -787,13 +823,7 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
-        self.frames.push_back((
-            seq,
-            Mapping {
-                region: plan.region,
-                frame: size,
-            },
-        ));
+        self.frames.push_back((seq, mapping));
         self.last_keep = plan.keep;
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();

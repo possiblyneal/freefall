@@ -49,10 +49,28 @@ bus. A process name alone cannot establish identity.
 
 ## Sharing and interruption
 
-Only a monitor whose logical geometry matches the single enabled output
-is accepted. The Debian KDE portal can omit its position. Freefall checks
-the output again on each probe. Private Background uses [accessible controls](../../README.md#background-controls)
-without screen pixels. Other Private requests stop before the picker
+For Guide and full-screen Background, choose one full monitor in the KDE picker.
+If Plasma reuses a previous choice, see [Choosing a display](../DESKTOP.md#choosing-a-display).
+For Drive with several monitors, choose the display in Freefall before
+granting remote control. KDE grants desktop-wide control and provides
+one node per output. Freefall reads node metadata to identify the choice
+and connects video only for that display. Keep the focused target window
+entirely on it. Drive blocks actions on windows that cross the boundary.
+
+The client checks the
+granted PipeWire node's serial and matches its KWin output name to one
+enabled display. This works with identical logical resolutions even
+when KDE omits the position. Size and any reported origin must agree.
+Regions, workspaces and unidentified streams cannot supply this proof.
+Reconnect after changing the layout, scale or attached displays. The plugin checks the layout generation
+and reads presentation time from the shared monitor on every snapshot.
+
+Frame coordinates use the encoded image size. The client maps pixel centers
+through the capture region into global logical points, then subtracts the
+output origin for portal input. Changing a crop, visible Private regions or
+frame dimensions invalidates retained coordinates. Private Background uses
+[accessible controls](../../README.md#background-controls) without screen
+pixels. Other Private requests stop before the picker
 because the KDE window stream lacks owner evidence. It never falls back
 to a monitor. Other compositors cannot supply the required KWin checks.
 
@@ -112,6 +130,13 @@ Checks and portal delivery are separate calls, so there is still a race
 with a compositor change during delivery.
 
 ## Verification and sources
+
+The picker follows the unique selection check from upstream
+[#977](https://github.com/walidboulanouar/freefall/pull/977).
+The topmost Private target check from
+[#1417](https://github.com/walidboulanouar/freefall/pull/1417)
+was already present in the shared runner. It does not identify the
+owner of a portal stream.
 
 Run the Rust session fixtures, private D-Bus tests and offscreen Qt tests
 first. Use only an isolated Plasma Wayland VM for the following checks.
