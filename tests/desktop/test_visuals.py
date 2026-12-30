@@ -74,7 +74,7 @@ def test_drive_picker_uses_a_unique_connector_even_for_equal_sizes(app, monkeypa
     from types import SimpleNamespace
 
     from PySide6.QtCore import QRect
-    from freefall_desktop.runtime import QInputDialog, drive_output
+    from freefall_desktop.runtime import QInputDialog, Runtime, drive_output
 
     first = SimpleNamespace(name=lambda: "DP-1", geometry=lambda: QRect(0, 0, 1200, 900))
     left = SimpleNamespace(name=lambda: "DP-2", geometry=lambda: QRect(-1200, -25, 1200, 900))
@@ -88,7 +88,18 @@ def test_drive_picker_uses_a_unique_connector_even_for_equal_sizes(app, monkeypa
         return labels[1], True
 
     monkeypatch.setattr(QInputDialog, "getItem", choose)
-    assert drive_output([first, left]) == "DP-2"
+    class Prefs(dict):
+        def start(self):
+            return dict(mode="drive", private=None)
+
+    monkeypatch.setattr(QApplication, "screens", lambda: [first, left])
+    runtime = Runtime(app, Prefs(auto=False, brain="ws://127.0.0.1:8765/v1/session"))
+    starts = []
+    runtime.run_client = lambda: starts.append(runtime.start.copy())
+    runtime.launch()
+    assert starts[0]["drive_output"] == "DP-2"
     monkeypatch.setattr(QInputDialog, "getItem", lambda *_: ("", False))
-    with pytest.raises(ValueError, match="cancelled"):
-        drive_output([first, left])
+    failures = []
+    runtime.event.connect(failures.append)
+    runtime.launch()
+    assert len(starts) == 1 and "cancelled" in failures[0]["message"]

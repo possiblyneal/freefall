@@ -229,7 +229,11 @@ fn run(args: &[String]) -> Result<(), String> {
     let private = settings.private.as_deref().filter(|s| !s.is_empty());
     let (backends, monitor, target) = if fake {
         let target = private.map(|_| freefall_client_core::runner::FAKE_TARGET);
-        (fakes::backends(target).0, monitor::ChannelMonitor::idle(), target)
+        let (backends, fixture) = fakes::backends(target);
+        if cfg.mode == Mode::Drive {
+            *fixture.focus.borrow_mut() = Some("fixture editor".into());
+        }
+        (backends, monitor::ChannelMonitor::idle(), target)
     } else {
         if display::detect(&|key| std::env::var(key).ok()) != display::DisplayServer::Wayland {
             return Err("The desktop session needs Wayland".into());

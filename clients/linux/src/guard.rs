@@ -160,7 +160,7 @@ impl Desktop {
         }
     }
 
-    fn check_action(&self, baseline: [u64; 5], modifiers: u32) -> Result<(), &'static str> {
+    fn check_action(&self, output: [i32; 4], baseline: [u64; 5], modifiers: u32) -> Result<(), &'static str> {
         if self.activity != baseline[0] || self.stop != baseline[1] || input_interrupted() {
             return Err(INTERRUPT);
         }
@@ -168,11 +168,11 @@ impl Desktop {
         if front.own || front.vault || !self.windows.iter().any(|w| w.indicator) || self.modifiers != modifiers {
             return Err(OFF_TARGET);
         }
-        Ok(())
+        self.on_output(output)
     }
 
-    fn check(&self, baseline: [u64; 5], op: &Op, modifiers: u32) -> Result<(), &'static str> {
-        self.check_action(baseline, modifiers)?;
+    fn check(&self, output: [i32; 4], baseline: [u64; 5], op: &Op, modifiers: u32) -> Result<(), &'static str> {
+        self.check_action(output, baseline, modifiers)?;
         let front = self.front()?;
         // Adapted from upstream #1347. A pointer must still hit the
         // intended window, even if a new surface appeared after motion.
@@ -562,16 +562,14 @@ impl Guard {
 
     pub fn verify_drive(&self) -> Result<(), &'static str> {
         let (_, desk) = self.verified(None)?;
-        desk.on_output(self.selected_rect()?)?;
         if desk.buttons != 0 {
             return Err(INTERRUPT);
         }
-        desk.check_action(self.last.get(), 0)
+        desk.check_action(self.selected_rect()?, self.last.get(), 0)
     }
 
     pub fn before(&self, op: &Op, held: &freefall_client_core::plan::Held) -> Result<(), &'static str> {
         let (_, desk) = self.verified(Some(op))?;
-        desk.on_output(self.selected_rect()?)?;
         let modifiers = held
             .keys()
             .iter()
@@ -585,7 +583,7 @@ impl Guard {
                     _ => 0,
                 }
             });
-        desk.check(self.last.get(), op, modifiers)?;
+        desk.check(self.selected_rect()?, self.last.get(), op, modifiers)?;
         if let Op::Motion { x, y } = op {
             self.pointer.set(Some((*x, *y)));
         }
@@ -757,19 +755,21 @@ mod tests {
         .to_vec();
         let mut desk = Desktop::parse(&raw, 0).unwrap();
         let op = Op::Motion { x: 20., y: 20. };
+        let output = [0, 0, 40, 40];
         desk.windows[0].own = false;
-        assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_err());
-        assert!(desk.check_action([3, 0, 0, 0, 0], 0).is_err());
+        assert!(desk.check(output, [3, 0, 0, 0, 0], &op, 0).is_err());
+        assert!(desk.check_action(output, [3, 0, 0, 0, 0], 0).is_err());
         desk.windows[0].indicator = true;
-        assert_eq!(desk.on_output([0, 0, 40, 40]), Ok(()));
-        assert_eq!(desk.on_output([-1200, -25, 1200, 900]), Err(OFF_TARGET));
-        assert_eq!(desk.on_output([-1200, -25, 1220, 900]), Err(OFF_TARGET));
-        assert!(desk.check_action([3, 0, 0, 0, 0], 0).is_ok());
-        assert!(desk.check_action([2, 0, 0, 0, 0], 0).is_err());
-        assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_ok());
-        assert_eq!(desk.check([2, 0, 0, 0, 0], &op, 0), Err(INTERRUPT));
+        for outside in [[-1200, -25, 1200, 900], [-1200, -25, 1220, 900]] {
+            assert_eq!(desk.check_action(outside, [3, 0, 0, 0, 0], 0), Err(OFF_TARGET));
+            assert_eq!(desk.check(outside, [3, 0, 0, 0, 0], &op, 0), Err(OFF_TARGET));
+        }
+        assert!(desk.check_action(output, [3, 0, 0, 0, 0], 0).is_ok());
+        assert!(desk.check_action(output, [2, 0, 0, 0, 0], 0).is_err());
+        assert!(desk.check(output, [3, 0, 0, 0, 0], &op, 0).is_ok());
+        assert_eq!(desk.check(output, [2, 0, 0, 0, 0], &op, 0), Err(INTERRUPT));
         desk.hit = "overlay".into();
-        assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_err());
+        assert!(desk.check(output, [3, 0, 0, 0, 0], &op, 0).is_err());
         raw[2] = "41".into();
         assert!(Desktop::parse(&raw, 0).is_none());
         raw[2] = "40".into();

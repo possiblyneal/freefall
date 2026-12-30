@@ -529,15 +529,11 @@ impl Runtime {
                 }
                 if active && c.cfg.mode == Mode::Drive {
                     for cmd in &batch.cmds {
-                        if cmd.mode.is_none_or(|mode| mode == Mode::Drive)
-                            && completed(&c.results, &cmd.cmd_id)
-                            && let Some((x, y)) = freefall_client_core::lines::parse(&cmd.line)
-                                .ok()
-                                .and_then(|line| line.point())
-                            && let Some((map, avoid)) = cmd.frame_seq.or(cmd.seq).and_then(|seq| c.visual_frame(seq))
+                        if let Some((seq, x, y)) = drive_target(cmd, &c.results)
+                            && let Some((map, avoid)) = c.visual_frame(seq)
                             && let Ok(point) = map.to_global(x, y)
                         {
-                            self.visual = cmd.frame_seq.or(cmd.seq);
+                            self.visual = Some(seq);
                             emit(json!({"type":"companion","region":map.region,"avoid":avoid,"point":point}));
                             break;
                         }
@@ -612,9 +608,16 @@ impl Runtime {
     }
 }
 
-fn completed(results: &[freefall_client_core::protocol::CommandResult], id: &str) -> bool {
-    let mut matching = results.iter().filter(|r| r.cmd_id == id);
-    matching.next().is_some_and(|r| r.ok) && matching.next().is_none()
+fn drive_target(
+    cmd: &freefall_client_core::protocol::WireCommand,
+    results: &[freefall_client_core::protocol::CommandResult],
+) -> Option<(u32, i64, i64)> {
+    let mut matching = results.iter().filter(|r| r.cmd_id == cmd.cmd_id);
+    if cmd.mode.is_some_and(|m| m != Mode::Drive) || !matching.next()?.ok || matching.next().is_some() {
+        return None;
+    }
+    let (x, y) = freefall_client_core::lines::parse(&cmd.line).ok()?.point()?;
+    Some((cmd.frame_seq.or(cmd.seq)?, x, y))
 }
 
 // A privacy hold waits for recovery. A compositor that cannot deliver
@@ -656,11 +659,13 @@ mod tests {
             error: Some("off_target_window".into()),
             observed: None,
         };
-        assert!(!completed(std::slice::from_ref(&result), "click"));
+        let click = serde_json::from_value(json!({"cmd_id":"click","line":"click 15 15","frame_seq":7})).unwrap();
+        assert_eq!(drive_target(&click, std::slice::from_ref(&result)), None);
         result.ok = true;
         result.error = None;
-        assert!(!completed(std::slice::from_ref(&result), "other"));
-        assert!(completed(std::slice::from_ref(&result), "click"));
+        assert_eq!(drive_target(&click, &[]), None);
+        assert_eq!(drive_target(&click, std::slice::from_ref(&result)), Some((7, 15, 15)));
+        assert_eq!(drive_target(&click, &[result.clone(), result]), None);
     }
 
     #[test]
