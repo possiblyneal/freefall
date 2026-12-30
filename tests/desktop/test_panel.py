@@ -491,6 +491,7 @@ def test_history_replay_preserves_draft_and_target_across_mode_restart(panel):
     view.p.set("provider", "ollama")
     view.receive(dict(type="ready"))
     view.receive(dict(type="task.updated", task_id=1, title="Open Calendar", state="done"))
+    view.receive(dict(type="computer.label.updated", label="Listening"))
     view.ask.setText("Compare reports")
     view.changed = lambda: view.receive(dict(type="stopped"))
     view.history.replay.click()
@@ -551,3 +552,22 @@ def test_memory_live_settings_and_clear(panel):
     view.task(event)
     assert not prefs.memory.context
     settings.close()
+
+
+def test_history_layout_uses_height_and_stacks_at_narrow_width(panel):
+    h = panel[0].history
+    h.show()
+    for width, orientation in ((780, Qt.Horizontal), (480, Qt.Vertical)):
+        h.resize(width, 520)
+        QApplication.processEvents()
+        assert h.split.orientation() == orientation
+        assert h.split.height() > h.height() / 2
+    h.close()
+
+
+def test_history_keeps_non_typing_request_and_note(panel):
+    view, _ = panel
+    view.task(dict(task_id="t", title="Sort files by type", state="done", notes=["Sorted files"]))
+    view.history.search.setText("files")
+    assert "Sorted files" in view.history.detail.toPlainText()
+    assert view.history.replay.isEnabled()

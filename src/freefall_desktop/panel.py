@@ -2,7 +2,6 @@
 
 from math import exp
 from time import time
-import re
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
@@ -21,6 +20,7 @@ from freefall.redact import redact
 from freefall.commands import MAX_TYPE_CHARS
 from freefall.server.session import insert_text
 from . import storage
+from .memory import sensitive_request
 from .history import History, ACTIONS, CLOCKS, saved_task, restored
 from .config import MODES, KEYS, PROVIDERS
 from .settings import label, row, button, modes, display
@@ -361,7 +361,7 @@ class Panel(QWidget):
     def replay(self, task):
         if (
             self.current
-            or self.status.text() in ("Thinking", "Working", "Waiting", "Listening")
+            or self.status.text() in ("Thinking", "Working", "Waiting")
             or self.held
             or self.pending
             or self.live.isChecked()
@@ -498,7 +498,7 @@ class Panel(QWidget):
             t["notes"] = [redact(n) for n in notes]
         t.setdefault("notes", [])
         t.update(title=redact(data["title"]), state=data["state"])
-        if re.search(r"(?i)\b(type|write|typing|paste|password|passcode|secret|token|api key)\b", t["title"]):
+        if sensitive_request(t["title"]):
             t.update(title="type [typed text]" if t["title"].lower().startswith("type ") else "[redacted]", notes=[])
         if t["state"] in ("done", "stopped"):
             t.setdefault("end", time())

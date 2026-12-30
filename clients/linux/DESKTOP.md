@@ -104,8 +104,9 @@ leaves the command box draft intact. The worker refuses replay in other
 modes. Replayed requests count as model text for Memory.
 
 History lives in `~/.freefall/history.json`. Requests and notes can contain
-private information. Typing requests are redacted. A typing step causes notes to
-be withheld because the worker withholds typed arguments from the panel.
+private information. Freefall redacts likely typing requests. If a task includes a
+typing step, notes may appear in live History but stay out of the saved
+record. The worker withholds typed arguments from the panel.
 Redacted requests cannot be replayed.
 
 The search and resizable detail pane adapt the filtering and sizing tests

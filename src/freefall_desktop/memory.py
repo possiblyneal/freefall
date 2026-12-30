@@ -10,11 +10,14 @@ from freefall.redact import redact
 from . import storage
 
 
+def sensitive_request(text):
+    # A typing verb needs a payload. "Sort files by type" has none.
+    return re.search(r"password|passcode|api[ _-]?key|secret|token|\b(type|write|typing|paste)\b\s*\S", text, re.I)
+
+
 def clean(text):
     text = " ".join(text.split())
-    if redact(text) != text or re.search(
-        r"password|passcode|api[ _-]?key|secret|token|\b(type|write|paste)\b", text, re.I
-    ):
+    if redact(text) != text or sensitive_request(text):
         return ""
     words = []
     for word in text.split():

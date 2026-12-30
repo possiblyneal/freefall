@@ -41,7 +41,7 @@ class History(QWidget):
         self.split.addWidget(self.detail)
         self.split.setChildrenCollapsible(False)
         self.split.setStretchFactor(1, 1)
-        layout.addWidget(self.split)
+        layout.addWidget(self.split, 1)
         self.replay = button("Replay in Dry-run", lambda: replay(self.selected))
         self.copy = button("Copy log", self.copy_log, "edit-copy")
         self.notice = label()
@@ -65,7 +65,7 @@ class History(QWidget):
         preferred = None
         today = date.today()
         for i, t in enumerate(self.visible_tasks):
-            if t is self.selected or preferred is None and t["state"] != "active":
+            if (self.isVisible() and t is self.selected) or (preferred is None and t["state"] != "active"):
                 preferred = i
             start = datetime.fromtimestamp(t["start"])
             day = {0: "Today", 1: "Yesterday"}.get((today - start.date()).days, start.strftime("%x"))
