@@ -11,6 +11,8 @@ Fake planner and decider, dry-run backend: no model, screen or input.
 
 import asyncio
 
+import pytest
+
 from freefall.act.executor import ExecResult
 from freefall.decide.fake import FakeDecider
 from freefall.elements import ElementStore
@@ -66,6 +68,8 @@ def run(
         label.update(role="field", value="old")
     if new_table == "updated":
         label.update(title="Name")
+    if new_table == "billing":
+        label.update(title=None, label="Shipping city")
     changed = dict(label, title="3 results") if linux else dict(label, value="3 results")
     other = dict(CLOCK, role="button", id=None, title="Inbox", value=None) if linux else CLOCK
     elsewhere = dict(other, title="New mail") if linux else dict(other, value="10:42")
@@ -92,10 +96,14 @@ def run(
                 brain.elements.put(updated)
             elif new_table == "elsewhere":
                 brain.elements.put(table(label, elsewhere, table="t2", seq=after, size=SIZE))
-            elif new_table in ("renumbered", "updated", "another"):
+            elif new_table in ("renumbered", "updated", "rounded", "billing", "another"):
                 field = dict(label, n=6)
                 if new_table == "updated":
                     field.update(n=4, value="oldresult")
+                if new_table == "rounded":
+                    field.update(x=701, y=499, w=99, h=41)
+                if new_table == "billing":
+                    field.update(label="Billing city")
                 if new_table == "another":
                     field.update(x=900)
                 brain.elements.put(table(field, other, table="t2", seq=after, size=SIZE))
@@ -214,9 +222,19 @@ def test_verified_linux_edit_is_not_dispatched_twice_on_the_same_observation(mon
         assert writes == (["result"] if text == "result" else ["result", "other"])
 
 
-def test_verified_linux_edit_survives_unrelated_refresh_and_field_renumbering(monkeypatch):
+@pytest.mark.parametrize(
+    "update,number,count",
+    [
+        ("elsewhere", 4, 1),
+        ("renumbered", 6, 1),
+        ("updated", 4, 1),
+        ("rounded", 6, 1),
+        ("another", 6, 2),
+        ("billing", 6, 2),
+    ],
+)
+def test_verified_linux_edit_survives_unrelated_refresh_and_field_renumbering(monkeypatch, update, number, count):
     as_brain_host(monkeypatch, "linux")
-    for update, number in (("elsewhere", 4), ("renumbered", 6), ("updated", 4), ("another", 6)):
-        writes = []
-        run(linux=True, verified=True, new_table=update, writes=writes, follow_up=f'type #{number} "result"')
-        assert writes == (["result", "result"] if update == "another" else ["result"]), update
+    writes = []
+    run(linux=True, verified=True, new_table=update, writes=writes, follow_up=f'type #{number} "result"')
+    assert writes == ["result"] * count

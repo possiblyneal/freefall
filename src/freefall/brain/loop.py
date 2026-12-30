@@ -3705,15 +3705,23 @@ class Brain:
 
     @staticmethod
     def _edit_key(cmd: Command) -> tuple:
-        # A sibling update can replace the table and renumber this field.
-        # Its value may reflect our own edit or a capped prefix of it.
+        # Match unique_target in clients/core/src/session.rs. A sibling
+        # update can renumber this field and its value may show our edit.
         el = cmd.args.get("element")
-        if el:
-            return _el_key(el), el.get("id"), el.get("title"), cmd.args["text"]
-        return cmd.args.get("table"), cmd.raw
+        if not el:
+            return (cmd.args.get("table"), cmd.raw), ()
+        target = tuple(el.get(k) for k in ("role", "title", "label", "placeholder", "id"))
+        return (target, cmd.args["text"]), _el_key(el)[1:]
 
     def _already_edited(self, cmd: Command) -> bool:
-        return cmd.verb == "el_type" and self._edit_key(cmd) in self._verified_edits
+        if cmd.verb != "el_type" or not self._verified_edits:
+            return False
+        key, rect = self._edit_key(cmd)
+        return any(
+            key == other
+            and all(a == b or (a is not None and b is not None and abs(a - b) <= 1) for a, b in zip(rect, box))
+            for other, box in self._verified_edits
+        )
 
     def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
         self._not_run(cmd)
