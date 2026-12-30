@@ -290,7 +290,7 @@ class Settings(QWidget):
         self.column.addWidget(self.remember)
         self.column.addWidget(
             label(
-                "Freefall keeps memory in ~/.freefall/memory.json. When enabled, a short summary goes to the selected model for planning. Turning memory off keeps saved entries. Clearing it leaves History intact. Both stop the current session."
+                "Freefall keeps memory in ~/.freefall/memory.json. When enabled, the selected model can receive a short summary and recent requests and results for follow-ups. Turning memory off keeps saved entries. Clearing it leaves History intact. Both stop the current session."
             )
         )
         self.memory_list = QPlainTextEdit(readOnly=True)

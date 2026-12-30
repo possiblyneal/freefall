@@ -42,3 +42,17 @@ def test_failed_replace_keeps_previous_memory(tmp_path, monkeypatch):
     monkeypatch.setattr("os.replace", fail)
     store.record("Open Mail")
     assert store.warning and list(Memory(tmp_path).tasks) == ["Open Kate"]
+
+
+def test_external_update_pauses_recording_and_does_not_resurrect_entries(tmp_path):
+    store = Memory(tmp_path)
+    store.record("Open Calendar")
+    other = Memory(tmp_path)
+    other.clear()
+    store.record("Open Mail")
+    assert store.warning and not store.path.exists() and not store.context
+    fresh = Memory(tmp_path)
+    fresh.record("Open Kate")
+    fresh.path.write_text('{"version": 2}')
+    fresh.clear()
+    assert fresh.warning and not fresh.context and fresh.path.read_text() == '{"version": 2}'

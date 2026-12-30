@@ -47,7 +47,10 @@ before the first session. Freefall keeps up to 12 active user requests
 and 12 stated preferences, newest first, at most 200 characters each.
 The planner can receive up to 1,500 characters after disclosure. Model
 tasks, History replay and requests that appear to contain credentials or
-typing instructions are excluded. Filtering cannot identify every secret.
+typing instructions are excluded from this file. Filtering cannot identify
+every secret. While Memory is active the brain can also send recent requests
+and results from the current session to the planner for follow-ups.
+These can include details omitted from the file.
 
 Turning Memory off retains the file but stops recording and sharing.
 **Clear memory** removes `~/.freefall/memory.json`. Both reset the session.

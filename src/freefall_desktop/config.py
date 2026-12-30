@@ -279,7 +279,7 @@ class Preferences(QObject):
         )
         summary += "\nFreefall will confirm the recipients before sharing."
         if self["remember"]:
-            summary += "\nMemory is on. Recent requests and stated preferences may reach the selected model. Change this in Settings > Memory."
+            summary += "\nMemory is on. Recent requests, results and stated preferences may reach the selected model. Change this in Settings > Memory."
         if not self["hide_password_managers"]:
             summary += "\nPassword manager windows are visible."
         if self["see_freefall"]:

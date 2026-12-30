@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import re
 import string
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Signal, QLockFile
 
 from freefall.redact import redact
 from . import storage
@@ -47,7 +47,10 @@ class Memory(QObject):
         self.warning = ""
         self.unreadable = False
         try:
-            data = storage.read(self.path, dict(version=1, tasks=[], preferences=[]))
+            self.snapshot = storage.read(self.path, None)
+            data = self.snapshot if self.snapshot is not None else dict(version=1, tasks=[], preferences=[])
+            if self.snapshot is None and self.path.exists():
+                raise ValueError
             if type(data["version"]) is not int or data["version"] != 1:
                 raise ValueError
             for key, entries in (("tasks", self.tasks), ("preferences", self.preferences)):
@@ -74,6 +77,26 @@ class Memory(QObject):
             parts.append("Recent tasks (newest first): " + " | ".join(self.tasks))
         return "\n".join(parts)[:1500]
 
+    def replace(self, data):
+        lock = QLockFile(str(self.path) + ".lock")
+        if not lock.tryLock(0):
+            raise OSError("Memory is busy")
+        try:
+            if storage.read(self.path, None) != self.snapshot or (self.snapshot is None and self.path.exists()):
+                self.tasks.clear()
+                self.preferences.clear()
+                self.unreadable = True
+                self.warning = "Memory changed outside Freefall. Reopen Freefall to reload it."
+                return False
+            if data is None:
+                self.path.unlink(missing_ok=True)
+            else:
+                storage.write(self.path, data)
+            self.snapshot = data
+            return True
+        finally:
+            lock.unlock()
+
     def record(self, text):
         task = clean(text)
         if self.warning or not task:
@@ -93,9 +116,9 @@ class Memory(QObject):
             return [dict(text=k, at=v) for k, v in entries.items()]
 
         try:
-            storage.write(self.path, dict(version=1, tasks=rows(tasks), preferences=rows(preferences)))
-            self.tasks, self.preferences = tasks, preferences
-        except (OSError, ValueError):
+            if self.replace(dict(version=1, tasks=rows(tasks), preferences=rows(preferences))):
+                self.tasks, self.preferences = tasks, preferences
+        except (OSError, ValueError, RecursionError):
             self.warning = "Recording paused. Could not save memory. Check folder permissions and reopen Freefall."
         self.changed.emit()
 
@@ -105,9 +128,8 @@ class Memory(QObject):
         self.tasks.clear()
         self.preferences.clear()
         try:
-            storage.private(self.path)
-            self.path.unlink(missing_ok=True)
-            self.warning = ""
-        except OSError:
+            if self.replace(None):
+                self.warning = ""
+        except (OSError, ValueError, RecursionError):
             self.warning = "Could not clear the saved file. Retry before closing Freefall."
         self.changed.emit()
