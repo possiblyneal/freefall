@@ -33,6 +33,38 @@ fn background_replace(target: TargetBinding, status_file: &str) {
         transport::{Incoming, Transport, mem_pair},
     };
     use serde_json::json;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask, InputFocus};
+    // Give the unrelated fixture keyboard focus. Watch for transient loss
+    // too, since grabbing focus and returning it would disrupt typing.
+    let x = X11::connect().unwrap();
+    let (conn, _) = x11rb::connect(None).unwrap();
+    let other = binding("FREEFALL_OTHER_STATUS");
+    let foreground = x
+        .list()
+        .into_iter()
+        .find(|w| w.pid == Some(other.pid) && w.viewable)
+        .unwrap()
+        .id;
+    conn.set_input_focus(InputFocus::PARENT, foreground, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.change_window_attributes(
+        foreground,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::FOCUS_CHANGE),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    let stack = || {
+        x.list()
+            .into_iter()
+            .filter(|w| w.viewable)
+            .map(|w| w.id)
+            .collect::<Vec<_>>()
+    };
+    let before = (stack(), x.pointer().unwrap());
     let (mut b, h) = fakes::backends(Some(target));
     h.windows.borrow_mut()[0].rect = [0., 0., 1280., 800.];
     b.ax = Box::new(AtspiAx::new(DbusSource::connect().unwrap(), Box::new(ProcProbe)));
@@ -75,6 +107,11 @@ fn background_replace(target: TargetBinding, status_file: &str) {
     assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
     assert!(h.posted.borrow().is_empty());
     wait_for("replacement", || status(status_file)["name"] == "新月🙂");
+    assert_eq!(conn.get_input_focus().unwrap().reply().unwrap().focus, foreground);
+    while let Some(event) = conn.poll_for_event().unwrap() {
+        assert!(!matches!(event, x11rb::protocol::Event::FocusOut(_)), "lost focus");
+    }
+    assert_eq!((stack(), x.pointer().unwrap()), before);
 }
 
 fn enabled() -> bool {

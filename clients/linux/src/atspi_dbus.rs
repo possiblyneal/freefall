@@ -5,7 +5,7 @@
 //! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
 //! end-to-end test exercises it against at-spi2-core and a GTK app.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -60,15 +60,18 @@ fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, Strin
 pub struct DbusSource {
     conn: Connection,
     coordinates: u32,
+    read_deadline: Option<Instant>,
 }
 
 // A toolkit may reply before it publishes the edit. Poll only its result.
-fn verify_readback(mut read: impl FnMut() -> Result<bool, String>, cancel: impl Fn() -> bool) -> bool {
+fn verify_readback(mut read: impl FnMut(Instant) -> Result<bool, String>, cancel: impl Fn() -> bool) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_millis(250);
     while !cancel() && std::time::Instant::now() < deadline {
-        match read() {
-            Ok(true) => return !cancel(),
-            Ok(false) => std::thread::sleep(Duration::from_millis(20)),
+        match read(deadline) {
+            Ok(true) => return !cancel() && Instant::now() < deadline,
+            Ok(false) => {
+                std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())))
+            }
             Err(_) => return false,
         }
     }
@@ -93,6 +96,15 @@ fn check_stop() -> Result<(), String> {
 }
 
 impl DbusSource {
+    // All reads that verify one write share the same remaining time.
+    fn reader(&self, deadline: Instant) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            coordinates: self.coordinates,
+            read_deadline: Some(deadline),
+        }
+    }
+
     fn check_editable(&self, o: &ObjRef) -> Result<(), String> {
         use crate::atspi::{has_state, state};
         let (b, p) = (&o.bus, &o.path);
@@ -115,6 +127,7 @@ impl DbusSource {
     pub(crate) fn fixture(conn: Connection) -> Self {
         Self {
             conn,
+            read_deadline: None,
             coordinates: COORD_SCREEN,
         }
     }
@@ -166,7 +179,11 @@ impl DbusSource {
             crate::display::DisplayServer::Wayland => COORD_WINDOW,
             _ => COORD_SCREEN,
         };
-        Ok(DbusSource { conn, coordinates })
+        Ok(DbusSource {
+            conn,
+            coordinates,
+            read_deadline: None,
+        })
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -174,12 +191,21 @@ impl DbusSource {
         B: Serialize + DynamicType,
         R: DeserializeOwned + Type,
     {
-        self.conn
-            .call_method(Some(dest), path, Some(iface), method, body)
-            .map_err(e)?
-            .body()
-            .deserialize::<R>()
-            .map_err(e)
+        let reply = if let Some(deadline) = self.read_deadline {
+            check_stop()?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("readback expired")?;
+            crate::bus::with_timeout(
+                remaining,
+                self.conn
+                    .inner()
+                    .call_method(Some(dest), path, Some(iface), method, body),
+            )
+        } else {
+            self.conn.call_method(Some(dest), path, Some(iface), method, body)
+        };
+        reply.map_err(e)?.body().deserialize::<R>().map_err(e)
     }
 
     fn prop<T>(&self, dest: &str, path: &str, iface: &str, name: &str) -> Result<T, String>
@@ -327,15 +353,15 @@ impl Source for DbusSource {
         if !(1..=crate::atspi::MAX_TEXT).contains(&length) {
             return Err(INSERT_UNAVAILABLE.into());
         }
-        let matches_value = |expected: &str| -> Result<bool, String> {
-            self.check_editable(o)?;
-            let n = count()?;
+        let matches_value = |reader: &Self, expected: &str| -> Result<bool, String> {
+            reader.check_editable(o)?;
+            let n = reader.prop::<i32>(b, p, TEXT, "CharacterCount")?;
             if n < 0 || n as usize > expected.len() {
                 return Ok(false);
             }
-            Ok(self.call::<_, String>(b, p, TEXT, "GetText", &(0i32, n))? == expected)
+            Ok(reader.call::<_, String>(b, p, TEXT, "GetText", &(0i32, n))? == expected)
         };
-        if matches_value(value) != Ok(true) {
+        if matches_value(self, value) != Ok(true) {
             return Err("stale_target".into());
         }
         if matches!(edit, FieldEdit::Bind) {
@@ -356,7 +382,7 @@ impl Source for DbusSource {
         }
         if selections() != Ok(1)
             || self.call::<_, (i32, i32)>(b, p, TEXT, "GetSelection", &(0i32,)) != Ok((0, length))
-            || matches_value(value) != Ok(true)
+            || matches_value(self, value) != Ok(true)
         {
             return Err(SELECTION.into());
         }
@@ -366,7 +392,10 @@ impl Source for DbusSource {
             }
             // Never delete and then insert. A lost reply may follow a successful write.
             if self.call::<_, bool>(b, p, EDITABLE, "SetTextContents", &(text,)) != Ok(true)
-                || !verify_readback(|| matches_value(text), freefall_client_core::session::input_interrupted)
+                || !verify_readback(
+                    |deadline| matches_value(&self.reader(deadline), text),
+                    freefall_client_core::session::input_interrupted,
+                )
             {
                 return Err(WRITE.into());
             }
@@ -379,7 +408,7 @@ impl Source for DbusSource {
         let count = || self.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount");
         let before = count().map_err(|_| crate::ax::INSERT_UNAVAILABLE)?;
         let position = if caret >= 0 { caret } else { before };
-        if before < 0 || position > before {
+        if !(0..crate::atspi::MAX_TEXT).contains(&before) || position > before {
             return Err(crate::ax::INSERT_UNAVAILABLE.into());
         }
         let length = insert_length(text, || self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName"))?;
@@ -401,15 +430,16 @@ impl Source for DbusSource {
             // Firefox can acknowledge InsertText without changing the field.
             // Check growth as well as the slice so existing text cannot pass.
             Ok(true) => {
-                let confirmed = || -> Result<bool, String> {
-                    let after = count()?;
+                let confirmed = |deadline| -> Result<bool, String> {
+                    let reader = self.reader(deadline);
+                    let after = reader.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount")?;
                     if after <= before || (after - before) as usize > text.len() {
                         return Ok(false);
                     }
                     // Never read back a field that has become a password.
-                    self.check_editable(o)?;
+                    reader.check_editable(o)?;
                     let end = position + (after - before);
-                    let inserted: String = self.call(&o.bus, &o.path, TEXT, "GetText", &(position, end))?;
+                    let inserted: String = reader.call(&o.bus, &o.path, TEXT, "GetText", &(position, end))?;
                     Ok(inserted == text)
                 };
                 if verify_readback(confirmed, freefall_client_core::session::input_interrupted) {
@@ -451,7 +481,7 @@ mod tests {
     fn stop_or_a_changed_target_ends_readback() {
         let reads = std::cell::Cell::new(0);
         assert!(!verify_readback(
-            || {
+            |_| {
                 reads.set(reads.get() + 1);
                 Ok(false)
             },
@@ -459,13 +489,20 @@ mod tests {
         ));
         assert_eq!(reads.get(), 1);
         assert!(!verify_readback(
-            || {
+            |_| {
                 reads.set(reads.get() + 1);
                 Err("stale_target".into())
             },
             || false
         ));
         assert_eq!(reads.get(), 2);
+        assert!(!verify_readback(
+            |_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(true)
+            },
+            || false
+        ));
     }
 
     #[derive(Clone, Default)]
@@ -480,8 +517,12 @@ mod tests {
             self.0.0.lock().unwrap().len() as i32
         }
 
-        fn get_text(&self, start: i32, end: i32) -> String {
-            self.0.0.lock().unwrap()[start as usize..end as usize].to_owned()
+        async fn get_text(&self, start: i32, end: i32) -> String {
+            let slice = self.0.0.lock().unwrap()[start as usize..end as usize].to_owned();
+            if slice == "stalled" {
+                return std::future::pending().await;
+            }
+            slice
         }
     }
 
@@ -505,7 +546,7 @@ mod tests {
     impl Field {
         async fn insert_text(&self, _position: i32, text: &str, _length: i32) -> zbus::fdo::Result<bool> {
             match text {
-                "supported" => {
+                "supported" | "stalled" => {
                     self.0.lock().unwrap().push_str(text);
                     Ok(true)
                 }
@@ -583,6 +624,11 @@ mod tests {
                 .unwrap_err()
                 .starts_with("atspi_insert_unavailable:")
         );
+        let start = Instant::now();
+        let error = src.insert_text(&field, "stalled").unwrap_err();
+        assert!(error.starts_with("action_unverified:"));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(*widget.0.lock().unwrap(), "supportedlaterstalled");
     }
 
     #[test]
@@ -817,6 +863,7 @@ impl DbusSource {
             if focused {
                 if !primary
                     || o == root
+                    || rect.is_none()
                     || matches!(name.as_str(), "document web" | "document frame" | "web area")
                     || focus.is_some()
                 {
@@ -824,7 +871,6 @@ impl DbusSource {
                 }
                 let editable = !secure
                     && kind == "field"
-                    && rect.is_some()
                     && has_state(&flags, state::EDITABLE)
                     && has_state(&flags, state::ENABLED);
                 let identity = format!("{}:{}:{}:{role}:{kind}:{editable}:{rect:?}", o.bus, root.path, o.path);
@@ -990,6 +1036,11 @@ mod privacy_tests {
         let pid = std::process::id();
         let window = [10., 20., 80., 60.];
         let flags = (1 << state::FOCUSED) | (1 << state::SHOWING) | (1 << state::ENABLED);
+        server.at("/field", node(None, flags, 61)).unwrap();
+        server.remove::<BoxAt, _>("/field").unwrap();
+        assert!(source.inspect_window(pid, window, window, &[], None).is_err());
+        server.remove::<Node, _>("/field").unwrap();
+        server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
         for (role, extra, editable) in [(61, 1 << 7, true), (61, 0, false), (40, 1 << 7, false)] {
             server.at("/field", node(None, flags | extra, role)).unwrap();
             let info = source
@@ -1032,6 +1083,7 @@ mod privacy_tests {
         server.at("/field", BoxAt(11, 227, 468, 22)).unwrap();
         let mut source = DbusSource {
             conn: bus.connect(),
+            read_deadline: None,
             coordinates: COORD_WINDOW,
         };
         let pid = std::process::id();
@@ -1089,6 +1141,7 @@ mod privacy_tests {
             .unwrap();
         let mut source = DbusSource {
             conn: bus.connect(),
+            read_deadline: None,
             coordinates: COORD_WINDOW,
         };
         let pid = std::process::id();

@@ -117,7 +117,10 @@ Run the Rust session fixtures, private D-Bus tests and offscreen Qt tests
 first. Use only an isolated Plasma Wayland VM for the following checks.
 
 - **Consent** — cancel sharing, then start again and grant keyboard,
-  pointer and monitor access. Confirm that Private stops before the picker.
+  pointer and monitor access. With Private Background, select a single
+  visible editor. Check for a blank frame and accessible controls without
+  a screen picker or input grant. Other Private modes must stop before
+  the picker.
 - **Privacy** — use the default privacy settings and a mock manager with
   the app ID `org.keepassxc.KeePassXC`. Compare a synthetic editor with
   the captured JPEG. Check that the ordinary field stays visible

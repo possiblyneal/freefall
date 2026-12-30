@@ -142,7 +142,9 @@ impl<S: Source> Accessibility for AtspiAx<S> {
                         && atspi::has_state(&info.states, atspi::state::ENABLED) =>
                 {
                     if self.src.pid(&found.bus) != Some(target.pid)
-                        || element.value.is_none()
+                        // The table may end mid-field at the read limit.
+                        // Qt counts UTF-16 units, GTK counts Unicode scalars.
+                        || element.value.as_ref().is_none_or(|s| s.encode_utf16().count() >= atspi::MAX_TEXT as usize)
                         || self.src.text(&found, atspi::MAX_TEXT) != element.value
                     {
                         return Err("stale_target".into());
@@ -248,6 +250,24 @@ mod tests {
         assert!(ax.tree(target, region, [400, 300]).is_err());
         ax.src.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1 = vec![obj(":1.5", "/go"); 3000];
         assert!(ax.tree(target, region, [400, 300]).is_err());
+    }
+
+    #[test]
+    fn a_capped_field_is_not_enough_to_authorize_insertion() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut ax = AtspiAx::new(FakeBus::fixture(), Box::new(Alive(HashMap::from([(10, 7)]))));
+        let field = obj(":1.5", "/name");
+        let prefix = "x".repeat(atspi::MAX_TEXT as usize);
+        ax.src.nodes.get_mut(&field).unwrap().2 = Some(prefix.clone() + "old");
+        let roots = ax.tree(target, [100., 100., 400., 300.], [400, 300]).unwrap();
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        let name = table.iter().find(|e| e.title.as_deref() == Some("Name")).unwrap();
+        ax.src.nodes.get_mut(&field).unwrap().2 = Some(prefix + "new");
+        assert_eq!(
+            ax.act(target, name, &AxAction::Insert("!".into())),
+            Err("stale_target".into())
+        );
+        assert!(ax.src.acted.is_empty());
     }
 
     #[test]

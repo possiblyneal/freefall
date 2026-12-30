@@ -896,9 +896,13 @@ pub mod tests {
         fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
             self.nodes.get(o).map(|n| n.1.clone()).ok_or("gone".into())
         }
-        fn text(&mut self, o: &ObjRef, _max: i32) -> Option<String> {
+        fn text(&mut self, o: &ObjRef, max: i32) -> Option<String> {
             self.text_reads.push(o.clone());
-            self.nodes.get(o).and_then(|n| n.2.clone())
+            self.nodes
+                .get(o)?
+                .2
+                .as_ref()
+                .map(|s| s.chars().take(max as usize).collect())
         }
         fn do_action(&mut self, o: &ObjRef, _preferred: &[&str]) -> Result<(), String> {
             self.acted.push(("press".into(), o.clone()));
