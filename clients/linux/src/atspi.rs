@@ -272,13 +272,30 @@ pub fn to_frame(e: [i32; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
     ]
 }
 
-// The shared table combines windows. Clip in the owning root's local
-// coordinates, then map both edges by pixel center as Mapping::to_global
-// does. Rounding origin and width separately can add a neighboring pixel.
-fn visual_rect(rect: [i32; 4], size: [i32; 2], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
+// Find the first pixel whose center reaches each clipped edge. Inverting
+// the scale can round a center on the boundary into the neighboring window.
+// Use the dispatch mapping, including its global origin, for both axes.
+fn visual_rect(rect: [i32; 4], window: [i32; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
+    let map = freefall_client_core::plan::Mapping { region, frame };
     let axis = |i: usize| {
-        let scale = f64::from(frame[i]) / region[i + 2];
-        let edge = |p: i32| ((f64::from(p.clamp(0, size[i])) - region[i]) * scale - 0.5).ceil() as i64;
+        let edge = |p: i32| {
+            let boundary = f64::from(window[i]) + f64::from(p.clamp(0, window[i + 2]));
+            let (mut low, mut high) = (0, i64::from(frame[i]));
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let mut pixel = [0, 0];
+                pixel[i] = mid;
+                let Ok((x, y)) = map.to_global(pixel[0], pixel[1]) else {
+                    return 0;
+                };
+                if [x, y][i] < boundary {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            low
+        };
         let start = edge(rect[i]);
         let end = edge(rect[i].saturating_add(rect[i + 2].max(0)));
         (start, end - start)
@@ -306,7 +323,7 @@ pub fn target_apps(
 
 pub(crate) enum Placement<'a> {
     Single(Option<&'a ObjRef>),
-    Visual(&'a crate::window::Layout, [f64; 4]),
+    Visual(&'a crate::window::Layout),
 }
 struct Walk<'a> {
     placement: Placement<'a>,
@@ -320,7 +337,7 @@ struct Walk<'a> {
     nodes: usize,
     windows: usize,
     incomplete_windows: bool,
-    visual_size: Option<[i32; 2]>,
+    visual_window: Option<[i32; 4]>,
     listed: Vec<Listed>,
 }
 
@@ -357,7 +374,7 @@ impl Walk<'_> {
         }
         if depth == 1 && self.src.window_relative() {
             match self.placement {
-                Placement::Visual(layout, [x, y, w, h]) => {
+                Placement::Visual(layout) => {
                     let layout = layout.borrow();
                     let Some(&[left, top, width, height]) = layout.get(obj) else {
                         self.incomplete_windows = true;
@@ -368,8 +385,7 @@ impl Walk<'_> {
                         return None;
                     }
                     self.windows += 1;
-                    self.visual_size = Some([width, height]);
-                    self.region = [x - f64::from(left), y - f64::from(top), w, h];
+                    self.visual_window = Some([left, top, width, height]);
                 }
                 Placement::Single(pinned) => {
                     if pinned.is_some_and(|root| root != obj) {
@@ -399,8 +415,8 @@ impl Walk<'_> {
         let secure = info.secure();
         let rect = info
             .extents
-            .map(|e| match self.visual_size {
-                Some(size) => visual_rect(e, size, self.region, self.frame),
+            .map(|e| match self.visual_window {
+                Some(window) => visual_rect(e, window, self.region, self.frame),
                 None => to_frame(e, self.region, self.frame),
             })
             .unwrap_or([0, 0, 0, 0]);
@@ -499,7 +515,7 @@ pub(crate) fn read_apps(
         nodes: 0,
         windows: 0,
         incomplete_windows: false,
-        visual_size: None,
+        visual_window: None,
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
@@ -509,7 +525,7 @@ pub(crate) fn read_apps(
         }
     }
     let expected = match w.placement {
-        Placement::Visual(layout, _) => layout.borrow().len(),
+        Placement::Visual(layout) => layout.borrow().len(),
         Placement::Single(_) => 1,
     };
     if !apps.is_empty() && w.src.window_relative() && (w.windows != expected || w.incomplete_windows) {
@@ -1019,6 +1035,21 @@ pub mod tests {
     }
 
     #[test]
+    fn visual_rows_share_the_click_boundary_at_half_pixels() {
+        for (width, pixels, edge, stop) in [(3956, 1318, 2967, 988), (4522, 1507, 2261, 753)] {
+            let region = [0., 0., f64::from(width), f64::from(width)];
+            let frame = [pixels, pixels];
+            let map = freefall_client_core::plan::Mapping { region, frame };
+            assert_eq!(map.to_global(stop, stop).unwrap(), (f64::from(edge), f64::from(edge)));
+            let [x, y, w, h] = visual_rect([edge - 57, edge - 57, 80, 80], [0, 0, edge, edge], region, frame);
+            let neighbor = visual_rect([0, 0, 80, 80], [edge, edge, 100, 100], region, frame);
+            assert_eq!(neighbor[..2], [stop, stop]);
+            assert!(x < stop && y < stop);
+            assert_eq!((x + w, y + h), (stop, stop));
+        }
+    }
+
+    #[test]
     fn visual_rows_stop_at_their_own_window_even_when_scaled() {
         let mut bus = FakeBus::fixture();
         bus.window_relative = true;
@@ -1056,7 +1087,7 @@ pub mod tests {
                 region,
                 frame,
                 std::slice::from_ref(&app),
-                Placement::Visual(&layout, region),
+                Placement::Visual(&layout),
             )
             .unwrap();
             assert_eq!(listed.iter().find(|row| row.obj == go).unwrap().rect, expected);

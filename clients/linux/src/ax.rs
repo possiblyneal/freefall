@@ -63,7 +63,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
             frame,
             &apps,
             if let Some(layout) = &self.visual {
-                atspi::Placement::Visual(layout, region)
+                atspi::Placement::Visual(layout)
             } else {
                 atspi::Placement::Single(self.window.as_ref().map(|w| &w.root))
             },
