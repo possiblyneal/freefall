@@ -527,6 +527,27 @@ def test_guide_text_stays_through_done_and_clears_on_stop_hold_disconnect(panel)
         assert view.direction.isHidden() and not view.direction.text()
 
 
+@pytest.mark.parametrize("mode,kind", [("guide", "guide"), ("drive", "companion")])
+def test_stop_discards_buffered_guide_and_companion_until_last_ack(panel, mode, kind):
+    view, _ = panel
+    view.p.select("ollama")
+    view.p.set("drive_consent", True)
+    view.p.set("mode", mode)
+    view.receive(dict(type="ready"))
+    painted = []
+    view.layers.guide = view.layers.target = painted.append
+    mark = dict(type=kind, direction="Look for File", region=[0, 0, 800, 600])
+    view.stop()
+    view.stop()
+    for _ in range(2):
+        view.receive(mark)
+        assert not painted and view.direction.isHidden() and not view.direction.text()
+        view.receive(dict(type="cancelled"))
+    view.receive(mark)
+    assert painted == [mark]
+    assert view.direction.isHidden() == (mode == "drive")
+
+
 def test_resting_label_does_not_interrupt_guide_completion_or_error(panel):
     view, sent = panel
     view.p.set("mode", "guide")

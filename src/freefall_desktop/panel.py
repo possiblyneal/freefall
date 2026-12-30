@@ -692,7 +692,10 @@ class Panel(QWidget):
             self.state("Working" if self.current else "Ready")
         elif kind == "visual_clear":
             self.clear_visuals()
-        elif kind == "guide" and self.p.mode == "guide" and self.connected and not self.held:
+        elif kind in ("guide", "companion") and (self.pending_stops or self.held or not self.connected):
+            # The worker can still drain marks from the cancelled task.
+            return
+        elif kind == "guide" and self.p.mode == "guide":
             if "region" not in event:
                 self.layers.clear()
             lines = self.direction.text().splitlines()
@@ -700,13 +703,7 @@ class Panel(QWidget):
             self.direction.show()
             self.layers.guide(event)
         elif kind == "companion":
-            if (
-                self.connected
-                and not self.held
-                and self.p["companion"]
-                and self.p.mode == "drive"
-                and not self.activity.pill
-            ):
+            if self.p["companion"] and self.p.mode == "drive" and not self.activity.pill:
                 self.layers.target(event)
         elif kind == "confirm":
             self.clear_visuals()
