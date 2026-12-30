@@ -40,7 +40,7 @@ use pw::spa::pod::Pod;
 use pw::stream::StreamState;
 
 use crate::frames::{
-    DmaBufPlane, DmaBufRoute, FrameSlot, GpuReadback, RawFrame, Skip, dmabuf_route, gpu_frame, single_plane,
+    DmaBufPlane, DmaBufRoute, FrameRead, FrameSlot, GpuReadback, RawFrame, Skip, dmabuf_route, gpu_frame, single_plane,
 };
 use crate::pixels::{self, PixelFormat};
 use crate::portal::{Link, RemoteNode, Stream, link_target, stream_failed};
@@ -76,7 +76,7 @@ pub struct PipeWireFrames {
 }
 
 impl FrameSource for PipeWireFrames {
-    fn take_frame(&self, timeout: Duration) -> Result<Option<(RawFrame, i64)>, String> {
+    fn take_frame(&self, timeout: Duration) -> Result<FrameRead, String> {
         self.slot.take_frame(timeout)
     }
     fn discard_cached(&self) {

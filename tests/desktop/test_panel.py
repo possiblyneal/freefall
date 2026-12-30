@@ -474,3 +474,115 @@ def test_account_refresh_updates_the_command_box_offer(panel, monkeypatch):
     states["codex"] = settings.accounts.SIGNED_OUT
     dialog.check_accounts()
     assert not view.other.isVisible()
+
+
+def test_history_search_details_and_private_log(panel):
+    view, _ = panel
+    h = view.history
+    h.show()
+    assert "No tasks yet" in h.detail.toPlainText()
+    view.receive(dict(type="task.updated", task_id=1, title="Calendar", state="active"))
+    view.receive(dict(type="computer.commands", cmds=[dict(line="click", cmd_id="c")]))
+    view.receive(dict(type="step_result", cmd_id="c", ok=False))
+    view.receive(dict(type="clock.report", cmd_id="c", inf=400, disp=100))
+    view.receive(dict(type="task.updated", task_id=1, title="Calendar", state="stopped", notes=["Private note"]))
+    view.receive(dict(type="task.updated", task_id=2, title="Mail", state="done"))
+    h.search.setText("  MAIL ")
+    assert "Calendar" not in h.detail.toPlainText()
+    h.search.setText("cal")
+    assert "Private note" in h.detail.toPlainText()
+    h.copy.click()
+    log = QApplication.clipboard().text()
+    assert "Click" in log and "Failed" in log and "0.50 s" in log and "Private" not in log
+    h.search.setText("absent")
+    assert "No tasks match" in h.detail.toPlainText() and not h.replay.isEnabled()
+    h.close()
+
+
+def test_history_replay_preserves_draft_and_target_across_mode_restart(panel):
+    view, sent = panel
+    view.p.set("private", True)
+    view.p.set("app", "kate")
+    view.p.set("provider", "ollama")
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="task.updated", task_id=1, title="Open Calendar", state="done"))
+    view.receive(dict(type="computer.label.updated", label="Listening"))
+    view.ask.setText("Compare reports")
+    view.changed = lambda: view.receive(dict(type="stopped"))
+    view.history.replay.click()
+    assert not sent and view.p.mode == "dry-run"
+    view.receive(dict(type="ready"))
+    assert sent == [dict(type="replay", text="Open Calendar")]
+    assert view.ask.text() == "Compare reports" and view.p.start()["private"] == "kate"
+    view.receive(dict(type="task.updated", task_id=2, title="type hidden", state="done", notes=["hidden"]))
+    view.history.search.setText("type")
+    assert not view.history.replay.isEnabled()
+    assert "hidden" not in (view.p.directory / "history.json").read_text()
+
+
+def test_history_retains_unfinished_and_restarts_with_private_records(panel):
+    view, _ = panel
+    for i in range(203):
+        view.task(dict(task_id=i, title=f"Task {i}", state="queued" if i == 0 else "done"))
+    assert len(view.tasks) == 201 and (0, "0") in view.tasks
+    other = Panel(view.p, view.runtime, lambda: None, lambda: None, lambda: None)
+    assert len(other.tasks) == 200
+    assert "Task 202" in other.recent.text()
+    assert (view.p.directory / "history.json").stat().st_mode & 0o777 == 0o600
+    other.deleteLater()
+
+
+def test_history_single_note_and_typing_aliases(panel):
+    view, _ = panel
+    view.task(dict(task_id="a", title="Sign in", state="active", notes="One note"))
+    view.task(dict(task_id="a", title="Sign in", state="done", notes=None))
+    assert "One note" in view.history.detail.toPlainText()
+    view.task(dict(task_id="b", title='write "example"', state="done"))
+    assert "example" not in view.archive.read_text()
+
+
+def test_memory_live_settings_and_clear(panel):
+    from freefall_desktop.settings import Settings
+
+    view, sent = panel
+    prefs = view.p
+    settings = Settings(prefs, lambda: None, lambda: None)
+    settings.open_page("Memory")
+    view.receive(dict(type="ready"))
+    for i, (origin, state) in enumerate([("model", "active"), ("user", "queued"), ("user", "done"), (None, "active")]):
+        view.task(dict(task_id=i, title="Always forget", state=state, origin=origin))
+    assert not sent
+    event = dict(task_id=4, title="I prefer Kate", state="active", origin="user")
+    view.task(event)
+    view.task(event)
+    assert len(sent) == 1 and "I prefer Kate" in sent[0]["text"]
+    assert "I prefer Kate" in settings.memory_list.toPlainText()
+    settings.remember.click()
+    assert sent[-1] == dict(type="memory", text="")
+    view.task(dict(event, task_id=5, title="Not remembered"))
+    settings.remember.click()
+    assert "Not remembered" not in sent[-1]["text"]
+    settings.clear_memory.click()
+    assert sent[-1] == dict(type="memory", text="") and not prefs.memory.path.exists()
+    view.task(event)
+    assert not prefs.memory.context
+    settings.close()
+
+
+def test_history_layout_uses_height_and_stacks_at_narrow_width(panel):
+    h = panel[0].history
+    h.show()
+    for width, orientation in ((780, Qt.Horizontal), (480, Qt.Vertical)):
+        h.resize(width, 520)
+        QApplication.processEvents()
+        assert h.split.orientation() == orientation
+        assert h.split.height() > h.height() / 2
+    h.close()
+
+
+def test_history_keeps_non_typing_request_and_note(panel):
+    view, _ = panel
+    view.task(dict(task_id="t", title="Sort files by type", state="done", notes=["Sorted files"]))
+    view.history.search.setText("files")
+    assert "Sorted files" in view.history.detail.toPlainText()
+    assert view.history.replay.isEnabled()
