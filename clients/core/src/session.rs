@@ -5,6 +5,7 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
+mod background;
 mod desktop;
 
 use std::collections::VecDeque;
@@ -283,6 +284,7 @@ fn unique_target<'a>(
 enum BackgroundField {
     Bound(ElementRef),
     Selected(ElementRef),
+    Range(ElementRef),
 }
 
 // One desktop session per client process. The stdin reader can stop a
@@ -337,6 +339,7 @@ pub struct Client<T: Transport> {
     last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
     tables: VecDeque<(String, privacy::ActionTable)>,
+    table_since: u32,
     /// The gate-only rows and frame size also have to match for `unchanged`.
     last_table_context: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
@@ -431,6 +434,7 @@ impl<T: Transport> Client<T> {
             last_keep: None,
             guard,
             tables: VecDeque::new(),
+            table_since: 0,
             last_table_context: None,
             table_serial: 0,
             field: None,
@@ -880,6 +884,7 @@ impl<T: Transport> Client<T> {
                 },
             );
         }
+        self.table_since = seq;
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
         let elements = snapshot.elements.clone();
@@ -1471,6 +1476,19 @@ impl<T: Transport> Client<T> {
             self.record_action();
             return Ok(json!({"via":"ax-bind-all"}));
         }
+        if self.linux_background()
+            && let Some(BackgroundField::Range(r)) = &field
+            && let Line::Press { keys } = &line
+            && keys.len() == 1
+            && matches!(keys[0].as_str(), "home" | "end")
+        {
+            let (target, row) = self.resolve_element(r, true)?;
+            return self.adjust_range(
+                target,
+                &row,
+                crate::backend::RangeEdit::Position(if keys[0] == "home" { 0. } else { 1. }),
+            );
+        }
         if line.is_element() {
             return self.run_element(c, &line, field);
         }
@@ -1497,6 +1515,9 @@ impl<T: Transport> Client<T> {
         } else {
             None
         };
+        if self.linux_background() && matches!(line, Line::Click { .. } | Line::Scroll { .. } | Line::Drag { .. }) {
+            return self.background_point(c, &line, mapping.ok_or("no_frame_mapping")?);
+        }
         let events = match mapping {
             Some(mapping) => plan::plan(&line, &mapping)?,
             None => plan::plan_unmapped(&line)?,
@@ -1783,6 +1804,10 @@ impl<T: Transport> Client<T> {
                 return Ok(
                     json!({"via":"ax-value","verified":true,"element":{"role":current.role,"title":current.title,"label":current.label}}),
                 );
+            }
+            if current.role == "slider" && action == AxAction::Focus && current.enabled != Some(false) {
+                self.field = Some(BackgroundField::Range(r.clone()));
+                return Ok(json!({"via":"ax-bind"}));
             }
             if current.role == "field" && action == AxAction::Focus {
                 self.b.ax.edit_field(target, current, FieldEdit::Bind)?;

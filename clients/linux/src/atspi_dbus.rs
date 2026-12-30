@@ -7,6 +7,7 @@
 
 use std::time::{Duration, Instant};
 
+use freefall_client_core::backend::RangeEdit;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
@@ -55,6 +56,31 @@ fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, Strin
         }
     };
     i32::try_from(count).map_err(|_| "bad_command: text too long".into())
+}
+
+fn same_value(a: f64, b: f64, min: f64, step: Option<f64>) -> bool {
+    let tolerance = 4. * f64::EPSILON * a.abs().max(b.abs()).max(min.abs()).max((b - min).abs());
+    a.is_finite() && b.is_finite() && (a - b).abs() <= step.map_or(tolerance, |s| tolerance.min(s / 4.))
+}
+
+fn range_target((min, max, old, step): (f64, f64, f64, Option<f64>), edit: RangeEdit) -> Result<f64, String> {
+    if !(max - min).is_finite() || min >= max || !(min..=max).contains(&old) {
+        return Err("stale_target".into());
+    }
+    let next = match edit {
+        RangeEdit::Scroll(d) => old + d as f64,
+        RangeEdit::Position(0.) => min,
+        RangeEdit::Position(1.) => max,
+        RangeEdit::Position(f) => {
+            let offset = (max - min) * f;
+            min + step.map_or(offset, |s| (offset / s).round() * s)
+        }
+    }
+    .clamp(min, max);
+    if !next.is_finite() || same_value(old, next, min, step) {
+        return Err("bad_command: no range change".into());
+    }
+    Ok(next)
 }
 
 #[derive(Clone)]
@@ -334,6 +360,50 @@ impl Source for DbusSource {
         }
     }
 
+    fn adjust(&mut self, o: &ObjRef, edit: freefall_client_core::backend::RangeEdit) -> Result<(), String> {
+        use crate::atspi::{has_state, state};
+
+        const VALUE: &str = "org.a11y.atspi.Value";
+        let info = self.info(o)?;
+        if !matches!(info.role_name.as_str(), "slider" | "scroll bar")
+            || info.secure()
+            || !info.has("Value")
+            || !has_state(&info.states, state::ENABLED)
+            || !has_state(&info.states, state::SHOWING)
+        {
+            return Err("bad_command: requires an enabled scrollbar or slider".into());
+        }
+        let get = |this: &Self, name: &str| this.prop::<f64>(&o.bus, &o.path, VALUE, name);
+        let read = |this: &Self| -> Result<_, String> {
+            Ok((
+                get(this, "MinimumValue")?,
+                get(this, "MaximumValue")?,
+                get(this, "CurrentValue")?,
+                get(this, "MinimumIncrement")
+                    .ok()
+                    .filter(|step| step.is_finite() && *step > 0.),
+            ))
+        };
+        let range = read(self)?;
+        let next = range_target(range, edit)?;
+        if self.info(o)? != info || read(self)? != range {
+            return Err("stale_target".into());
+        }
+        check_stop()?;
+        self.call::<_, ()>(
+            &o.bus,
+            &o.path,
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            &(VALUE, "CurrentValue", Value::from(next)),
+        )
+        .map_err(|_| "action_unverified: delivery")?;
+        if !get(self, "CurrentValue").is_ok_and(|actual| same_value(actual, next, range.0, range.3)) {
+            return Err("action_unverified: readback".into());
+        }
+        Ok(())
+    }
+
     fn grab_focus(&mut self, o: &ObjRef) -> Result<(), String> {
         let ok: bool = self.call(&o.bus, &o.path, COMPONENT, "GrabFocus", &())?;
         if ok {
@@ -508,6 +578,18 @@ impl DbusSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_drag_uses_the_increment_instead_of_integer_endpoints() {
+        assert!(range_target((0., 1., 0.3, Some(0.1)), RangeEdit::Position(0.3)).is_err());
+        assert!(same_value(0.3, 3. * 0.1, 0., Some(0.1)));
+        assert!(!same_value(0.3, 0.4, 0., Some(0.1)));
+        assert!(range_target((-0.3, 0.3, 0., Some(0.1)), RangeEdit::Position(0.5)).is_err());
+        let drag = RangeEdit::Position(0.125);
+        assert_eq!(range_target((0., 2., 0., Some(0.25)), drag), Ok(0.25));
+        assert_eq!(range_target((0., 2., 0., None), drag), Ok(0.25));
+        assert_eq!(range_target((0., 100., 0., Some(1.)), drag), Ok(13.));
+    }
 
     #[test]
     fn replacement_requires_the_entire_visible_value() {

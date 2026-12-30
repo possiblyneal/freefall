@@ -116,7 +116,17 @@ pub enum FieldEdit<'a> {
     Replace(&'a str),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum RangeEdit {
+    Scroll(i64),
+    Position(f64),
+}
+
 pub trait Accessibility {
+    fn adjust(&mut self, _target: TargetBinding, _element: &AxElement, _edit: RangeEdit) -> Result<(), String> {
+        Err("bad_command: unsupported range control".into())
+    }
+
     /// Local only. Distinguish identical-looking controls recreated between reads.
     fn identity(&self, _element: &AxElement) -> Option<String> {
         None

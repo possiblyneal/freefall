@@ -81,7 +81,15 @@ def main():
     name.connect("changed", changed)
     name.connect("focus-in-event", focused, "Name")
     button.connect("focus-in-event", focused, "Press me")
-    for w in (name, password, button, counter):
+    adjustment = Gtk.Adjustment(value=0, lower=0, upper=110, step_increment=1, page_increment=10, page_size=10)
+    bar = Gtk.Scrollbar(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adjustment)
+
+    def scroll(adj):
+        state["range"] = adj.get_value()
+        save()
+
+    adjustment.connect("value-changed", scroll)
+    for w in (name, password, button, counter, bar):
         box.pack_start(w, False, False, 0)
     win.connect("destroy", Gtk.main_quit)
     if a.name == "freefall-other":
