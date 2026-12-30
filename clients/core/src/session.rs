@@ -297,12 +297,21 @@ pub fn input_interrupted() -> bool {
     INTERRUPTED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct Approval {
+    command: String,
+    focus: String,
+    start: Instant,
+}
+
 struct Question {
     id: String,
     start: Instant,
     command: Option<String>,
     focus: Option<String>,
     press: Option<u64>,
+    clicked: bool,
 }
 
 pub struct Client<T: Transport> {
@@ -311,7 +320,8 @@ pub struct Client<T: Transport> {
     requires_decision: std::collections::HashSet<String>,
     dispatched: std::collections::HashSet<String>,
     pending: Option<Question>,
-    approved: Option<(String, String)>,
+    approved: Option<Approval>,
+    refresh_after_decision: bool,
     frame_focus: VecDeque<(u32, String)>,
     asked: std::collections::HashSet<String>,
     pub cfg: ClientConfig,
@@ -400,6 +410,7 @@ impl<T: Transport> Client<T> {
             dispatched: Default::default(),
             pending: None,
             approved: None,
+            refresh_after_decision: false,
             frame_focus: VecDeque::new(),
             asked: Default::default(),
             cfg,
@@ -624,11 +635,67 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    fn discard_frame_context(&mut self) {
+        self.frames.clear();
+        self.frame_focus.clear();
+        self.tables.clear();
+        self.reported_focus = None;
+        self.last_table_context = None;
+    }
+
+    fn invalidate_input_target(&mut self) {
+        self.release_input();
+        self.discard_frame_context();
+        self.b.capture.request_fresh_frame();
+        self.approved = None;
+    }
+
+    fn lost_confirmation_focus(&mut self) -> Result<(), String> {
+        self.invalidate_input_target();
+        self.cancel_confirmation()
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
+        }
+        // The Wayland prompt changes the overlay geometry. Check the
+        // field throughout, but defer new images until the decision.
+        if self
+            .approved
+            .as_ref()
+            .is_some_and(|a| a.start.elapsed() >= CONFIRM_TIMEOUT)
+        {
+            self.approved = None;
+        }
+        if let Some(focus) = self
+            .pending
+            .as_ref()
+            .and_then(|q| q.focus.as_ref())
+            .or_else(|| self.approved.as_ref().map(|a| &a.focus))
+        {
+            if self.b.capture.focus_identity().ok().flatten().as_ref() != Some(focus) {
+                self.lost_confirmation_focus()?;
+                return Ok(false);
+            }
+            if self.pending.as_ref().is_some_and(|q| !q.clicked) {
+                return Ok(false);
+            }
+        }
+        let sent = self.publish_frame()?;
+        if self.pending.as_ref().is_some_and(|q| q.clicked) {
+            self.finish_drive_decision(sent)?;
+        }
+        Ok(sent)
+    }
+
+    fn publish_frame(&mut self) -> Result<bool, String> {
+        // Resize damage belongs to the approval overlay, so start a
+        // fresh verification interval before publishing any more pixels.
+        if std::mem::take(&mut self.refresh_after_decision) {
+            self.b.capture.request_fresh_frame();
         }
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
@@ -669,11 +736,7 @@ impl<T: Transport> Client<T> {
         let grab = self.b.capture.grab(display, &plan);
         if let Some(reason) = self.b.capture.privacy_hold() {
             self.release_input();
-            self.frames.clear();
-            self.frame_focus.clear();
-            self.tables.clear();
-            self.reported_focus = None;
-            self.last_table_context = None;
+            self.discard_frame_context();
             self.cancel_confirmation()?;
             if self.frames_held.as_ref().map(|(why, _)| why.as_str()) != Some(reason) {
                 self.frames_held = Some((reason.into(), self.now()));
@@ -831,7 +894,7 @@ impl<T: Transport> Client<T> {
         if self
             .pending
             .as_ref()
-            .is_some_and(|q| q.start.elapsed() >= Duration::from_secs(60))
+            .is_some_and(|q| q.start.elapsed() >= CONFIRM_TIMEOUT)
         {
             self.cancel_confirmation()?;
         }
@@ -906,7 +969,7 @@ impl<T: Transport> Client<T> {
 
     pub fn answer_confirmation(&mut self, id: &str, allow: bool) -> Result<(), String> {
         self.poll_user()?;
-        let Some(q) = &self.pending else { return Ok(()) };
+        let Some(q) = self.pending.as_mut() else { return Ok(()) };
         if q.id != id {
             return Ok(());
         }
@@ -915,16 +978,23 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         let mut approved =
-            allow && !self.takeover_pending && !self.stopped && !input_interrupted() && age < Duration::from_secs(60);
+            allow && !self.takeover_pending && !self.stopped && !input_interrupted() && age < CONFIRM_TIMEOUT;
         // Bind an approval to both the window and the command. Never
         // reactivate a window on the user's behalf (upstream #2850).
-        if approved && let Some(focus) = &q.focus {
-            approved = self.b.capture.focus_identity().ok().flatten().as_ref() == Some(focus)
-                && q.press.zip(self.b.capture.user_press()).is_some_and(|(a, b)| b > a)
-                && !input_interrupted();
-            if approved {
-                self.approved = q.command.clone().map(|cmd| (cmd, focus.clone()));
+        if let Some(focus) = &q.focus {
+            if self.b.capture.focus_identity().ok().flatten().as_ref() != Some(focus) {
+                return self.lost_confirmation_focus();
             }
+            approved = approved
+                && q.press.zip(self.b.capture.user_press()).is_some_and(|(a, b)| b > a)
+                && q.start.elapsed() < CONFIRM_TIMEOUT
+                && !input_interrupted();
+        }
+        if approved && self.cfg.mode == Mode::Drive {
+            // Let the overlay resize. The next capture tick publishes
+            // the pixels the brain needs for its stale-target check.
+            q.clicked = true;
+            return Ok(());
         }
         self.pending = None;
         self.send(
@@ -934,6 +1004,34 @@ impl<T: Transport> Client<T> {
                 approved,
             },
         )
+    }
+
+    fn finish_drive_decision(&mut self, sent: bool) -> Result<(), String> {
+        self.poll_user()?;
+        let Some(q) = &self.pending else { return Ok(()) };
+        if sent
+            && let (Some(command), Some(focus)) = (&q.command, &q.focus)
+            && self.b.capture.frame_focus_identity() == q.focus
+            && self.b.capture.focus_identity().ok().flatten() == q.focus
+            && q.start.elapsed() < CONFIRM_TIMEOUT
+            && !input_interrupted()
+        {
+            self.approved = Some(Approval {
+                command: command.clone(),
+                focus: focus.clone(),
+                start: q.start,
+            });
+            let confirm_id = q.id.clone();
+            self.pending = None;
+            return self.send(
+                ev::CONFIRM_REPLY,
+                &ConfirmReply {
+                    confirm_id,
+                    approved: true,
+                },
+            );
+        }
+        self.lost_confirmation_focus()
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -990,12 +1088,14 @@ impl<T: Transport> Client<T> {
                                 .as_ref()
                                 .is_some_and(|id| !id.is_empty() && !self.dispatched.contains(id)))
                     {
+                        self.refresh_after_decision |= focus.is_some();
                         self.pending = Some(Question {
                             id: r.confirm_id.clone(),
                             start: Instant::now(),
                             command: r.cmd_id.clone(),
                             focus,
                             press: self.b.capture.user_press(),
+                            clicked: false,
                         });
                         return Ok(());
                     }
@@ -1142,8 +1242,20 @@ impl<T: Transport> Client<T> {
             }
             let result = self.execute(&c);
             if !result.ok && self.interactive && self.cfg.mode == Mode::Drive {
-                self.release_input();
-                self.approved = None;
+                // secure_field posts nothing and asks the brain to retry
+                // the same frame with a new, approved command. A command
+                // from before Stop has no mapping left to invalidate.
+                let unmapped = c
+                    .frame_seq
+                    .or(c.seq)
+                    .is_some_and(|n| !self.frame_focus.iter().any(|(s, _)| *s == n));
+                if unmapped || result.error.as_deref() == Some(privacy::SECURE_FIELD) {
+                    self.release_input();
+                    self.approved = None;
+                } else {
+                    // Dispatch or a per-event guard may see lost focus first.
+                    self.invalidate_input_target();
+                }
             }
             if self.previews_enabled() {
                 self.previews.push((result.ok, lines::preview(parsed)));
@@ -1260,7 +1372,9 @@ impl<T: Transport> Client<T> {
                     return Err("stale_target".into());
                 }
                 if (approval.is_some() || self.requires_decision.contains(&c.cmd_id) || c.confirmed == Some(true))
-                    && approval != Some((c.cmd_id.clone(), focus))
+                    && !approval.is_some_and(|a| {
+                        a.command == c.cmd_id && a.focus == focus && a.start.elapsed() < CONFIRM_TIMEOUT
+                    })
                 {
                     return Err("off_target_window".into());
                 }
@@ -1653,7 +1767,7 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let awaiting = self.pending.is_some();
+        let awaiting = self.pending.as_ref().is_some_and(|q| !q.clicked);
         if awaiting && e.tag != safety::EVENT_TAG && matches!(e.kind, safety::UserEventKind::KeyDown { escape: true }) {
             self.cancel_confirmation()?;
         }
@@ -1661,7 +1775,8 @@ impl<T: Transport> Client<T> {
             && !self.takeover_pending
             && !self.stopped
             && !awaiting
-            && (self.approved.is_some()
+            && (self.pending.is_some()
+                || self.approved.is_some()
                 || !self.queue.is_empty()
                 || !self.b.input.held().is_empty()
                 || (self.interactive
@@ -1689,11 +1804,7 @@ impl<T: Transport> Client<T> {
         if self.interactive && matches!(scope, NackScope::Escape) {
             // A command already on the wire may arrive after the user
             // resumes. Only frames from after this stop may authorize it.
-            self.frames.clear();
-            self.frame_focus.clear();
-            self.tables.clear();
-            self.reported_focus = None;
-            self.last_table_context = None;
+            self.discard_frame_context();
         }
         let released = self.release_input();
         self.cancel_confirmation()?;

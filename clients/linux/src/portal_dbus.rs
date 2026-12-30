@@ -496,13 +496,13 @@ impl Drop for PortalSession {
 
 // ------------------------------------------------------------------ frames
 
-pub use crate::frames::RawFrame;
+pub use crate::frames::{FrameRead, RawFrame};
 
 /// Frames of the portal stream. There is no way to read the newest frame
 /// without waiting: in Private mode the source holds only drawn frames, and
 /// [`FrameSource::wait_frame`] is the one way pixels come out.
 pub trait FrameSource {
-    fn take_frame(&self, timeout: Duration) -> Result<Option<(RawFrame, i64)>, String>;
+    fn take_frame(&self, timeout: Duration) -> Result<FrameRead, String>;
     fn discard_cached(&self);
     fn latest_size(&self) -> Result<Option<[u32; 2]>, String>;
     fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String>;
@@ -725,7 +725,36 @@ impl Capture for PortalCapture {
             self.hold = Some(reason);
             return;
         }
-        match self.frames.take_frame(Duration::from_millis(180)) {
+        // Keep the original wait budget even when KWin submits a cursor
+        // update or stamps a repaint with the previous presentation time.
+        // grab() still verifies the scene and masks across the entire gap.
+        let deadline = Instant::now() + Duration::from_millis(180);
+        let lower = self.before.as_ref().map_or(0, |e| e.presented);
+        let mut retries = 0;
+        let next = loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() || freefall_client_core::session::input_interrupted() {
+                return;
+            }
+            match self.frames.take_frame(wait) {
+                Ok(FrameRead::Video(frame, pts)) if pts > lower => break Ok(Some((frame, pts))),
+                Ok(FrameRead::Quiet) if retries == 0 => break Ok(None),
+                Ok(FrameRead::Quiet) => return,
+                Err(err) => break Err(err),
+                _ => {
+                    if retries == 2 || Instant::now() >= deadline || freefall_client_core::session::input_interrupted()
+                    {
+                        return;
+                    }
+                    retries += 1;
+                    if let Err(reason) = self.guard.repaint() {
+                        self.hold = Some(reason);
+                        return;
+                    }
+                }
+            }
+        };
+        match next {
             Ok(Some(frame)) => {
                 self.last_size = [frame.0.width, frame.0.height];
                 self.pending = Some(Ok(frame));
@@ -1904,6 +1933,8 @@ mod guarded_tests {
         assert!(mask(&mut pixels, &plan, false, &retry, &after, None, 12).is_err());
         mask(&mut pixels, &plan, false, &retry, &after, None, 15).unwrap();
         after.scene += 1;
+        assert!(after.same_target(Some(&before)));
+        assert!(!after.matches_frame(Some(&before)));
         assert_eq!(retry_baseline(before.clone(), after.clone()), after);
         assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
         after.scene = before.scene;
@@ -1915,6 +1946,7 @@ mod guarded_tests {
         let jpeg = pixels.jpeg(pixels::JPEG_QUALITY).unwrap();
         assert!(!jpeg.windows(10).any(|s| s == b"only local"));
         after.focus = "new".into();
+        assert!(!after.same_target(Some(&before)));
         assert!(mask(&mut pixels, &plan, true, &before, &after, None, 14).is_err());
         after = before.clone();
         after.presented = 15;
