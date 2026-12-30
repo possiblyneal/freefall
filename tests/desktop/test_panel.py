@@ -434,7 +434,9 @@ def test_stop_ack_and_final_task_update_share_history(panel):
     view.receive(dict(type="ready"))
     update("active")
     view.stop()
+    update("active")
     view.receive(dict(type="cancelled"))
+    assert view.current is None and view.status.text() == "Ready"
     update("stopped")
     assert len(view.tasks) == 1
     view.receive(dict(type="reconnecting"))
@@ -639,7 +641,10 @@ def test_stop_blocks_late_hosted_replies_until_next_request(panel, monkeypatch):
     view.p.set("speak", True)
     view.p.set("voice_engine", "openai")
     view.receive(dict(type="ready"))
+    view.receive(dict(type="microphone", on=True, live=False))
     view.stop()
+    view.receive(dict(type="microphone", on=True, live=False, level=0.3))
+    view.receive(dict(type="microphone", on=False))
     view.receive(dict(type="say", id="before", data=dict(text="late")))
     view.receive(dict(type="cancelled"))
     view.receive(dict(type="say", id="after", data=dict(text="later")))
@@ -667,6 +672,8 @@ def test_new_request_survives_previous_stop_ack(panel, monkeypatch, close_contro
         view.stop()
     view.ask.setText("new")
     view.submit()
+    view.receive(dict(type="microphone", on=True, live=True))
+    view.receive(dict(type="microphone", on=False))
     view.receive(dict(type="say", id="late", data=dict(text="old answer")))
     assert not lookups
     view.receive(dict(type="cancelled"))

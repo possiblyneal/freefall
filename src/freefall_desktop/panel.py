@@ -104,6 +104,7 @@ class Panel(QWidget):
         self.local_voice = False
         self.speech_stopped = False
         self.pending_stops = 0
+        self.text_after_stop = False
         self.last_status = 0
         self.held = False
         self.pending = []
@@ -362,7 +363,10 @@ class Panel(QWidget):
         if self.p.mode == "drive":
             self.hide()
         if self.connected and self.runtime.send("text", text=text):
-            self.speech_stopped = self.live.isChecked()
+            if self.pending_stops:
+                self.text_after_stop = True
+            else:
+                self.speech_stopped = self.live.isChecked()
             self.ask.clear()
             self.state("Thinking")
         else:
@@ -377,6 +381,7 @@ class Panel(QWidget):
             self.pending_stops += 1
 
     def reset_task(self):
+        self.text_after_stop = False
         self.speech_stopped = True
         self.runtime.speech.stop()
         self.runtime.speech.microphone(False)
@@ -535,12 +540,18 @@ class Panel(QWidget):
             if kind != "reconnecting":
                 self.present()
         elif kind == "cancelled":
-            # Local Stop already reset the task. Its acknowledgement can
-            # follow the next submission. A portal Stop has no local reset.
+            # The worker drains earlier events before acknowledging Stop.
+            # Clear any stale task or meter state, preserving only text sent
+            # after the last local Stop. A shortcut Stop has no local reset.
             if self.pending_stops:
                 self.pending_stops -= 1
-            else:
-                self.reset_task()
+                if self.pending_stops:
+                    return
+            resume = self.text_after_stop
+            self.reset_task()
+            if resume:
+                self.speech_stopped = False
+                self.state("Thinking")
         elif kind == "confirm_closed":
             if event.get("id") == self.activity.request:
                 self.activity.cancel()
@@ -619,6 +630,8 @@ class Panel(QWidget):
         elif kind == "live.activity":
             self.detail.setText("Speaking" if data["who"] == "agent" and data["active"] else "Listening and watching")
         elif kind == "microphone":
+            if self.pending_stops:
+                return
             if data["on"]:
                 self.speech_stopped = bool(data.get("live"))
             self.runtime.speech.microphone(data["on"])
