@@ -83,6 +83,7 @@ fn range_target((min, max, old, step): (f64, f64, f64, Option<f64>), edit: Range
     Ok(next)
 }
 
+#[derive(Clone)]
 pub struct DbusSource {
     conn: Connection,
     coordinates: u32,
@@ -170,7 +171,7 @@ impl DbusSource {
     /// Connect to the accessibility bus (its address comes from the session
     /// bus), turning toolkit accessibility on for apps that wait for it.
     /// Called only for Private mode (an element table of the bound target);
-    /// full-screen sessions use the separate read-only connection.
+    /// full-screen sessions use the separate connection without enabling AT-SPI.
     pub fn connect() -> Result<DbusSource, String> {
         Self::connect_on(Builder::session().map_err(e)?)
     }
@@ -468,6 +469,31 @@ impl Source for DbusSource {
     }
 
     fn insert_text(&mut self, o: &ObjRef, value: &str, text: &str) -> Result<(), String> {
+        self.insert_checked(o, Some(value), text, || Ok(()))
+    }
+}
+
+impl DbusSource {
+    pub(crate) fn type_text(
+        &self,
+        o: &ObjRef,
+        text: &str,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let interfaces: Vec<String> = self.call(&o.bus, &o.path, ACCESSIBLE, "GetInterfaces", &())?;
+        if !interfaces.iter().any(|i| i == EDITABLE) {
+            return Err("bad_command: field does not support Unicode typing".into());
+        }
+        self.insert_checked(o, None, text, verify)
+    }
+
+    fn insert_checked(
+        &self,
+        o: &ObjRef,
+        value: Option<&str>,
+        text: &str,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let caret: i32 = self.prop(&o.bus, &o.path, TEXT, "CaretOffset").unwrap_or(-1);
         let count = || self.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount");
         let before = count().map_err(|_| crate::ax::INSERT_UNAVAILABLE)?;
@@ -489,10 +515,27 @@ impl Source for DbusSource {
         };
         let prefix = part(0, position)?;
         let suffix = part(position, before)?;
-        if value.strip_prefix(&prefix) != Some(suffix.as_str()) {
+        if value.is_some_and(|v| v.strip_prefix(&prefix) != Some(suffix.as_str())) {
             return Err("stale_target".into());
         }
         let expected = format!("{prefix}{text}{suffix}");
+        // A portal and focus check can take several bus round trips. The
+        // application may have moved its caret or selected text meanwhile.
+        verify()?;
+        if value.is_none() {
+            // Drive cannot safely emulate replacing a selection with two edits.
+            if caret < 0
+                || self.call::<_, i32>(&o.bus, &o.path, TEXT, "GetNSelections", &()) != Ok(0)
+                || self.prop::<i32>(&o.bus, &o.path, TEXT, "CaretOffset") != Ok(caret)
+                || self.matches_value(o, &format!("{prefix}{suffix}")) != Ok(true)
+            {
+                return Err("stale_target".into());
+            }
+            let flags: Vec<u32> = self.call(&o.bus, &o.path, ACCESSIBLE, "GetState", &())?;
+            if !crate::atspi::has_state(&flags, crate::atspi::state::FOCUSED) {
+                return Err("off_target_window".into());
+            }
+        }
         check_stop()?;
         // A lost reply can follow a successful edit. Never suggest retrying it.
         let result = self
@@ -586,7 +629,10 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Field(std::sync::Arc<std::sync::Mutex<String>>);
+    struct Field(
+        std::sync::Arc<std::sync::Mutex<String>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
 
     struct Text(Field);
 
@@ -604,7 +650,7 @@ mod tests {
         }
 
         fn get_n_selections(&self) -> i32 {
-            1
+            i32::from(!self.0.1.load(std::sync::atomic::Ordering::Relaxed) && !self.0.0.lock().unwrap().is_empty())
         }
 
         fn get_selection(&self, _index: i32) -> (i32, i32) {
@@ -620,13 +666,23 @@ mod tests {
         }
     }
 
-    struct Accessible;
+    #[derive(Default)]
+    struct Accessible(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl Accessible {
+        fn get_interfaces(&self) -> Vec<String> {
+            vec![EDITABLE.into()]
+        }
         fn get_state(&self) -> Vec<u32> {
             use crate::atspi::state;
-            vec![(1 << state::ENABLED) | (1 << state::EDITABLE) | (1 << state::SHOWING)]
+            let focused = !self.0.load(std::sync::atomic::Ordering::Relaxed);
+            vec![
+                (1 << state::ENABLED)
+                    | (1 << state::EDITABLE)
+                    | (1 << state::SHOWING)
+                    | (u32::from(focused) << state::FOCUSED),
+            ]
         }
         fn get_role(&self) -> u32 {
             60
@@ -665,6 +721,108 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run through linux/scripts/e2e.sh after the widget tests"]
+    fn drive_widget_text() {
+        if std::env::var("FREEFALL_LINUX_E2E").as_deref() != Ok("1") {
+            return;
+        }
+        let mut src = DbusSource::connect().unwrap();
+        for key in ["FREEFALL_FIXTURE_STATUS", "FREEFALL_QT_STATUS"] {
+            let Ok(path) = std::env::var(key) else { continue };
+            let status = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+            let pid = status()["pid"].as_u64().unwrap() as u32;
+            let root = src
+                .apps()
+                .unwrap()
+                .into_iter()
+                .find(|o| src.pid(&o.bus) == Some(pid))
+                .unwrap();
+            let mut stack = vec![root];
+            let field = loop {
+                let o = stack.pop().expect("fixture entry");
+                assert_eq!(src.pid(&o.bus), Some(pid));
+                let info = src.info(&o).unwrap();
+                if info.name == "Name" && info.has("EditableText") {
+                    break o;
+                }
+                stack.extend(src.children(&o).unwrap());
+            };
+            use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+            let (conn, _) = x11rb::connect(None).unwrap();
+            let window = crate::x11::X11::connect()
+                .unwrap()
+                .list()
+                .into_iter()
+                .find(|w| w.pid == Some(pid) && w.viewable)
+                .unwrap();
+            conn.set_input_focus(InputFocus::PARENT, window.id, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !crate::atspi::has_state(&src.info(&field).unwrap().states, crate::atspi::state::FOCUSED) {
+                assert!(Instant::now() < deadline, "{key} did not focus");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let text = "café e\u{301} 李明🙂!";
+            assert_eq!(status()["name"], "新月🙂");
+            src.type_text(&field, text, || Ok(())).unwrap();
+            // SetTextContents leaves the caret at opposite ends across toolkits.
+            let actual = status()["name"].as_str().unwrap().to_owned();
+            assert!(
+                actual == format!("{text}新月🙂") || actual == format!("新月🙂{text}"),
+                "{actual}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn drive_checks_focus_and_stop_after_preparing_the_edit() {
+        let bus = crate::test_bus::TestBus::start();
+        let app = bus.connect();
+        let widget = Field::default();
+        app.object_server().at("/field", widget.clone()).unwrap();
+        app.object_server().at("/field", Text(widget.clone())).unwrap();
+        let accessible = Accessible::default();
+        let lost = accessible.0.clone();
+        app.object_server().at("/field", accessible).unwrap();
+        let field = ObjRef {
+            bus: app.unique_name().unwrap().to_string(),
+            path: "/field".into(),
+        };
+        let src = DbusSource::fixture(bus.connect());
+        for error in ["off_target_window", crate::guard::INTERRUPT] {
+            assert_eq!(
+                src.type_text(&field, "supported", || Err(error.into())),
+                Err(error.into())
+            );
+            assert!(widget.0.lock().unwrap().is_empty());
+        }
+        let moved = src.type_text(&field, "supported", || {
+            lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(widget.0.lock().unwrap().is_empty(), "typed after focus moved");
+        assert_eq!(moved, Err("off_target_window".into()));
+        lost.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(src.type_text(&field, "unsupported", || Ok(())).is_err());
+        assert!(widget.0.lock().unwrap().is_empty());
+        assert_eq!(src.type_text(&field, "supported", || Ok(())), Ok(()));
+        // The app selects text without changing focus during the guard walk.
+        widget.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = src.type_text(&field, "supported", || {
+            widget.1.store(false, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(*widget.0.lock().unwrap(), "supported");
+        assert_eq!(result, Err("stale_target".into()));
+        // A native selection must prevent a second write.
+        assert!(src.type_text(&field, "supported", || Ok(())).is_err());
+        assert_eq!(*widget.0.lock().unwrap(), "supported");
+    }
+
+    #[test]
     #[ignore = "starts a private dbus-daemon"]
     fn local_selection_requires_a_compatible_native_range() {
         use freefall_client_core::backend::FieldEdit;
@@ -672,7 +830,7 @@ mod tests {
         let app = bus.connect();
         let widget = Field::default();
         app.object_server().at("/field", Text(widget.clone())).unwrap();
-        app.object_server().at("/field", Accessible).unwrap();
+        app.object_server().at("/field", Accessible::default()).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
@@ -699,7 +857,7 @@ mod tests {
         let widget = Field::default();
         app.object_server().at("/field", widget.clone()).unwrap();
         app.object_server().at("/field", Text(widget.clone())).unwrap();
-        app.object_server().at("/field", Accessible).unwrap();
+        app.object_server().at("/field", Accessible::default()).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
@@ -722,7 +880,7 @@ mod tests {
         let widget = Field::default();
         app.object_server().at("/field", widget.clone()).unwrap();
         app.object_server().at("/field", Text(widget.clone())).unwrap();
-        app.object_server().at("/field", Accessible).unwrap();
+        app.object_server().at("/field", Accessible::default()).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
@@ -810,6 +968,7 @@ mod tests {
 }
 
 pub(crate) struct WindowInspection {
+    pub field: ObjRef,
     pub identity: String,
     pub role: &'static str,
     pub secure: bool,
@@ -1085,6 +1244,7 @@ impl DbusSource {
             hit = None;
         }
         Ok(WindowInspection {
+            field,
             identity,
             role,
             secure,
