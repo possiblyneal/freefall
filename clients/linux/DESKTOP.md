@@ -65,6 +65,17 @@ video stream and requires the focused window to fit within that display
 for input. Reconnect to switch displays in Drive. After a layout change,
 reconnect in any mode to verify the new geometry.
 
+## Typing in Drive
+
+Shortcuts and text available on the active layout use portal key events.
+If a character is missing, Drive sends the entire printable string once
+through AT-SPI to the verified focused field. It checks the exact result
+locally. The clipboard, PRIMARY selection and keyboard layout stay untouched.
+
+Use a visible editable field with a caret and no selection. Password
+fields, unsupported controls and changed focus block the edit. If Freefall
+cannot confirm delivery, check the field before asking it to type again.
+
 ## Companion
 
 The Drop in **Freefall Controls** shows the session status beside Stop.

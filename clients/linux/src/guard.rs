@@ -197,6 +197,7 @@ pub struct Evidence {
     pub presented: i64,
     pub focus: String,
     pub editable: Option<String>,
+    pub(crate) field: Option<crate::atspi::ObjRef>,
     pub app: Option<String>,
     pub role: &'static str,
     pub hit: Option<(&'static str, Rect)>,
@@ -540,6 +541,7 @@ impl Guard {
                 "{}:{}:{started}:{}:{:?}:{:?}",
                 front.id, front.pid, info.identity, front.rect, desk.client
             ),
+            field: editable.as_ref().map(|_| info.field),
             editable,
             app,
             role: info.role,
@@ -650,6 +652,21 @@ impl Guard {
             return Err(INTERRUPT);
         }
         desk.check_action(self.selected_rect()?, self.last.get(), 0)
+    }
+
+    pub fn type_text(&self, text: &str, active: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let field = self
+            .frame
+            .borrow()
+            .as_ref()
+            .and_then(|f| f.field.clone())
+            .ok_or("bad_command: focus an editable field for Unicode typing")?;
+        // Release the borrow before the final guard walk on the same bus.
+        let bus = self.bus.borrow().clone();
+        bus.type_text(&field, text, || {
+            active()?;
+            self.verify_drive().map_err(String::from)
+        })
     }
 
     pub fn before(&self, op: &Op, held: &freefall_client_core::plan::Held) -> Result<(), &'static str> {

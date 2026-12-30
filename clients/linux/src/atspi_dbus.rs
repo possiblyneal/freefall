@@ -57,6 +57,7 @@ fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, Strin
     i32::try_from(count).map_err(|_| "bad_command: text too long".into())
 }
 
+#[derive(Clone)]
 pub struct DbusSource {
     conn: Connection,
     coordinates: u32,
@@ -144,7 +145,7 @@ impl DbusSource {
     /// Connect to the accessibility bus (its address comes from the session
     /// bus), turning toolkit accessibility on for apps that wait for it.
     /// Called only for Private mode (an element table of the bound target);
-    /// full-screen sessions use the separate read-only connection.
+    /// full-screen sessions use the separate connection without enabling AT-SPI.
     pub fn connect() -> Result<DbusSource, String> {
         Self::connect_on(Builder::session().map_err(e)?)
     }
@@ -398,6 +399,31 @@ impl Source for DbusSource {
     }
 
     fn insert_text(&mut self, o: &ObjRef, value: &str, text: &str) -> Result<(), String> {
+        self.insert_checked(o, Some(value), text, || Ok(()))
+    }
+}
+
+impl DbusSource {
+    pub(crate) fn type_text(
+        &self,
+        o: &ObjRef,
+        text: &str,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let interfaces: Vec<String> = self.call(&o.bus, &o.path, ACCESSIBLE, "GetInterfaces", &())?;
+        if !interfaces.iter().any(|i| i == EDITABLE) {
+            return Err("bad_command: field does not support Unicode typing".into());
+        }
+        self.insert_checked(o, None, text, verify)
+    }
+
+    fn insert_checked(
+        &self,
+        o: &ObjRef,
+        value: Option<&str>,
+        text: &str,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let caret: i32 = self.prop(&o.bus, &o.path, TEXT, "CaretOffset").unwrap_or(-1);
         let count = || self.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount");
         let before = count().map_err(|_| crate::ax::INSERT_UNAVAILABLE)?;
@@ -419,10 +445,21 @@ impl Source for DbusSource {
         };
         let prefix = part(0, position)?;
         let suffix = part(position, before)?;
-        if value.strip_prefix(&prefix) != Some(suffix.as_str()) {
+        if value.is_some_and(|v| v.strip_prefix(&prefix) != Some(suffix.as_str())) {
             return Err("stale_target".into());
         }
         let expected = format!("{prefix}{text}{suffix}");
+        if value.is_none() {
+            // Drive cannot safely emulate replacing a selection with two edits.
+            if caret < 0
+                || self.call::<_, i32>(&o.bus, &o.path, TEXT, "GetNSelections", &()) != Ok(0)
+                || self.prop::<i32>(&o.bus, &o.path, TEXT, "CaretOffset") != Ok(caret)
+                || self.matches_value(o, &format!("{prefix}{suffix}")) != Ok(true)
+            {
+                return Err("stale_target".into());
+            }
+        }
+        verify()?;
         check_stop()?;
         // A lost reply can follow a successful edit. Never suggest retrying it.
         let result = self
@@ -522,7 +559,7 @@ mod tests {
         }
 
         fn get_n_selections(&self) -> i32 {
-            1
+            i32::from(!self.0.0.lock().unwrap().is_empty())
         }
 
         fn get_selection(&self, _index: i32) -> (i32, i32) {
@@ -542,6 +579,9 @@ mod tests {
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl Accessible {
+        fn get_interfaces(&self) -> Vec<String> {
+            vec![EDITABLE.into()]
+        }
         fn get_state(&self) -> Vec<u32> {
             use crate::atspi::state;
             vec![(1 << state::ENABLED) | (1 << state::EDITABLE) | (1 << state::SHOWING)]
@@ -580,6 +620,74 @@ mod tests {
                 _ => Err(zbus::fdo::Error::Failed("unknown outcome".into())),
             }
         }
+    }
+
+    #[test]
+    #[ignore = "run through linux/scripts/e2e.sh after the widget tests"]
+    fn drive_widget_text() {
+        if std::env::var("FREEFALL_LINUX_E2E").as_deref() != Ok("1") {
+            return;
+        }
+        let mut src = DbusSource::connect().unwrap();
+        for key in ["FREEFALL_FIXTURE_STATUS", "FREEFALL_QT_STATUS"] {
+            let Ok(path) = std::env::var(key) else { continue };
+            let status = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+            let pid = status()["pid"].as_u64().unwrap() as u32;
+            let root = src
+                .apps()
+                .unwrap()
+                .into_iter()
+                .find(|o| src.pid(&o.bus) == Some(pid))
+                .unwrap();
+            let mut stack = vec![root];
+            let field = loop {
+                let o = stack.pop().expect("fixture entry");
+                assert_eq!(src.pid(&o.bus), Some(pid));
+                let info = src.info(&o).unwrap();
+                if info.name == "Name" && info.has("EditableText") {
+                    break o;
+                }
+                stack.extend(src.children(&o).unwrap());
+            };
+            let text = "café e\u{301} 李明🙂!";
+            assert_eq!(status()["name"], "新月🙂");
+            src.type_text(&field, text, || Ok(())).unwrap();
+            // SetTextContents leaves the caret at opposite ends across toolkits.
+            let actual = status()["name"].as_str().unwrap().to_owned();
+            assert!(
+                actual == format!("{text}新月🙂") || actual == format!("新月🙂{text}"),
+                "{actual}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn drive_checks_focus_and_stop_after_preparing_the_edit() {
+        let bus = crate::test_bus::TestBus::start();
+        let app = bus.connect();
+        let widget = Field::default();
+        app.object_server().at("/field", widget.clone()).unwrap();
+        app.object_server().at("/field", Text(widget.clone())).unwrap();
+        app.object_server().at("/field", Accessible).unwrap();
+        let field = ObjRef {
+            bus: app.unique_name().unwrap().to_string(),
+            path: "/field".into(),
+        };
+        let src = DbusSource::fixture(bus.connect());
+        for error in ["off_target_window", crate::guard::INTERRUPT] {
+            assert_eq!(
+                src.type_text(&field, "supported", || Err(error.into())),
+                Err(error.into())
+            );
+            assert!(widget.0.lock().unwrap().is_empty());
+        }
+        assert!(src.type_text(&field, "unsupported", || Ok(())).is_err());
+        assert!(widget.0.lock().unwrap().is_empty());
+        assert_eq!(src.type_text(&field, "supported", || Ok(())), Ok(()));
+        // A native selection must prevent a second write.
+        assert!(src.type_text(&field, "supported", || Ok(())).is_err());
+        assert_eq!(*widget.0.lock().unwrap(), "supported");
     }
 
     #[test]
@@ -728,6 +836,7 @@ mod tests {
 }
 
 pub(crate) struct WindowInspection {
+    pub field: ObjRef,
     pub identity: String,
     pub role: &'static str,
     pub secure: bool,
@@ -1003,6 +1112,7 @@ impl DbusSource {
             hit = None;
         }
         Ok(WindowInspection {
+            field,
             identity,
             role,
             secure,
