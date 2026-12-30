@@ -176,6 +176,7 @@ class Preferences(QObject):
     def __init__(self, store=None):
         super().__init__()
         self.store = store or QSettings("Freefall", "Freefall")
+        self.custom_store = store is not None
         self.directory = Path(store.fileName()).parent if store is not None else Path.home() / ".freefall"
         self.memory = Memory(self.directory)
         self.saved = set()

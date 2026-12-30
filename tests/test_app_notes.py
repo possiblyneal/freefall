@@ -609,3 +609,49 @@ def test_versionless_app_notes_can_still_be_edited(store):
     store.path.write_text(json.dumps({"apps": {"Mail": ["First"]}}), encoding="utf-8")
 
     assert store.add("Mail", "Second") == ("Mail", ["First", "Second"])
+
+
+def test_linux_notes_follow_only_recent_verified_app(tmp_path, store, monkeypatch):
+    import time
+    from brain_host import as_brain_host
+
+    as_brain_host(monkeypatch, "linux")
+    s = session(tmp_path)
+    store.add("kate", "Kate only")
+    store.add("kate.exe.app", "Another app")
+    store.add("mail", "Mail only")
+    try:
+        asyncio.run(s.create({"platform": "linux"}))
+        b = s.brain(planning=True)
+        s.state_t = time.monotonic()
+        s.state.update(frontmost_app="kate")
+        assert b.planner_notes() is None
+        s.state["frontmost_bundle"] = "kate"
+        assert b.planner_notes() == ("kate", ["Kate only"])
+        for name in ("Kate", "kate.exe", "kate2", ""):
+            s.state.update(frontmost_app=name, frontmost_bundle=name)
+            assert b.planner_notes() is None
+        s.state.update(frontmost_app="mail", frontmost_bundle="mail")
+        assert b.planner_notes() == ("mail", ["Mail only"])
+        s.frames_held = ("paused", 0)
+        assert b.planner_notes() is None
+        s.frames_held = None
+        s.state_t -= 10
+        assert b.planner_notes() is None
+        s.state_t = time.monotonic()
+        s.target_app = "mail"
+        s.capture_mode = "app"
+        assert b.planner_notes() is None
+        assert store.for_app("kate.exe.app") == ("kate.exe.app", ["Another app"])
+    finally:
+        s.tasks.close()
+
+
+def test_note_edit_cannot_overwrite_a_cli_change(store):
+    store.add("kate", "First")
+    store.add("kate", "Second")
+    store.edit("kate", "First", "Changed")
+    with pytest.raises(AppNotesError):
+        store.edit("kate", "First", "Stale")
+    store.edit("kate", "Second", None)
+    assert store.all() == {"kate": ["Changed"]}

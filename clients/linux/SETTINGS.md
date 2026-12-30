@@ -58,3 +58,26 @@ The live list and retryable clear warning adapt
 [PR 1615](https://github.com/walidboulanouar/freefall/pull/1615).
 Preserving unreadable or newer files follows
 [PR 2087](https://github.com/walidboulanouar/freefall/pull/2087).
+
+## App Notes
+
+Choose a running executable or enter its exact name. **Add** saves one
+line. Select a row to edit or remove it. **Remove all** asks before
+deleting every note, including notes added by the CLI. **Refresh**
+reloads changes made with `freefall notes`.
+
+The desktop uses the brain’s configured `app-notes.json` and its locked,
+atomic writer. The planner checks the current app on each turn. Linux
+requires a recent matching executable report during whole-screen sharing.
+Missing reports, holds and Private mode omit notes. Older clients without
+verified app reports send no notes. Treat the executable name as a context
+hint. It grants no input permission.
+
+The single-suffix regression adapts
+[PR 1987](https://github.com/walidboulanouar/freefall/pull/1987).
+The Windows path fallback from
+[PR 459](https://github.com/walidboulanouar/freefall/pull/459)
+stays Windows-only. The separate journal in
+[PR 476](https://github.com/walidboulanouar/freefall/pull/476)
+would duplicate the CLI store. Its bounds and corrupt-file cases informed
+the Memory tests.

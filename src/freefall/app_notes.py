@@ -83,6 +83,7 @@ def app_key(name: str) -> str:
     for suffix in (".app", ".exe"):
         if key[-len(suffix) :].lower() == suffix:
             key = key[: -len(suffix)]
+            break
     # Lower case last: Python writes a capital sigma at the end of a word as
     # the final form, so "ΦΩΣ" lowered is "φως" but "ΦΩΣ.app" lowered and
     # then cut is "φωσ", and notes for one were not found for the other
@@ -237,13 +238,15 @@ class AppNotes:
         except FileNotFoundError:
             pass
 
-    def add(self, app: str, line: str) -> tuple[str, list[str]]:
+    def add(self, app: str, line: str, *, exact: bool = False) -> tuple[str, list[str]]:
         """Append one note for `app`; returns the app's stored name (as first
         added, so "mail.app" adds to "Mail") and its notes."""
         app, line = _check_app(app), _check_line(line)
         with self._locked():
             notes = self._read()
             stored = next((a for a in notes if app_key(a) == app_key(app)), None)
+            if exact and stored is not None and app != stored:
+                raise AppNotesError(f"That name conflicts with {stored} in the CLI. Use the exact executable name.")
             if stored is None:
                 if len(notes) >= MAX_APPS:
                     raise AppNotesError(f"notes are kept for at most {MAX_APPS} apps; remove one first")
@@ -257,6 +260,24 @@ class AppNotes:
             notes[stored].append(line)
             self._write(notes)
         return stored, notes[stored]
+
+    def edit(self, app: str, old: str, replacement: str | None) -> None:
+        """Edit the selected line under the same lock as CLI additions."""
+        with self._locked():
+            notes = self._read()
+            lines = notes.get(app, [])
+            if old not in lines:
+                raise AppNotesError("The selected note changed. Refresh and try again.")
+            if replacement is None:
+                lines.remove(old)
+                if not lines:
+                    del notes[app]
+            else:
+                replacement = _check_line(replacement)
+                if replacement != old and replacement in lines:
+                    raise AppNotesError(f"{app} already has that note")
+                lines[lines.index(old)] = replacement
+            self._write(notes)
 
     def remove(self, app: str) -> str | None:
         """Forget every note for `app`; returns its stored name, or None when
