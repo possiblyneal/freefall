@@ -2693,3 +2693,13 @@ fn private_grant_revoked_during_tree_read_blocks_press_and_query() {
         }
     }
 }
+
+#[test]
+fn private_grant_revoked_during_first_table_holds_the_session() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.revoke_on_read.set(true);
+    assert!(!c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+}

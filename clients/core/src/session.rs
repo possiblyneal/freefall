@@ -727,6 +727,20 @@ impl<T: Transport> Client<T> {
         Ok(sent)
     }
 
+    fn hold_for_privacy(&mut self) -> Result<bool, String> {
+        if let Some(reason) = self.b.capture.privacy_hold() {
+            self.release_input();
+            self.discard_frame_context();
+            self.cancel_confirmation()?;
+            if self.frames_held.as_ref().map(|(why, _)| why.as_str()) != Some(reason) {
+                self.frames_held = Some((reason.into(), self.now()));
+                self.send_state(self.b.input.held(), Point { x: 0.0, y: 0.0 }, None)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn publish_frame(&mut self) -> Result<bool, String> {
         // The command panel and approval overlay can resize. Start a
         // fresh verification interval before publishing any more pixels.
@@ -771,14 +785,7 @@ impl<T: Transport> Client<T> {
         // Buffered pixels may predate the last action, even across multiple grabs.
         let grab_started = Instant::now();
         let grab = self.b.capture.grab(display, &plan);
-        if let Some(reason) = self.b.capture.privacy_hold() {
-            self.release_input();
-            self.discard_frame_context();
-            self.cancel_confirmation()?;
-            if self.frames_held.as_ref().map(|(why, _)| why.as_str()) != Some(reason) {
-                self.frames_held = Some((reason.into(), self.now()));
-                self.send_state(self.b.input.held(), Point { x: 0.0, y: 0.0 }, None)?;
-            }
+        if self.hold_for_privacy()? {
             return Ok(false);
         }
         let frame = grab.inspect_err(|_| self.capture_failed = true)?;
@@ -839,7 +846,7 @@ impl<T: Transport> Client<T> {
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size, frame.captured.is_some())?;
         }
-        Ok(true)
+        Ok(self.frames_held.is_none())
     }
 
     fn send_table(
@@ -852,8 +859,7 @@ impl<T: Transport> Client<T> {
     ) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         // A compositor grant can expire during the accessibility walk.
-        if self.b.capture.privacy_hold().is_some() {
-            self.discard_frame_context();
+        if self.hold_for_privacy()? {
             return Ok(());
         }
         // A quiet Wayland stream can reuse pixels that predate this read.

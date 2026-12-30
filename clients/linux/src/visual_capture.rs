@@ -21,7 +21,8 @@ fn showing(info: &atspi::NodeInfo) -> Result<bool, String> {
     if info.states.is_empty()
         || info.role == 0
         || matches!(info.role_name.as_str(), "" | "invalid" | "unknown")
-        || (!visible && has_state(&info.states, state::FOCUSED))
+        || (has_state(&info.states, state::FOCUSED)
+            && (!visible || matches!(info.role_name.as_str(), "document web" | "document frame" | "web area")))
     {
         return Err(UNKNOWN.into());
     }
@@ -326,6 +327,12 @@ mod tests {
         assert!(verify(&mut bus, &mut grant, &probe).is_err());
         bus.nodes.get_mut(&dialog).unwrap().0.role_name = "dialog".into();
         let button = obj(":1.5", "/go");
+        for role in ["document web", "document frame", "web area"] {
+            let info = &mut bus.nodes.get_mut(&button).unwrap().0;
+            info.role_name = role.into();
+            info.states[0] |= 1 << state::FOCUSED;
+            assert!(verify(&mut bus, &mut grant, &probe).is_err(), "{role}");
+        }
         bus.nodes.get_mut(&button).unwrap().0.role_name = "unknown".into();
         assert!(verify(&mut bus, &mut grant, &probe).is_err());
         bus.nodes.get_mut(&button).unwrap().0.role_name = "push button".into();
