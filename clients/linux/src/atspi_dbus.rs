@@ -1044,6 +1044,7 @@ impl DbusSource {
         let mut others = Vec::new();
         let mut owners = Vec::new();
         let mut top_count = 0;
+        let mut frame_visible = false;
         let states = |s: &Self, o: &ObjRef| -> Result<Vec<u32>, &'static str> {
             check()?;
             let v: Vec<u32> = s
@@ -1073,6 +1074,7 @@ impl DbusSource {
                         return Err(UNKNOWN);
                     }
                 } else if has_state(&flags, state::SHOWING) {
+                    frame_visible = has_state(&flags, state::VISIBLE);
                     others.push(top);
                 }
             }
@@ -1086,6 +1088,7 @@ impl DbusSource {
             let [app] = owners.as_slice() else { return Err(UNKNOWN) };
             if !siblings.is_empty()
                 || top_count != 1
+                || !frame_visible
                 || self
                     .prop::<String>(&app.bus, &app.path, APPLICATION, "ToolkitName")
                     .as_deref()
@@ -1178,7 +1181,10 @@ impl DbusSource {
             let (role, name) = role_of(self, &o)?;
             if chromium_owner.is_some()
                 && o == root
-                && (role != ROLE_FRAME || name != "frame" || !has_state(&flags, state::VISIBLE))
+                && (role != ROLE_FRAME
+                    || name != "frame"
+                    || !has_state(&flags, state::SHOWING)
+                    || !has_state(&flags, state::VISIBLE))
             {
                 return Err(UNKNOWN);
             }
@@ -1273,6 +1279,7 @@ impl DbusSource {
         if let Some(app) = chromium_owner {
             if !has_state(&root_flags, state::SHOWING)
                 || !has_state(&root_flags, state::VISIBLE)
+                || role_of(self, &root)? != (ROLE_FRAME, "frame".into())
                 || self.children(app).map_err(|_| UNKNOWN)?.as_slice() != std::slice::from_ref(&root)
                 || extents(self, &root, COORD_SCREEN)? != window
             {
@@ -1345,6 +1352,18 @@ mod privacy_tests {
                 .collect()
         }
         fn get_state(&mut self) -> Vec<u32> {
+            // A frame stops showing for just the middle read.
+            if matches!(self.state, 96 | 97) {
+                use crate::atspi::state;
+                let visible = 1 << state::VISIBLE;
+                let showing = visible | (1 << state::SHOWING);
+                if self.state == 96 {
+                    self.state = 97;
+                    return vec![showing, 0];
+                }
+                self.state = showing;
+                return vec![visible, 0];
+            }
             if self.state == 98 {
                 self.state = 0;
                 return vec![
@@ -1459,7 +1478,11 @@ mod privacy_tests {
         }
         server.remove::<Node, _>("/field").unwrap();
         server.at("/field", node(None, focused, 79)).unwrap();
-        for (child, flags) in [("/org/a11y/atspi/null", visible), ("/field", 1 << state::SHOWING)] {
+        for (child, flags) in [
+            ("/org/a11y/atspi/null", visible),
+            ("/field", 1 << state::SHOWING),
+            ("/field", 96),
+        ] {
             server.remove::<Node, _>("/top").unwrap();
             server.at("/top", node(Some(child), flags, 23)).unwrap();
             assert!(probe(window, &[]).is_err());
