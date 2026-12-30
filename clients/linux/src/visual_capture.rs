@@ -180,7 +180,7 @@ impl VisualCapture {
             }
             let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
             for row in rgba.chunks_exact(stride).rev() {
-                for pixel in row.chunks_exact(4) {
+                for pixel in row.as_chunks::<4>().0 {
                     rgb.extend_from_slice(&pixel[..3])
                 }
             }
