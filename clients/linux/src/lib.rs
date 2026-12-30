@@ -415,13 +415,13 @@ mod linux {
                 let target = None;
                 let guard = std::rc::Rc::new(guard::Guard::connect()?);
                 let mut session = portal_dbus::Portal::connect()?.start(None, mode == Mode::Drive)?;
-                guard.bind(&mut session.stream)?;
-                let initial = guard.probe().ok();
                 let frames = frame_source(
                     session.fd.take().ok_or("no PipeWire remote")?,
                     &session.stream,
                     target.is_some(),
                 )?;
+                guard.bind(&mut session.stream, frames.output())?;
+                let initial = guard.probe().ok();
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target, guard.clone(), initial)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {

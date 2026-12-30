@@ -502,6 +502,9 @@ pub use crate::frames::RawFrame;
 /// without waiting: in Private mode the source holds only drawn frames, and
 /// [`FrameSource::wait_frame`] is the one way pixels come out.
 pub trait FrameSource {
+    fn output(&self) -> &str {
+        ""
+    }
     fn take_frame(&self, timeout: Duration) -> Result<Option<(RawFrame, i64)>, String>;
     fn discard_cached(&self);
     fn latest_size(&self) -> Result<Option<[u32; 2]>, String>;

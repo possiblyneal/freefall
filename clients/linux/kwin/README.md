@@ -44,10 +44,12 @@ control blocks input and a change of focus cancels approval.
 
 ## Sharing and interruption
 
-Choose one monitor in the KDE picker. Its logical size and any reported
-origin must identify one enabled output. When the portal omits position,
-identical logical resolutions are ambiguous. Reconnect after changing the
-layout, scale or attached displays. The plugin checks the layout generation
+Choose one full monitor in the KDE picker. The client checks the
+granted PipeWire node's serial and matches its KWin output name to one
+enabled display. This works with identical logical resolutions even
+when KDE omits the position. Size and any reported origin must agree.
+Regions, workspaces and unidentified streams cannot supply this proof.
+Reconnect after changing the layout, scale or attached displays. The plugin checks the layout generation
 and reads presentation time from the shared monitor on every snapshot.
 
 Frame coordinates use the encoded image size. The client maps pixel centers
@@ -92,6 +94,13 @@ Checks and portal delivery are separate calls, so there is still a race
 with a compositor change during delivery.
 
 ## Verification and sources
+
+The picker follows the unique selection check from upstream
+[#977](https://github.com/walidboulanouar/freefall/pull/977).
+The topmost Private target check from
+[#1417](https://github.com/walidboulanouar/freefall/pull/1417)
+was already present in the shared runner. It does not identify the
+owner of a portal stream.
 
 The Rust session fixtures, private D-Bus tests and offscreen Qt tests cover
 these paths without using a real desktop. Actual KWin loading, shortcut

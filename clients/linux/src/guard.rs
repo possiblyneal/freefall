@@ -179,21 +179,24 @@ impl Evidence {
     }
 }
 
-fn bind_display(stream: &mut Stream, outputs: &[i32]) -> Result<u32, &'static str> {
+fn select_output(stream: &mut Stream, outputs: &[i32], names: &[String], output: &str) -> Result<u32, &'static str> {
     let (rows, tail) = outputs.as_chunks::<4>();
-    if stream.source_type != Some(SOURCE_MONITOR)
-        || !tail.is_empty()
-        || rows.iter().any(|[_, _, w, h]| *w <= 0 || *h <= 0)
+    if stream.source_type != Some(SOURCE_MONITOR) || output.is_empty() || names.len() != rows.len() || !tail.is_empty()
     {
         return Err(UNAVAILABLE);
     }
-    let mut candidates = rows
-        .iter()
-        .enumerate()
-        .filter(|&(_, &[x, y, w, h])| stream.size == Some([w, h]) && stream.position.is_none_or(|p| p == [x, y]));
-    let (index, &[x, y, _, _]) = candidates.next().ok_or(UNAVAILABLE)?;
-    if candidates.next().is_some() {
-        return Err("Cannot identify the shared display. Choose a distinct logical resolution and reconnect.");
+    let mut selected = names.iter().enumerate().filter(|(_, name)| *name == output);
+    let (index, _) = selected
+        .next()
+        .ok_or("Choose one full monitor in the KDE picker and reconnect.")?;
+    let [x, y, w, h] = rows[index];
+    if selected.next().is_some()
+        || w <= 0
+        || h <= 0
+        || stream.size != Some([w, h])
+        || stream.position.is_some_and(|p| p != [x, y])
+    {
+        return Err(UNAVAILABLE);
     }
     stream.position = Some([x, y]);
     Ok(index as u32)
@@ -309,8 +312,10 @@ impl Guard {
         Ok((generation.parse().map_err(|_| UNAVAILABLE)?, layout))
     }
 
-    pub fn bind(&self, stream: &mut Stream) -> Result<(), &'static str> {
-        self.selected.set(Some(bind_display(stream, &self.display)?));
+    pub fn bind(&self, stream: &mut Stream, output: &str) -> Result<(), &'static str> {
+        let names = self.read("outputNames", &(self.generation,))?;
+        self.selected
+            .set(Some(select_output(stream, &self.display, &names, output)?));
         Ok(())
     }
 
@@ -510,6 +515,11 @@ mod tests {
 
     #[zbus::interface(name = "ai.freefall.Guard")]
     impl Layout {
+        #[zbus(name = "outputNames")]
+        fn names(&self, generation: u64) -> Vec<String> {
+            assert_eq!(generation, 7);
+            vec!["DP-1".into(), "DP-2".into()]
+        }
         #[zbus(name = "outputLayout")]
         fn outputs(&self) -> Vec<String> {
             let generation = self.0.load(std::sync::atomic::Ordering::Relaxed);
@@ -526,6 +536,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn twins_need_the_granted_output_name_even_if_a_region_has_the_same_size() {
+        let mut s = Stream {
+            source_type: Some(SOURCE_MONITOR),
+            size: Some([1200, 900]),
+            ..Default::default()
+        };
+        let displays = [0, 0, 1200, 900, -1200, -25, 1200, 900];
+        let names = ["DP-1".to_string(), "DP-2".to_string()];
+        assert!(select_output(&mut s, &displays, &names, "0,0 1200x900").is_err());
+        assert!(select_output(&mut s, &displays, &names, "").is_err());
+        assert_eq!(select_output(&mut s, &displays, &names, "DP-2"), Ok(1));
+        assert_eq!(s.position, Some([-1200, -25]));
+        assert!(select_output(&mut s, &displays, &names, "DP-1").is_err());
+        assert!(select_output(&mut s, &displays, &["DP-2".into(), "DP-2".into()], "DP-2").is_err());
+        s.source_type = Some(crate::portal::SOURCE_WINDOW);
+        assert!(select_output(&mut s, &displays, &names, "DP-2").is_err());
+    }
     #[test]
     #[ignore = "starts a private dbus-daemon"]
     fn selected_output_clock_expires_even_if_hotplug_restores_the_same_geometry() {
@@ -547,7 +575,7 @@ mod tests {
             source_type: Some(SOURCE_MONITOR),
             ..Default::default()
         };
-        guard.bind(&mut stream).unwrap();
+        guard.bind(&mut stream, "DP-2").unwrap();
         assert_eq!(guard.desktop(None).unwrap().presented, 42);
         let map = freefall_client_core::plan::Mapping {
             region: stream.bounds(None).unwrap(),
@@ -561,27 +589,6 @@ mod tests {
         assert!(guard.desktop(Some(&Op::Motion { x, y })).is_err());
     }
 
-    #[test]
-    fn missing_position_needs_one_matching_output_and_never_widens_private() {
-        let mut s = Stream {
-            source_type: Some(SOURCE_MONITOR),
-            size: Some([1280, 720]),
-            ..Default::default()
-        };
-        let one = [-1280, 0, 1280, 720];
-        assert!(bind_display(&mut s, &[]).is_err());
-        assert!(bind_display(&mut s, &[one, one].concat()).is_err());
-        assert!(bind_display(&mut s, &[0, 0, 1920, 1080]).is_err());
-        let other = [0, 40, 1920, 1080];
-        bind_display(&mut s, &[other, one].concat()).unwrap();
-        let twin = [0, 40, 1280, 720];
-        bind_display(&mut s, &[twin, one].concat()).unwrap();
-        bind_display(&mut s, &one).unwrap();
-        assert_eq!(s.position, Some([-1280, 0]));
-        assert!(bind_display(&mut s, &[0, 0, 1280, 720]).is_err());
-        s.source_type = Some(crate::portal::SOURCE_WINDOW);
-        assert!(bind_display(&mut s, &one).is_err());
-    }
     #[test]
     fn takeover_overlay_and_hit_are_required_even_with_the_right_focus() {
         let pid = std::process::id().to_string();

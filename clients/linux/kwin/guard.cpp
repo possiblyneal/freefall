@@ -217,6 +217,18 @@ public Q_SLOTS:
         return { QStringLiteral("1") };
     }
 
+    Q_SCRIPTABLE QStringList outputNames(quint64 layout)
+    {
+        if (!authorized() || layout != layoutGeneration)
+            return {};
+        QStringList names;
+        for (auto* output : workspace()->outputs()) {
+            if (output->isEnabled())
+                names << output->name();
+        }
+        return names;
+    }
+
     Q_SCRIPTABLE QStringList outputLayout()
     {
         if (!authorized())
