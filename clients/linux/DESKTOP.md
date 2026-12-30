@@ -50,7 +50,10 @@ entry and icon. Turn off **Open Freefall at login** before uninstalling.
 
 ## Choosing a display
 
-Share one full monitor in the Plasma picker for Guide or Background.
+For Private Background, select one accessible app window in Freefall.
+This skips the Plasma screen picker.
+
+For Guide or full-screen Background, share one monitor in the Plasma picker.
 Plasma may reuse a saved choice without showing the picker. To choose
 again, quit Freefall, remove only the saved screen choice at
 `~/.freefall/portal-restore/screencast-monitor.token` and reconnect.
