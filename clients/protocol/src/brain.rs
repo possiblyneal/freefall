@@ -410,6 +410,8 @@ pub struct RoutinesSet {
 #[serde(deny_unknown_fields)]
 pub struct AnswerInsert {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element: Option<crate::ElementRef>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

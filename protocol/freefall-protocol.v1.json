@@ -229,10 +229,14 @@
     },
     "AnswerInsert": {
       "x-events": ["answer.insert"], "x-direction": "client-to-brain",
-      "description": "Type an answer into the focused field: one type line through the safety gate in the session's mode. Whitespace is collapsed and Unicode control and format characters are removed. A run that does not end ok sends error code insert.",
+      "description": "Type an answer into the focused field or the verified Linux Background element: one type line through the safety gate in the session's mode. Whitespace is collapsed and Unicode control and format characters are removed. A run that does not end ok sends error code insert.",
       "type": "object", "required": ["text"], "additionalProperties": false,
-      "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 2000}},
-      "examples": [{"text": "The meeting is at 3 pm."}]
+      "properties": {
+        "text": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "element": {"type": "object", "required": ["table", "n"], "additionalProperties": false,
+                    "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}}
+      },
+      "examples": [{"text": "The meeting is at 3 pm."}, {"text": "Hello", "element": {"table": "t1", "n": 1}}]
     },
     "DrawEvent": {
       "x-events": ["draw.event"], "x-direction": "client-to-brain", "x-swift": "DrawEvent",
