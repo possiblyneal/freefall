@@ -102,7 +102,9 @@ if not reader.read().save(sys.argv[1]):
     sys.exit("Cannot render the Freefall icon. Install qt6-svg-plugins.")
 PYTHON
 install -Dm644 LICENSE "$root/usr/share/doc/freefall/copyright"
-install -m644 clients/linux/DESKTOP.md "$root/usr/share/doc/freefall/"
+install -m644 clients/linux/{DESKTOP,SETTINGS,VOICE}.md "$root/usr/share/doc/freefall/"
+install -Dm644 clients/linux/kwin/README.md "$root/usr/share/doc/freefall/kwin/README.md"
+install -m644 clients/linux/kwin/freefall-controls.kwinrule "$root/usr/share/doc/freefall/kwin/"
 
 # APT evaluates both exact dependencies on Freefall and KWin upgrades.
 # A mismatched compositor needs a rebuilt guard, even if its SONAME is unchanged.
