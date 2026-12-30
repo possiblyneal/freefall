@@ -196,6 +196,11 @@ def test_every_container_image_is_pinned_by_digest():
             assert re.fullmatch(r"ubuntu:\d\d\.\d\d@sha256:[0-9a-f]{64}", image), (name, image)
 
 
+def test_pinned_pipewire_c_headers_are_remapped_before_building():
+    script = (ROOT / "clients/linux/packaging/build-appimage.sh").read_text()
+    assert script.index("-ffile-prefix-map=$ROOT=/freefall") < script.index("cargo build --locked --release")
+
+
 def test_no_pipewire_version_feature_is_on():
     # The AppImage builds against PipeWire 1.0.5 headers that say 1.0.5 and
     # links 22.04's 0.3.48 library: a feature gated on a newer PipeWire

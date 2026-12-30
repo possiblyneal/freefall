@@ -65,6 +65,8 @@ if [ -n "$FEATURES" ]; then
   PC=$("$ROOT/clients/linux/packaging/pipewire-headers.sh" "$CACHE/pipewire-1.0-headers")
   if [ -n "$PC" ]; then
     export PKG_CONFIG_PATH="$PC${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    # Rust path remapping does not cover __FILE__ in the bundled C headers.
+    export CFLAGS="${CFLAGS:+$CFLAGS }-ffile-prefix-map=$ROOT=/freefall"
     # Those headers say PipeWire 1.0.5, so a crate feature gated on a newer
     # PipeWire (pipewire's and libspa's v0_3_* features) would build here and
     # then fail against the users' older library. None may be on.
