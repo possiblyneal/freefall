@@ -1,6 +1,7 @@
 """Debian staging must fail before packaging an unverified client or guard."""
 
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -69,3 +70,18 @@ def test_debian_build_requires_matching_kwin(tmp_path, mismatch):
     )
     assert result.returncode == 1
     assert f"KWin mismatch: {mismatch} is 4:6.7.4-3, expected 4:6.7.4-2" in result.stderr
+
+
+@pytest.mark.parametrize("builder", ["build-deb.sh", "build-appimage.sh"])
+def test_runtime_download_has_a_deadline(builder):
+    """Both builders fetch the same pinned archive. A stalled transfer must terminate."""
+
+    downloads = [
+        shlex.split(line)
+        for line in (PACKAGING / builder).read_text().splitlines()
+        if line.lstrip().startswith("curl ")
+    ]
+    assert downloads
+    for args in downloads:
+        assert "--max-time" in args
+        assert 0 < int(args[args.index("--max-time") + 1]) <= 900

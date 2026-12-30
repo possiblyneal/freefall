@@ -54,7 +54,7 @@ DESTDIR="$root" clients/linux/packaging/install-desktop.sh --stage-system
 [[ $arch == amd64 ]] || { echo "The bundled runtime requires amd64." >&2; exit 1; }
 IFS='|' read -r name url sha < clients/linux/packaging/python-linux-x86_64.txt
 archive=$build/$name
-curl --fail --location --proto '=https' --silent --show-error -o "$archive" "$url"
+curl --fail --location --max-time 900 --proto '=https' --silent --show-error -o "$archive" "$url"
 echo "$sha  $archive" | sha256sum --check
 prefix=$root/usr/lib/freefall
 mkdir -p "$prefix"

@@ -46,7 +46,7 @@ fetch() { # spec -> prints the verified local path
   IFS='|' read -r name url sum <<<"$1"
   mkdir -p "$CACHE"
   if [ ! -f "$CACHE/$name" ]; then
-    curl --fail --location --proto '=https' --silent --show-error -o "$CACHE/$name.part" "$url"
+    curl --fail --location --max-time 900 --proto '=https' --silent --show-error -o "$CACHE/$name.part" "$url"
     mv "$CACHE/$name.part" "$CACHE/$name"
   fi
   if ! echo "$sum  $CACHE/$name" | sha256sum --check --status; then
