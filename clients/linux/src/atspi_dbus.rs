@@ -461,6 +461,10 @@ impl DbusSource {
             {
                 return Err("stale_target".into());
             }
+            let flags: Vec<u32> = self.call(&o.bus, &o.path, ACCESSIBLE, "GetState", &())?;
+            if !crate::atspi::has_state(&flags, crate::atspi::state::FOCUSED) {
+                return Err("off_target_window".into());
+            }
         }
         check_stop()?;
         // A lost reply can follow a successful edit. Never suggest retrying it.
@@ -580,7 +584,8 @@ mod tests {
         }
     }
 
-    struct Accessible;
+    #[derive(Default)]
+    struct Accessible(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl Accessible {
@@ -589,7 +594,13 @@ mod tests {
         }
         fn get_state(&self) -> Vec<u32> {
             use crate::atspi::state;
-            vec![(1 << state::ENABLED) | (1 << state::EDITABLE) | (1 << state::SHOWING)]
+            let focused = !self.0.load(std::sync::atomic::Ordering::Relaxed);
+            vec![
+                (1 << state::ENABLED)
+                    | (1 << state::EDITABLE)
+                    | (1 << state::SHOWING)
+                    | (u32::from(focused) << state::FOCUSED),
+            ]
         }
         fn get_role(&self) -> u32 {
             60
@@ -654,6 +665,23 @@ mod tests {
                 }
                 stack.extend(src.children(&o).unwrap());
             };
+            use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+            let (conn, _) = x11rb::connect(None).unwrap();
+            let window = crate::x11::X11::connect()
+                .unwrap()
+                .list()
+                .into_iter()
+                .find(|w| w.pid == Some(pid) && w.viewable)
+                .unwrap();
+            conn.set_input_focus(InputFocus::PARENT, window.id, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !crate::atspi::has_state(&src.info(&field).unwrap().states, crate::atspi::state::FOCUSED) {
+                assert!(Instant::now() < deadline, "{key} did not focus");
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let text = "café e\u{301} 李明🙂!";
             assert_eq!(status()["name"], "新月🙂");
             src.type_text(&field, text, || Ok(())).unwrap();
@@ -674,7 +702,9 @@ mod tests {
         let widget = Field::default();
         app.object_server().at("/field", widget.clone()).unwrap();
         app.object_server().at("/field", Text(widget.clone())).unwrap();
-        app.object_server().at("/field", Accessible).unwrap();
+        let accessible = Accessible::default();
+        let lost = accessible.0.clone();
+        app.object_server().at("/field", accessible).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
@@ -687,6 +717,13 @@ mod tests {
             );
             assert!(widget.0.lock().unwrap().is_empty());
         }
+        let moved = src.type_text(&field, "supported", || {
+            lost.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(widget.0.lock().unwrap().is_empty(), "typed after focus moved");
+        assert_eq!(moved, Err("off_target_window".into()));
+        lost.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(src.type_text(&field, "unsupported", || Ok(())).is_err());
         assert!(widget.0.lock().unwrap().is_empty());
         assert_eq!(src.type_text(&field, "supported", || Ok(())), Ok(()));
@@ -711,7 +748,7 @@ mod tests {
         let app = bus.connect();
         let widget = Field::default();
         app.object_server().at("/field", Text(widget.clone())).unwrap();
-        app.object_server().at("/field", Accessible).unwrap();
+        app.object_server().at("/field", Accessible::default()).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
@@ -738,7 +775,7 @@ mod tests {
         let widget = Field::default();
         app.object_server().at("/field", widget.clone()).unwrap();
         app.object_server().at("/field", Text(widget.clone())).unwrap();
-        app.object_server().at("/field", Accessible).unwrap();
+        app.object_server().at("/field", Accessible::default()).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
@@ -761,7 +798,7 @@ mod tests {
         let widget = Field::default();
         app.object_server().at("/field", widget.clone()).unwrap();
         app.object_server().at("/field", Text(widget.clone())).unwrap();
-        app.object_server().at("/field", Accessible).unwrap();
+        app.object_server().at("/field", Accessible::default()).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
