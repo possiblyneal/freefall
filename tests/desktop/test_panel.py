@@ -459,3 +459,58 @@ def test_missing_disclosure_id_cannot_authorize(panel):
     view.receive(dict(type="consent", message="Unknown"))
     assert not view.consent and sent == [dict(type="stop")]
     assert "disclosure" in view.message.text()
+
+
+def test_history_search_details_and_private_log(panel):
+    view, _ = panel
+    h = view.history
+    h.show()
+    assert "No tasks yet" in h.detail.toPlainText()
+    view.receive(dict(type="task.updated", task_id=1, title="Calendar", state="active"))
+    view.receive(dict(type="computer.commands", cmds=[dict(line="click", cmd_id="c")]))
+    view.receive(dict(type="step_result", cmd_id="c", ok=False))
+    view.receive(dict(type="clock.report", cmd_id="c", inf=400, disp=100))
+    view.receive(dict(type="task.updated", task_id=1, title="Calendar", state="stopped", notes=["Private note"]))
+    view.receive(dict(type="task.updated", task_id=2, title="Mail", state="done"))
+    h.search.setText("  MAIL ")
+    assert "Calendar" not in h.detail.toPlainText()
+    h.search.setText("cal")
+    assert "Private note" in h.detail.toPlainText()
+    h.copy.click()
+    log = QApplication.clipboard().text()
+    assert "Click" in log and "Failed" in log and "0.50 s" in log and "Private" not in log
+    h.search.setText("absent")
+    assert "No tasks match" in h.detail.toPlainText() and not h.replay.isEnabled()
+    h.close()
+
+
+def test_history_replay_preserves_draft_and_target_across_mode_restart(panel):
+    view, sent = panel
+    view.p.set("private", True)
+    view.p.set("app", "kate")
+    view.p.set("provider", "ollama")
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="task.updated", task_id=1, title="Open Calendar", state="done"))
+    view.ask.setText("Compare reports")
+    view.changed = lambda: view.receive(dict(type="stopped"))
+    view.history.replay.click()
+    assert not sent and view.p.mode == "dry-run"
+    view.receive(dict(type="ready"))
+    assert sent == [dict(type="replay", text="Open Calendar")]
+    assert view.ask.text() == "Compare reports" and view.p.start()["private"] == "kate"
+    view.receive(dict(type="task.updated", task_id=2, title="type hidden", state="done", notes=["hidden"]))
+    view.history.search.setText("type")
+    assert not view.history.replay.isEnabled()
+    assert "hidden" not in (view.p.directory / "history.json").read_text()
+
+
+def test_history_retains_unfinished_and_restarts_with_private_records(panel):
+    view, _ = panel
+    for i in range(203):
+        view.task(dict(task_id=i, title=f"Task {i}", state="queued" if i == 0 else "done"))
+    assert len(view.tasks) == 201 and (0, "0") in view.tasks
+    other = Panel(view.p, view.runtime, lambda: None, lambda: None, lambda: None)
+    assert len(other.tasks) == 200
+    assert "Task 202" in other.recent.text()
+    assert (view.p.directory / "history.json").stat().st_mode & 0o777 == 0o600
+    other.deleteLater()

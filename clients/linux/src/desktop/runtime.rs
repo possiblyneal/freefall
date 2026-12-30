@@ -315,6 +315,9 @@ impl Runtime {
             if self.confirmation.as_deref() != c.pending_confirmation_id() {
                 self.close_confirmation();
             }
+            for result in &c.results {
+                emit(json!({"type":"step_result","cmd_id":result.cmd_id,"ok":result.ok}));
+            }
             c.clear_history();
         }
     }
@@ -399,6 +402,15 @@ impl Runtime {
                 c.resume_input();
                 c.send_text(&text)?;
             }
+            Command::Replay { text } if !text.trim().is_empty() => {
+                if c.cfg.mode != Mode::DryRun {
+                    error("Replay requires Dry-run");
+                } else {
+                    Session::reset_input_interrupt();
+                    c.resume_input();
+                    c.replay(&text)?;
+                }
+            }
             Command::Insert { text } => {
                 let text = insert_text(&text);
                 if !text.is_empty() {
@@ -482,7 +494,7 @@ impl Runtime {
                                 | "release"
                                 | "open"
                         )
-                        .then(|| json!({"line":verb}))
+                        .then(|| json!({"line":verb,"cmd_id":cmd.cmd_id}))
                     })
                     .collect();
                 if !steps.is_empty() {

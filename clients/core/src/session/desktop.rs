@@ -48,6 +48,14 @@ impl<T: Transport> Client<T> {
         self.arbiter.kill.reset();
     }
 
+    /// Replayed titles can come from a planner. Never send as a user request.
+    pub fn replay(&mut self, text: &str) -> Result<(), String> {
+        if self.cfg.mode != Mode::DryRun {
+            return Err("Replay requires Dry-run".into());
+        }
+        self.send(ev::INPUT_TEXT_APPEND, &json!({"text":text,"replay":true}))
+    }
+
     pub fn send_audio(&mut self, seq: u32, pcm: &[u8]) -> Result<(), String> {
         if self.session.is_none() || self.stopped || pcm.is_empty() || pcm.len() % 2 != 0 {
             return Err("invalid recording or inactive session".into());

@@ -42,8 +42,8 @@ the pinned bindings in the desktop extra.
 Open Freefall from the launcher or tray. A second launch opens the same
 command box. Escape hides the box. It leaves the session running. Return
 submits a request. **Stop** cancels the task, pending approval and Live.
-The tray also opens History and [Settings](SETTINGS.md). History is kept
-in memory for this run. Quit before removing the environment, application
+The tray also opens History and [Settings](SETTINGS.md). History keeps the latest 200 finished tasks plus unfinished work in
+your current session. Quit before removing the environment, application
 entry and icon. Turn off **Open Freefall at login** before uninstalling.
 
 ## Session boundary
@@ -94,3 +94,21 @@ The panel takes stale approval handling from
 and normalizes numeric and string task IDs as in
 [PR 3022](https://github.com/walidboulanouar/freefall/pull/3022).
 It uses a single Qt shell and keeps Drive opt-in.
+
+## History
+
+Search by request and select a task to see notes, outcomes and available
+step timings. **Copy log** includes only action names, outcomes and times.
+**Replay in Dry-run** switches mode, keeps the current sharing scope and
+leaves the command box draft intact. The worker refuses replay in other
+modes. Replayed requests count as model text for Memory.
+
+History lives in `~/.freefall/history.json`. Requests and notes can contain
+private information. A typing step causes the stored request and notes to
+be withheld because the worker withholds typed arguments from the panel.
+Redacted requests cannot be replayed.
+
+The search and resizable detail pane adapt the filtering and sizing tests
+from [PR 716](https://github.com/walidboulanouar/freefall/pull/716)
+and [PR 2583](https://github.com/walidboulanouar/freefall/pull/2583).
+Draft preservation follows [PR 815](https://github.com/walidboulanouar/freefall/pull/815).
