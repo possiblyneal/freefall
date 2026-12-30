@@ -81,5 +81,13 @@ def test_kde_context_has_roles_only_and_clears_on_lost_ownership(monkeypatch):
                 assert ('"focus_role": "field"' in hints) == known
                 assert ('"pointer_role": "button"' in hints) == known
                 assert ("editor" in hints) == known
+            for role in ("tab", "private text"):
+                await send(ws, "client.state", held=[], pointer=dict(x=2, y=3), pointer_role=role, focus_role=role)
+                await send(ws, "bad")
+                await until(ws, "error")
+                hints = "\n".join(s.brain().state_hints())
+                assert "private text" not in hints
+                for key in ("focus_role", "pointer_role", "pointer"):
+                    assert (f'"{key}"' in hints) == (role == "tab")
 
     asyncio.run(replay_kde())

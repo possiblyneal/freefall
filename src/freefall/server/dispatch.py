@@ -1348,9 +1348,23 @@ class SessionBrain(Brain):
         shown = {k: v for k, v in state.items() if k not in ("ax_focus", "drive_consent")}
         if getattr(self.executor.s, "platform", None) == "linux":
             # Only normalized roles reach the planner. Keep app text in the gate.
-            role = shown.pop("focus_role", None)
-            if role in ("field", "button", "checkbox", "combobox", "terminal", "link", "radio", "slider"):
-                shown["focus_role"] = role
+            controls = (
+                "field",
+                "button",
+                "checkbox",
+                "combobox",
+                "terminal",
+                "link",
+                "radio",
+                "slider",
+                "menuitem",
+                "row",
+                "cell",
+                "tab",
+            )
+            for key in ("focus_role", "pointer_role"):
+                if shown.get(key) not in controls:
+                    shown.pop(key, None)
             if "pointer_role" not in shown:
                 shown.pop("pointer", None)  # (0, 0) is also the unknown wire default
         if shown:

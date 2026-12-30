@@ -161,6 +161,10 @@ def test_linux_background_hint_and_elements_only_refusal_recovers(monkeypatch):
     asyncio.run(run())
     context = seen[0][1]
     assert LINUX_BACKGROUND_HINT in context and BACKGROUND_HINT not in context
+    system = seen[0][0]
+    assert "focus #N, press ctrl+a, then type #N" in system
+    assert 'then type "new value"' not in system and "press return" not in system.lower()
+    assert "press return" in system_prompt(platform="linux", elements=True)
     feedback = seen[1][1]
     assert "click 10 10 did not run (bad_command)" in feedback
     assert LINUX_BACKGROUND_RECOVERY in feedback and "press #N" in feedback

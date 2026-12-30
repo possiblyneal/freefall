@@ -2717,6 +2717,7 @@ class Brain:
         # name: Space and Return there ask until a line moves focus away.
         self._secure_focus = False
         self._mutation_verified = False
+        self._verified_edits: set[tuple[str | None, str]] = set()
         self._mutation_secure = False  # the last line that ran went to a password field
         self._releasing = False  # letting go of a held mouse button as a run ends: the stop checks let it through
         self._moving_back = False  # the let-go move back is out and has not finished
@@ -3327,6 +3328,7 @@ class Brain:
             and not self._releasing
             and (
                 self._refused_turn
+                or self._already_edited(cmd)
                 or global_shortcut(cmd, self.cfg.platform, held=held)
                 or windows_background_chord(cmd, self.cfg.platform)
             )
@@ -3701,6 +3703,10 @@ class Brain:
             # Denied and skipped lines too: the task still meant to do them.
             self.acted.append((cmd, ExecResult(cmd, error="not run")))
 
+    def _already_edited(self, cmd: Command) -> bool:
+        # A new command id (or a new planning turn) is not a new observation.
+        return cmd.verb == "el_type" and (cmd.args.get("table"), cmd.raw) in self._verified_edits
+
     def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
         self._not_run(cmd)
         if assessment is not None:
@@ -3713,6 +3719,15 @@ class Brain:
                 self.confirmed.append(f"{cmd.as_written} (skipped: an earlier line was refused)")
             else:
                 self._refused_turn = True
+                if self._already_edited(cmd):
+                    self.confirmed.append("type (skipped, already verified)")
+                    self.feedback.append(
+                        "The field edit already succeeded. The control list has not changed. "
+                        "The rest of the turn was skipped. Check the result or ask the user before continuing."
+                    )
+                    self._log("verified_edit_skipped", el=cmd.args.get("el"))
+                    self._finish_timing(timing)
+                    return
                 if (why := self._type_too_long(cmd)) is not None:
                     n = len(cmd.args.get("text", ""))
                     self.confirmed.append(f"type ({n} characters) (refused: too long for one type line)")
@@ -7724,10 +7739,7 @@ class Brain:
                 self._seq_at_mutation = seq0
                 self._table_at_mutation = table_before
                 self._last_posted_client_t = res.posted_client_t
-                # A password field's pixels are blacked out in every frame, so
-                # text typed there shows no change: never judged by the screen.
-                # A verified field edit may be invisible in a capped control list.
-                # Suppress the retry hint only. Completion still needs its own proof.
+                # Delivery of one field edit does not prove the task is done.
                 self._mutation_verified = (
                     self.cfg.background
                     and self.cfg.platform == "linux"
@@ -7737,6 +7749,9 @@ class Brain:
                     and res.observed.get("verified") is True
                     and not res.unconfirmed
                 )
+                if self._mutation_verified:
+                    self._verified_edits.add((cmd.args.get("table"), cmd.raw))
+                # A password field is masked, so never judge it by its pixels.
                 self._mutation_secure = secure_before or (
                     isinstance(res.observed, dict) and res.observed.get("focus_secure") == "true"
                 )
@@ -8389,6 +8404,7 @@ class Brain:
             pointer=self.pointer is not None and not self.cfg.guide,
             elements=bool(table),
             guide=self.cfg.guide,
+            background=self.cfg.background,
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
@@ -10411,10 +10427,15 @@ class Brain:
                 await self._hold_unlisted_click()
                 await self._hold_until_after_ack()
             moved = self._moved_since_mutation(self._last_posted_client_t)
-            if self._last_mutating_cmd is not None and (changed is not None or moved or self._mutation_verified):
-                self._no_effect = None  # an action changed the screen
+            quiet = changed is None and not moved and self._last_mutating_cmd is not None
+            holding_frames = quiet and self._frames_held_now()
+            table_changed = quiet and not holding_frames and await self._table_shows_effect()
+            if self._last_mutating_cmd is not None and (not quiet or self._mutation_verified):
+                self._no_effect = None
                 self._no_effect_refusals = 0
-            if changed is None and not moved and self._last_mutating_cmd is not None and self._frames_held_now():
+                if not quiet or table_changed:
+                    self._mutation_verified = False
+            if holding_frames:
                 # No picture came because the client holds them (the window
                 # was minimized, public #3401): the screen is unknown, not
                 # unchanged. The next turn and a done check wait for a fresh
@@ -10426,13 +10447,7 @@ class Brain:
                     f"The app stopped sending the screen after {cmd.as_written}{why}, so its effect is not known. "
                     "Check the new picture before doing it again."
                 )
-            elif (
-                changed is None
-                and not moved
-                and self._last_mutating_cmd is not None
-                and not self._mutation_verified
-                and not await self._table_shows_effect()
-            ):
+            elif quiet and not table_changed and not self._mutation_verified:
                 cmd = self._last_mutating_cmd
                 finder_rename = done_proof._NAME_TASK.search(str(getattr(self, "task", "") or "")) is not None and (
                     FINDER_BUNDLE_ID in (self.last_front_bundle(), getattr(self, "_plan_app", None))
@@ -11253,6 +11268,8 @@ class Brain:
         self._hold_point_refusals, self._forget_pointer = 0, False  # per run (HOLD_POINT_RECOVERIES)
         self._reply_prose = []  # per run (done_plan)
         self._recover = recover.Recover(background=self.cfg.background)
+        self._verified_edits.clear()
+        self._mutation_verified = False
         self._admit_sent_back, self._admit_mark = False, len(self.acted)  # per run, as the send-back
         self._done_sent_back, self._sent_back_why = False, None  # per run
         self._compose_told, self._sent_claim_told = set(), False  # per run
@@ -11893,6 +11910,11 @@ class Brain:
                         if self._verify_held
                         else "model said done but step_done returned no verdict"
                     )
+                    break
+                if self._mutation_verified and (p is None or p == 0.5):
+                    # No fresh reaction and no independent verdict (0.5 is unknown).
+                    result.status, result.summary = "unverified", summary
+                    result.error = "The field edit succeeded. Check the task result before continuing."
                     break
                 if p is not None and p < self.cfg.done_threshold:
                     # Verification already waited for the screen. Count this

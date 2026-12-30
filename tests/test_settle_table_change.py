@@ -36,6 +36,8 @@ def run(
     linux=False,
     read_t=None,
     verified=False,
+    writes=None,
+    follow_up=None,
 ):
     """A click, then done in the same turn. After the click the client sends a
     frame with the same pixels (captured on the client clock; the click was
@@ -48,7 +50,9 @@ def run(
     decider = FakeDecider({"risk": 0, "step_done": p})
     line = 'type #4 "result"' if verified else "press #4" if linux else "click 746 519"
     brain, planner, _, _ = _live(
-        [f'{line}\ndone "opened"\n', 'done "already open"\n'],
+        [line + "\n", follow_up + '\ndone "opened"\n']
+        if follow_up
+        else [f'{line}\ndone "opened"\n', 'done "already open"\n'],
         decider=decider,
         early_done_threshold=None,
         background=True,
@@ -70,6 +74,8 @@ def run(
         res = ExecResult(cmd) if cmd.verb in ("el_press", "el_type") else await original(cmd, frame)
         if cmd.verb in ("click", "el_press", "el_type"):
             if verified:
+                if writes is not None:
+                    writes.append(cmd.args["text"])
                 res.via = "ax-value"
                 res.observed = {"verified": True}
             t = brain.clock.now()
@@ -178,3 +184,20 @@ def test_verified_linux_write_never_prompts_for_another_copy(monkeypatch):
     _, _, second, judged = run(linux=True, verified=True, new_table="unchanged")
     assert "then type again" not in second and REFUSED not in second
     assert judged
+
+
+def test_verified_linux_edit_does_not_prove_the_task_complete(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+    for verify in (True, False):
+        result, _, _, _ = run(linux=True, verified=True, new_table="unchanged", verify_done=verify, p=0.5)
+        assert result.status == "unverified"
+    result, _, _, _ = run(linux=True, verified=True, new_table="unchanged", p=0.9)
+    assert result.status == "done"
+
+
+def test_verified_linux_edit_is_not_dispatched_twice_on_the_same_observation(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+    for text, line in (("result", 'type #4 "result"'), ("result", "type #4 'result'"), ("other", 'type #4 "other"')):
+        writes = []
+        run(linux=True, verified=True, new_table="unchanged", writes=writes, follow_up=line)
+        assert writes == (["result"] if text == "result" else ["result", "other"])
