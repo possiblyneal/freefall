@@ -106,7 +106,49 @@ impl<T: Transport> Client<T> {
 
     /// Capture verifies that its frame still describes this editable field.
     /// The field identity stays local across the panel's activation.
+    pub(super) fn background_destination(&mut self) -> Option<(String, TargetBinding, AxElement)> {
+        if !self.linux_background()
+            || self.capture_revoked()
+            || self.frames_held.is_some()
+            || self.stopped
+            || self.b.capture.privacy_hold().is_some()
+            || input_interrupted()
+        {
+            return None;
+        }
+        let target = self.binding()?;
+        let m = self.frames.back()?.1;
+        let tree = self.b.ax.tree(target, m.region, m.frame).ok()?;
+        if privacy::types_into_secure(&tree, target, None) {
+            return None;
+        }
+        let now = privacy::action_table(self.b.ax.as_ref(), &tree, target, m.frame);
+        let (_, table) = self.tables.back()?;
+        let mut fields = now
+            .elements
+            .iter()
+            .filter(|e| e.role == "field" && e.enabled != Some(false));
+        let field = fields.next()?;
+        if fields.next().is_some()
+            || now.omitted.iter().any(|(role, _)| role == "field")
+            || unique_target(&now, table, field) != Some(field)
+        {
+            return None;
+        }
+        self.b.ax.edit_field(target, field, FieldEdit::Destination).ok()?;
+        let identity = self.b.ax.identity(field)?;
+        // Kept only in this worker. Pin contents as well as process and object.
+        let token = serde_json::to_string(&(target.pid, target.start_time, identity, field)).ok()?;
+        if self.b.capture.privacy_hold().is_some() || input_interrupted() {
+            return None;
+        }
+        Some((token, target, field.clone()))
+    }
+
     pub fn editable_field(&mut self) -> Option<String> {
+        if self.linux_background() {
+            return self.background_destination().map(|v| v.0);
+        }
         if self.cfg.mode != Mode::Drive
             || self.capture_revoked()
             || self.frame_focus.is_empty()
@@ -128,18 +170,28 @@ impl<T: Transport> Client<T> {
         if self.pending_insert.is_some() || self.stopped || self.capture_revoked() || self.frames_held.is_some() {
             return Ok(false);
         }
+        let mut request = json!({"text":text});
         match self.cfg.mode {
             Mode::DryRun => (),
-            Mode::Drive => {
+            Mode::Drive | Mode::Background => {
                 let Some(original) = original else { return Ok(false) };
-                if self.editable_field().as_ref() != Some(&original) {
+                if self.linux_background() {
+                    let Some((token, _, row)) = self.background_destination() else {
+                        return Ok(false);
+                    };
+                    if token != original {
+                        return Ok(false);
+                    }
+                    request["element"] = json!({"table":self.tables.back().unwrap().0,"n":row.n});
+                } else if self.editable_field().as_ref() != Some(&original) {
                     return Ok(false);
                 }
+                self.insert_approval = None;
                 self.pending_insert = Some((original, text.into()));
             }
             _ => return Ok(false),
         }
-        self.send(ev::ANSWER_INSERT, &json!({"text":text}))?;
+        self.send(ev::ANSWER_INSERT, &request)?;
         Ok(true)
     }
 

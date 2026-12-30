@@ -1205,3 +1205,30 @@ def test_voice_request_returns_focus_before_drive_resumes(panel, source):
     assert sent[:2] == [dict(type="panel_visible"), dict(type="panel_hidden")]
     if source == "talk":
         assert sent[2] == dict(type="ptt", down=False)
+
+
+@pytest.mark.parametrize("interrupt", [None, "hold", "stop"])
+def test_background_insert_needs_a_verified_final_answer(panel, interrupt):
+    view, sent = panel
+    view.p.select("ollama")
+    view.p.set("mode", "background")
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="say", data=dict(text="No field")))
+    assert view.insert_button.isHidden() and not view.copy_button.isHidden()
+    view.receive(dict(type="say.partial", data=dict(text="Pending", can_insert=True)))
+    assert view.insert_button.isHidden()
+    view.receive(dict(type="say", data=dict(text="Reply", can_insert=True)))
+    assert not view.insert_button.isHidden() and view.insert_button.isEnabled()
+    QApplication.clipboard().setText("unrelated")
+    view.insert()
+    view.insert()
+    if interrupt == "hold":
+        view.receive(dict(type="capture_hold", message="Lost sharing"))
+        view.receive(dict(type="capture_hold", message=None))
+    elif interrupt == "stop":
+        view.stop()
+    QTest.qWait(425)
+    assert [e for e in sent if e["type"] == "insert"] == ([] if interrupt else [dict(type="insert", text="Reply")])
+    assert QApplication.clipboard().text() == "unrelated"
+    if interrupt == "hold":
+        assert view.insert_button.isHidden()
