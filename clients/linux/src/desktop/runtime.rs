@@ -99,6 +99,7 @@ impl Runtime {
             };
             let Err(reason) = result else { return Ok(()) };
             self.clear_insert();
+            self.panel_open = false;
             if self.ready.is_some() {
                 self.pending.clear();
                 self.since = Some(Instant::now());
@@ -288,7 +289,10 @@ impl Runtime {
                 if self.since.is_some_and(|since| when < since)
                     && !matches!(
                         cmd,
-                        Command::Cancel | Command::Stop | Command::Key(Shortcut::Lost | Shortcut::Stop)
+                        Command::Cancel
+                            | Command::Stop
+                            | Command::PanelHidden
+                            | Command::Key(Shortcut::Lost | Shortcut::Stop)
                     )
                 {
                     continue;
@@ -328,7 +332,10 @@ impl Runtime {
             self.voice.tick(c, &self.settings, self.fake)?;
             self.voice.gate.check()?;
             self.halted = c.stopped();
-            if frame.elapsed() >= Duration::from_millis(250) && !c.stopped() {
+            // The panel and Controls are sibling Qt windows. While the
+            // panel has focus there is no unambiguous Wayland target.
+            // poll_user above still handles revocation and Stop.
+            if !self.panel_open && frame.elapsed() >= Duration::from_millis(250) && !c.stopped() {
                 frame = Instant::now();
                 c.capture_once()?;
                 if self.visual.is_some_and(|seq| !c.visual_current(seq)) {
@@ -455,7 +462,7 @@ impl Runtime {
             Command::Prepare | Command::Key(Shortcut::Open) => {
                 if !self.panel_open {
                     self.panel_field = c.editable_field();
-                    self.panel_open = c.cfg.mode == Mode::Drive;
+                    self.panel_open = c.cfg.mode == Mode::Drive && self.hold.is_none();
                     c.panel_transition();
                 }
                 emit(json!({"type":"open"}));

@@ -625,6 +625,7 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
     h.alive.borrow_mut().insert(APP.pid, APP.start_time);
     assert!(!c.capture_once().unwrap(), "latched");
     assert!(c.capture_revoked(), "a reconnect must not clear the guard");
+    assert!(!c.insert_answer("safe", None).unwrap());
     assert!(brain.idle(), "nothing sent after the guard tripped");
     assert_eq!(*h.grabs.borrow(), 2);
     assert!(c.log.iter().any(|l| l.contains("pid was reused")));
@@ -2549,6 +2550,10 @@ fn answer_insertion_rechecks_the_original_field_and_is_single_use() {
     assert!(c.editable_field().is_none());
     *h.editable.borrow_mut() = Some("original".into());
     let field = c.editable_field().unwrap();
+    h.secure.set(true);
+    assert!(c.editable_field().is_none());
+    assert!(!c.insert_answer("safe", Some(field.clone())).unwrap());
+    h.secure.set(false);
     *h.editable.borrow_mut() = Some("other".into());
     assert!(!c.insert_answer("safe", Some(field.clone())).unwrap());
     assert!(brain.idle());

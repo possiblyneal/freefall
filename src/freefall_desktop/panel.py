@@ -34,6 +34,9 @@ except ModuleNotFoundError as exc:
     ConfirmPill = StopButton = None
 
 
+STATUSES = ("Thinking", "Working", "Waiting", "Paused", "Done", "Error", "Ready", "Listening")
+
+
 class Activity(QWidget):
     def __init__(self, stop, send):
         super().__init__(None, Qt.Tool | Qt.WindowStaysOnTopHint)
@@ -90,6 +93,10 @@ class Activity(QWidget):
     def change(self, status, drive, companion):
         self.buddy.change(status)
         self.buddy.setVisible(companion)
+        # A resize changes KWin's scene and invalidates the field being
+        # verified. Reserve room for routine labels in the current font.
+        metrics = self.status.fontMetrics()
+        self.status.setMinimumWidth(max(map(metrics.horizontalAdvance, STATUSES)) + 2)
         self.status.setText(status)
         self.setVisible(
             drive
@@ -785,7 +792,7 @@ class Panel(QWidget):
             # the microphone closed. Only local audio events start listening.
             if status == "Listening" and self.meter.isHidden():
                 status = None if self.status.text() in ("Done", "Error") else "Ready"
-            if status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error", "Ready", "Listening"):
+            if status in STATUSES:
                 if status != self.status.text():
                     self.activity.cancel()
                 self.state(status)

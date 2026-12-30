@@ -632,3 +632,42 @@ fn memory_sync_and_clear_precede_the_next_request() {
         b.expect("input.text.append");
     }
 }
+
+#[test]
+fn drive_inserts_once_after_the_panel_returns_to_the_fixture_field() {
+    let mut d = Desktop::with_settings(json!({"type":"start","mode":"drive","drive_consent":true}));
+    let mut b = d.ready(false);
+    b.expect("screen");
+    d.send(json!({"type":"prepare"}));
+    d.event("open");
+    d.send(json!({"type":"panel_hidden"}));
+    d.send(json!({"type":"text","text":"Compose"}));
+    b.expect("input.text.append");
+    for state in ["active", "done"] {
+        b.say(
+            "task.updated",
+            json!({"task_id":1,"origin":"user","state":state,"title":"Compose"}),
+        );
+        d.event("task.updated");
+    }
+    b.expect("screen");
+    d.send(json!({"type":"prepare"}));
+    d.event("open");
+    d.send(json!({"type":"insert","text":"answer"}));
+    assert_eq!(d.event("inserted")["ok"], false);
+    d.send(json!({"type":"panel_hidden"}));
+    d.send(json!({"type":"insert","text":"answer"}));
+    let seq = b.expect("screen");
+    assert_eq!(b.expect("answer.insert")["text"], "answer");
+    b.say(
+        "computer.commands",
+        json!({"cmds":[{
+            "cmd_id":"insert_1","mode":"drive","line":"type \"answer\"","frame_seq":seq
+        }]}),
+    );
+    let result = b.expect("computer.command.results");
+    assert_eq!(result["results"][0]["ok"], true, "{result}");
+    assert_eq!(d.event("inserted")["ok"], true);
+    d.send(json!({"type":"insert","text":"answer"}));
+    assert_eq!(d.event("inserted")["ok"], false);
+}

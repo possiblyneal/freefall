@@ -311,7 +311,8 @@ def test_drive_stop_remains_visible_while_connected(panel):
 
 
 @pytest.mark.skipif(not os.environ.get("FREEFALL_TEST_CLIENT"), reason="requires a desktop worker build")
-def test_resident_session(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["dry-run", "drive"])
+def test_resident_session(tmp_path, monkeypatch, mode):
     """Use the real JSONL boundary, a loopback brain and synthetic devices only."""
     import asyncio
     from unittest.mock import patch
@@ -340,6 +341,10 @@ def test_resident_session(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     p = Preferences(QSettings(str(tmp_path / "prefs.ini"), QSettings.IniFormat))
     p.set("auto", False)
+    if mode == "drive":
+        p.select("ollama")
+        p.set("drive_consent", True)
+        p.set("mode", mode)
     runtime = SyntheticRuntime(app, p, client=os.environ["FREEFALL_TEST_CLIENT"])
     view = Panel(p, runtime, lambda: None, lambda: None, lambda: None)
 
@@ -351,7 +356,9 @@ def test_resident_session(tmp_path, monkeypatch):
                 await asyncio.sleep(0.01)
 
     async def exercise():
-        hub = Hub(Config(provider="fake", decider="fake", stt="fake:fixture", grounder=""), owner_token=token)
+        # Use the patched planner for Drive. The built-in demo is Dry-run only.
+        provider = "ollama" if mode == "drive" else "fake"
+        hub = Hub(Config(provider=provider, decider="fake", stt="fake:fixture", grounder=""), owner_token=token)
         async with serve(hub.websocket, "127.0.0.1", 0) as server:
             p.set("brain", f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/session")
             runtime.launch()
@@ -362,6 +369,21 @@ def test_resident_session(tmp_path, monkeypatch):
                 assert "started separately" not in view.message.text()
                 assert str(runtime.port) in view.message.text()
                 assert "MCP" in p.consent_summary()
+                if mode == "drive":
+                    view.present()
+                    await until(view.isVisible)
+                    view.ask.setText("Compose a short reply")
+                    QTest.keyClick(view.ask, Qt.Key_Return)
+                    await until(lambda: view.final_answer and not view.current)
+                    view.present()
+                    await until(view.isVisible)
+                    view.insert_button.click()
+                    await until(lambda: view.activity.pill)
+                    view.activity.cancel()
+                    await until(lambda: "Could not insert" in view.copy_note.text())
+                    assert view.final_answer == "A first reply" and not view.insert_button.isEnabled()
+                    view.stop()
+                    return
                 with socket_dir() as directory:
                     path = Path(directory) / "control.sock"
                     monkeypatch.setattr(mcp, "socket_path", lambda port: path if port == runtime.port else None)
@@ -411,7 +433,8 @@ def test_resident_session(tmp_path, monkeypatch):
                 view.deleteLater()
                 app.processEvents()
 
-    with patch("freefall.server.session.get_provider", return_value=FakeProvider(script='done "finished"\n')):
+    script = 'say "A first reply"\ndone "finished"\n' if mode == "drive" else 'done "finished"\n'
+    with patch("freefall.server.session.get_provider", return_value=FakeProvider(script=script)):
         asyncio.run(exercise())
 
 
@@ -1134,3 +1157,17 @@ def test_old_receipt_cannot_label_a_new_answer(panel, result):
     assert not view.insert_button.isEnabled()
     view.receive(result)
     assert view.copy_note.text() == "" and view.insert_button.isEnabled()
+
+
+def test_drive_status_updates_keep_the_controls_geometry_stable(panel):
+    view, _ = panel
+    view.p.select("ollama")
+    view.p.set("drive_consent", True)
+    view.p.set("mode", "drive")
+    view.receive(dict(type="ready"))
+    sizes = set()
+    for status in ("Working", "Done", "Listening", "Ready", "Thinking", "Waiting", "Paused", "Error"):
+        view.receive(dict(type="computer.label.updated", data=dict(label=status)))
+        QTest.qWait(10)
+        sizes.add((view.activity.width(), view.activity.height()))
+    assert len(sizes) == 1

@@ -234,6 +234,7 @@ fn run(args: &[String]) -> Result<(), String> {
         let (backends, fixture) = fakes::backends(target);
         if cfg.mode == Mode::Drive {
             *fixture.focus.borrow_mut() = Some("fixture editor".into());
+            *fixture.editable.borrow_mut() = Some("fixture-field".into());
         }
         (backends, monitor::ChannelMonitor::idle(), target)
     } else {

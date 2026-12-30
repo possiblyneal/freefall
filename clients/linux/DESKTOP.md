@@ -141,15 +141,17 @@ the use case in [PR 2850](https://github.com/walidboulanouar/freefall/pull/2850)
 breaks. A partial response or an error has no answer actions.
 
 In Drive, focus an editable field before opening the command box. Ask
-for the answer, then choose **Insert**. Freefall hides the panel and
-checks whether focus has returned to the original field. It sends a
-single line through the normal safety and approval checks. It never
-activates another window or changes mode to type. If the field cannot
+for the answer. Reopen the panel and choose **Insert**. Freefall hides
+the panel and checks whether focus has returned to the original
+field. It sends one line through the normal safety and approval checks.
+It never activates another window or changes mode to type. If the field cannot
 be verified, use **Copy** and paste manually. An uncertain result can
 mean input already arrived. Check the field before pasting.
 
 Dry-run simulates insertion. Guide and Background offer Copy only.
-The worker remembers the field locally. A sharing hold, Stop or
+The worker remembers the field locally. During a Drive request it
+pauses new screen frames while the command box is open and checks
+a fresh frame after the box closes. A sharing hold, Stop or
 disconnect cancels pending insertion. Reopening the panel during the
 delay cancels it too.
 
