@@ -87,7 +87,7 @@ names this flag.
 | Part | X11 | Wayland |
 |---|---|---|
 | Full screen (default) | root window, RandR monitors | ScreenCast monitor and PipeWire with the [KWin safety plugin](linux/kwin/README.md) |
-| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | Background shares controls only. Private screen capture requires portal owner evidence |
+| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | Background defaults to controls only. The [KDE desktop](linux/DESKTOP.md) can request KWin approval for isolated window pixels |
 | Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | masked before encoding from KWin geometry by default |
 | Accessibility | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only); full-screen runs never touch AT-SPI | read-only AT-SPI focus and password geometry check for shared screens |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, local field binding, pointer and keyboard untouched; coordinate input refused | requires a verified Private target |
@@ -102,7 +102,7 @@ enable accessibility and restart the app. If it registered but the control
 list is empty, open the view you want and retry. In both cases Freefall
 stops before submitting the task.
 
-On Wayland, Private Background requires one visible window. Freefall
+On the Wayland CLI, Private Background requires one visible window. Freefall
 sends a blank frame for window-relative control coordinates. It requests
 no desktop pixels, activation or input grant. Reconnect if the window is
 resized or replaced. Apps without usable controls require manual entry.

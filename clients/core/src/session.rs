@@ -851,6 +851,11 @@ impl<T: Transport> Client<T> {
         buffered: bool,
     ) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        // A compositor grant can expire during the accessibility walk.
+        if self.b.capture.privacy_hold().is_some() {
+            self.discard_frame_context();
+            return Ok(());
+        }
         // A quiet Wayland stream can reuse pixels that predate this read.
         let read_t = (buffered && self.cfg.mode == Mode::Background).then(|| self.now());
         self.report_focus(&tree, target)?;

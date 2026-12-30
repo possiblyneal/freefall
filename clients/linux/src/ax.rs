@@ -18,6 +18,7 @@ pub struct AtspiAx<S: Source> {
     listed: Vec<Listed>,
     last_target: Option<TargetBinding>,
     registered: bool,
+    pub(crate) visual: Option<crate::window::Layout>,
     pub(crate) window: Option<crate::window::Window>,
 }
 
@@ -40,6 +41,7 @@ impl<S: Source> AtspiAx<S> {
             listed: Vec::new(),
             last_target: None,
             registered: false,
+            visual: None,
             window: None,
         }
     }
@@ -60,7 +62,11 @@ impl<S: Source> Accessibility for AtspiAx<S> {
             region,
             frame,
             &apps,
-            self.window.as_ref().map(|w| &w.root),
+            if let Some(layout) = &self.visual {
+                atspi::Placement::Visual(layout, region)
+            } else {
+                atspi::Placement::Single(self.window.as_ref().map(|w| &w.root))
+            },
         )?;
         if let Some(window) = &self.window {
             window.check(&mut self.src, self.probe.as_ref())?;

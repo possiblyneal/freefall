@@ -454,9 +454,13 @@ class Settings(QWidget):
         f = self.group("What leaves your computer")
         self.toggle(f, "Private mode: one app", "private", True)
         if self.p["private"]:
+            self.toggle(f, "Share window pixels in Background", "private_pixels", True)
             f.addRow(
                 label(
-                    "For Background, choose an app with one visible window. Freefall shares its accessible controls "
+                    "KWin will ask before sharing this app’s windows and dialogs, including covered content. "
+                    "Press Esc twice to revoke sharing."
+                    if self.p["private_pixels"]
+                    else "For Background, choose an app with one visible window. Freefall shares its accessible controls "
                     "and text, including covered text, with no screen pixels."
                 )
             )

@@ -371,7 +371,22 @@ impl Guard {
         Ok(guard)
     }
 
-    fn read(
+    pub(crate) fn window_pixels(&self, epoch: u64, id: &str) -> Result<Vec<u8>, &'static str> {
+        self.conn
+            .call_method(
+                Some(self.owner.as_str()),
+                "/FreefallGuard",
+                Some("ai.freefall.Guard"),
+                "windowPixels",
+                &(epoch, id),
+            )
+            .map_err(|_| UNAVAILABLE)?
+            .body()
+            .deserialize()
+            .map_err(|_| UNAVAILABLE)
+    }
+
+    pub(crate) fn read(
         &self,
         method: &str,
         body: &(impl serde::Serialize + zbus::zvariant::DynamicType),

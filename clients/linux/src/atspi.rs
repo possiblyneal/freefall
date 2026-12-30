@@ -285,8 +285,12 @@ pub fn target_apps(
     Ok(out)
 }
 
+pub(crate) enum Placement<'a> {
+    Single(Option<&'a ObjRef>),
+    Visual(&'a crate::window::Layout, [f64; 4]),
+}
 struct Walk<'a> {
-    pinned: Option<&'a ObjRef>,
+    placement: Placement<'a>,
     src: &'a mut dyn Source,
     target: TargetBinding,
     probe: &'a dyn ProcessProbe,
@@ -332,27 +336,44 @@ impl Walk<'_> {
             return None;
         }
         if depth == 1 && self.src.window_relative() {
-            if self.pinned.is_some_and(|root| root != obj) {
-                self.incomplete_windows = true;
-                return None;
+            match self.placement {
+                Placement::Visual(layout, [x, y, w, h]) => {
+                    let layout = layout.borrow();
+                    let Some(&[left, top, width, height]) = layout.get(obj) else {
+                        self.incomplete_windows = true;
+                        return None;
+                    };
+                    if info.extents != Some([0, 0, width, height]) {
+                        self.incomplete_windows = true;
+                        return None;
+                    }
+                    self.windows += 1;
+                    self.region = [x - f64::from(left), y - f64::from(top), w, h];
+                }
+                Placement::Single(pinned) => {
+                    if pinned.is_some_and(|root| root != obj) {
+                        self.incomplete_windows = true;
+                        return None;
+                    }
+                    // The portal may report physical pixels or omit its size.
+                    // Scale from the logical top-level allocation instead.
+                    self.windows += 1;
+                    let [_, _, w, h] = info.extents.unwrap_or_default();
+                    let [fw, fh] = self.frame.map(f64::from);
+                    // Allow pixel rounding at fractional scale, but never stretch
+                    // a window across a differently proportioned video buffer.
+                    if w <= 0
+                        || h <= 0
+                        || fw == 0.
+                        || fh == 0.
+                        || (fw * f64::from(h) - fh * f64::from(w)).abs() > f64::from(w.max(h))
+                    {
+                        self.incomplete_windows = true;
+                        return None;
+                    }
+                    self.region = [0., 0., w.into(), h.into()];
+                }
             }
-            // The portal may report physical pixels or omit its size.
-            // Scale from the logical top-level allocation instead.
-            self.windows += 1;
-            let [_, _, w, h] = info.extents.unwrap_or_default();
-            let [fw, fh] = self.frame.map(f64::from);
-            // Allow pixel rounding at fractional scale, but never stretch
-            // a window across a differently proportioned video buffer.
-            if w <= 0
-                || h <= 0
-                || fw == 0.
-                || fh == 0.
-                || (fw * f64::from(h) - fh * f64::from(w)).abs() > f64::from(w.max(h))
-            {
-                self.incomplete_windows = true;
-                return None;
-            }
-            self.region = [0., 0., w.into(), h.into()];
         }
         let secure = info.secure();
         let rect = info
@@ -430,7 +451,7 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
-    read_apps(src, target, probe, region, frame, &apps, None)
+    read_apps(src, target, probe, region, frame, &apps, Placement::Single(None))
 }
 
 pub(crate) fn read_apps(
@@ -440,11 +461,11 @@ pub(crate) fn read_apps(
     region: [f64; 4],
     frame: [u32; 2],
     apps: &[ObjRef],
-    pinned: Option<&ObjRef>,
+    placement: Placement<'_>,
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
-        pinned,
+        placement,
         src,
         target,
         probe,
@@ -462,7 +483,11 @@ pub(crate) fn read_apps(
             roots.push(to_ax(&a, target));
         }
     }
-    if !apps.is_empty() && w.src.window_relative() && (w.windows != 1 || w.incomplete_windows) {
+    let expected = match w.placement {
+        Placement::Visual(layout, _) => layout.borrow().len(),
+        Placement::Single(_) => 1,
+    };
+    if !apps.is_empty() && w.src.window_relative() && (w.windows != expected || w.incomplete_windows) {
         return Err("ambiguous target: share an app with a single visible window on Wayland".into());
     }
     Ok((roots, w.listed))
