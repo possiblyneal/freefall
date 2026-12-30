@@ -804,7 +804,7 @@ mod tests {
         assert!(!debian_kwin(
             status,
             848,
-            std::path::Path::new("/home/kwin_wayland_wrapper"),
+            std::path::Path::new("/opt/untrusted/kwin_wayland_wrapper"),
             1000,
             peer
         ));
