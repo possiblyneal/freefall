@@ -230,8 +230,16 @@ pub struct Guard {
 fn wayland_peer() -> Option<(u32, u32)> {
     let display = std::env::var_os("WAYLAND_DISPLAY")?;
     let socket = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(display);
-    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
-    let peer = rustix::net::sockopt::socket_peercred(stream).ok()?;
+    peer_credentials(&rustix::net::SocketAddrUnix::new(socket).ok()?)
+}
+
+fn peer_credentials(address: &rustix::net::SocketAddrUnix) -> Option<(u32, u32)> {
+    use rustix::net::{self, AddressFamily, SocketFlags, SocketType};
+    // A full listener queue must not block consent or shutdown.
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let stream = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).ok()?;
+    net::connect(&stream, address).ok()?;
+    let peer = net::sockopt::socket_peercred(stream).ok()?;
     Some((peer.pid.as_raw_pid() as u32, peer.uid.as_raw()))
 }
 
@@ -535,6 +543,24 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wayland_peer_refuses_a_full_listener_without_waiting() {
+        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
+        let pid = std::process::id();
+        let address = SocketAddrUnix::new_abstract_name(format!("freefall-test-{pid}").as_bytes()).unwrap();
+        let listener = net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        net::bind(&listener, &address).unwrap();
+        net::listen(&listener, 0).unwrap();
+        assert_eq!(peer_credentials(&address).unwrap().0, pid);
+        // Linux admits one queued connection with a backlog of zero.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(peer_credentials(&address));
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), None);
+    }
+
     #[test]
     fn protected_kwin_must_belong_to_the_displays_wrapper() {
         let status = "Name:\tkwin_wayland\nPPid:\t848\nCapEff:\t0000000000800000\n";
