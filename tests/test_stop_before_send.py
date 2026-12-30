@@ -477,6 +477,7 @@ class LabelSession:
         self.brain_ref = brain_ref
         self.on_label = on_label
         self.mode, self.local, self.cmd_id = "background", False, "c_000000000001"
+        self.simulate_dry_run = False
         self.posted: list[dict] = []
         self.acted: list = []
         self.action_times: list = []
