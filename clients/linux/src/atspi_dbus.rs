@@ -58,8 +58,8 @@ fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, Strin
     i32::try_from(count).map_err(|_| "bad_command: text too long".into())
 }
 
-fn same_value(a: f64, b: f64, step: Option<f64>) -> bool {
-    let tolerance = 4. * f64::EPSILON * a.abs().max(b.abs());
+fn same_value(a: f64, b: f64, min: f64, step: Option<f64>) -> bool {
+    let tolerance = 4. * f64::EPSILON * a.abs().max(b.abs()).max(min.abs()).max((b - min).abs());
     a.is_finite() && b.is_finite() && (a - b).abs() <= step.map_or(tolerance, |s| tolerance.min(s / 4.))
 }
 
@@ -77,7 +77,7 @@ fn range_target((min, max, old, step): (f64, f64, f64, Option<f64>), edit: Range
         }
     }
     .clamp(min, max);
-    if !next.is_finite() || same_value(next, old, step) {
+    if !next.is_finite() || same_value(old, next, min, step) {
         return Err("bad_command: no range change".into());
     }
     Ok(next)
@@ -397,7 +397,7 @@ impl Source for DbusSource {
             &(VALUE, "CurrentValue", Value::from(next)),
         )
         .map_err(|_| "action_unverified: delivery")?;
-        if !get(self, "CurrentValue").is_ok_and(|actual| same_value(actual, next, range.3)) {
+        if !get(self, "CurrentValue").is_ok_and(|actual| same_value(actual, next, range.0, range.3)) {
             return Err("action_unverified: readback".into());
         }
         Ok(())
@@ -539,8 +539,9 @@ mod tests {
     #[test]
     fn fractional_drag_uses_the_increment_instead_of_integer_endpoints() {
         assert!(range_target((0., 1., 0.3, Some(0.1)), RangeEdit::Position(0.3)).is_err());
-        assert!(same_value(0.3, 3. * 0.1, Some(0.1)));
-        assert!(!same_value(0.3, 0.4, Some(0.1)));
+        assert!(same_value(0.3, 3. * 0.1, 0., Some(0.1)));
+        assert!(!same_value(0.3, 0.4, 0., Some(0.1)));
+        assert!(range_target((-0.3, 0.3, 0., Some(0.1)), RangeEdit::Position(0.5)).is_err());
         let drag = RangeEdit::Position(0.125);
         assert_eq!(range_target((0., 2., 0., Some(0.25)), drag), Ok(0.25));
         assert_eq!(range_target((0., 2., 0., None), drag), Ok(0.25));
