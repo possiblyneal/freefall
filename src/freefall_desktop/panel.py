@@ -124,6 +124,7 @@ class Panel(QWidget):
         self.session = 0
         self.final_answer = None
         self.answer_revision = 0
+        self.inserting = None
         self.insert_used = False
         self.connection = 0
         self.reconnecting = False
@@ -269,7 +270,12 @@ class Panel(QWidget):
         self.live.setEnabled(can_record and not (p.voice_local or self.local_voice))
         self.mic.setEnabled(can_record)
         self.insert_button.setEnabled(
-            enabled and not self.pending_stops and not self.insert_used and p.mode in ("dry-run", "drive")
+            enabled
+            and not self.pending_stops
+            and not self.current
+            and self.inserting is None
+            and not self.insert_used
+            and p.mode in ("dry-run", "drive")
         )
         self.ask.setEnabled(not self.pending and not self.held)
         for mode, b in zip(MODES, self.mode_box.group.buttons()):
@@ -321,12 +327,17 @@ class Panel(QWidget):
             self.p.set("mode", mode)
             self.changed()
 
+    def hideEvent(self, event):
+        if self.connected and self.p.mode == "drive":
+            self.runtime.send("panel_hidden")
+        super().hideEvent(event)
+
     def present(self, *, prepared=False):
+        if self.insert_used and self.inserting is None:
+            self.answer_revision += 1
         if self.connected and self.p.mode == "drive" and not self.isVisible() and not prepared and not self.held:
             if self.runtime.send("prepare"):
                 return
-        if self.insert_used:
-            self.answer_revision += 1
         self.setMaximumHeight(max(1, self.screen().availableGeometry().height() - 48))
         self.show()
         self.raise_()
@@ -382,7 +393,9 @@ class Panel(QWidget):
             return
         if (
             not self.final_answer
+            or self.inserting is not None
             or self.insert_used
+            or self.current
             or self.pending_stops
             or self.held
             or self.p.mode not in ("dry-run", "drive")
@@ -402,7 +415,11 @@ class Panel(QWidget):
             if generation != self.session or revision != self.answer_revision:
                 return
             if self.connected and not self.held and not self.isVisible() and self.p.mode in ("dry-run", "drive"):
-                self.copy_note.setText("Inserting" if self.runtime.send("insert", text=text) else "Could not insert")
+                if self.runtime.send("insert", text=text):
+                    self.inserting = revision
+                    self.copy_note.setText("Inserting")
+                else:
+                    self.copy_note.setText("Could not insert")
 
         QTimer.singleShot(350, send)
 
@@ -508,6 +525,7 @@ class Panel(QWidget):
         if self.consent:
             self.consent.reject()
         self.session += 1
+        self.inserting = None
         self.clear_answer()
         if not self.connected:
             self.held = False
@@ -552,7 +570,7 @@ class Panel(QWidget):
             self.copy_note.clear()
             self.answer.setTitle("What happened" if problem else "Answer")
             if not problem and not partial:
-                self.final_answer = text
+                self.final_answer = text.strip()
                 self.insert_used = False
             self.copy_button.setVisible(self.final_answer is not None)
             self.insert_button.setVisible(self.final_answer is not None and self.p.mode in ("dry-run", "drive"))
@@ -605,6 +623,8 @@ class Panel(QWidget):
         if t["state"] in ("done", "stopped"):
             t.setdefault("end", time())
         if t["state"] == "active":
+            if self.current is not t:
+                self.clear_answer()
             if data.get("origin") == "user" and not t.get("remembered"):
                 t["remembered"] = True
                 if self.p["remember"]:
@@ -619,6 +639,7 @@ class Panel(QWidget):
             if self.status.text() != "Error":
                 self.state({"done": "Done", "failed": "Error"}.get(t["state"], "Ready"))
         self.update_tasks()
+        self.refresh()
 
     def receive(self, event):
         kind = event["type"]
@@ -727,6 +748,7 @@ class Panel(QWidget):
                 self.runtime.speech.stop()
                 self.runtime.speech.microphone(False)
                 self.session += 1
+                self.inserting = None
                 if self.p.mode == "drive":
                     self.insert_used = True
                 self.pending.clear()
@@ -804,7 +826,18 @@ class Panel(QWidget):
                     )
                 )
             self.update_tasks(save=False)
-        elif kind == "error" and data.get("code") == "insert" and self.final_answer is not None:
+        elif (
+            kind == "error"
+            and self.insert_used
+            and self.final_answer
+            and data.get("code") in ("agent_acting", "acting_lock")
+        ):
+            self.message.setText(message)
+        elif kind == "error" and data.get("code") == "insert":
+            revision, self.inserting = self.inserting, None
+            self.refresh()
+            if revision != self.answer_revision:
+                return
             self.copy_note.setText("Could not insert. Check the field before using Copy.")
             self.activity.cancel()
             self.state("Error")
@@ -816,6 +849,7 @@ class Panel(QWidget):
                 message if kind == "error" else data.get("text", ""), kind == "error", kind == "say.partial"
             )
             if kind == "error":
+                self.inserting = None
                 self.activity.cancel()
                 self.state("Error")
             elif (
@@ -828,6 +862,10 @@ class Panel(QWidget):
             ):
                 self.runtime.speech.answer(event)
         elif kind == "inserted":
+            revision, self.inserting = self.inserting, None
+            self.refresh()
+            if revision != self.answer_revision:
+                return
             self.copy_note.setText(
                 "Check the original field before using Copy."
                 if not data.get("ok")

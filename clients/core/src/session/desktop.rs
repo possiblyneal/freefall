@@ -87,11 +87,22 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
+    /// A panel transition changes KWin's scene. Drop the old mappings
+    /// and start the next capture with a new verified baseline. The normal
+    /// privacy and sharing checks apply to that entire capture.
+    pub fn panel_transition(&mut self) {
+        if self.cfg.mode == Mode::Drive {
+            self.discard_frame_context();
+            self.refresh_before_capture = true;
+        }
+    }
+
     /// Capture verifies that its frame still describes this editable field.
     /// The field identity stays local across the panel's activation.
     pub fn editable_field(&mut self) -> Option<String> {
         if self.cfg.mode != Mode::Drive
             || self.capture_revoked()
+            || self.frame_focus.is_empty()
             || self.stopped
             || self.b.capture.privacy_hold().is_some()
             || self.b.capture.focused_password() != Some(false)

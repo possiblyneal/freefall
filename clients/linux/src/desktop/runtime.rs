@@ -25,7 +25,9 @@ pub(super) struct Runtime {
     since: Option<Instant>,
     // Opening the panel to read an answer must not replace the field
     // remembered when the request was made.
+    panel_open: bool,
     panel_field: Option<String>,
+    answer_task: Option<Value>,
     answer_field: Option<String>,
     insert: Option<String>,
     confirmation: Option<String>,
@@ -52,7 +54,9 @@ impl Runtime {
             pending: Vec::new(),
             halted: false,
             since: None,
+            panel_open: false,
             panel_field: None,
+            answer_task: None,
             answer_field: None,
             insert: None,
             confirmation: None,
@@ -304,6 +308,12 @@ impl Runtime {
                     continue;
                 }
                 let deciding = matches!(cmd, Command::Confirm { .. }) && self.confirmation.is_some();
+                if matches!(
+                    cmd,
+                    Command::Prepare | Command::PanelHidden | Command::Key(Shortcut::Open)
+                ) {
+                    frame = Instant::now();
+                }
                 if !self.command(c, &created, cmd, when)? {
                     return Ok(());
                 }
@@ -389,6 +399,7 @@ impl Runtime {
 
     fn clear_insert(&mut self) {
         self.panel_field = None;
+        self.answer_task = None;
         self.answer_field = None;
         self.insert = None;
     }
@@ -442,8 +453,16 @@ impl Runtime {
             Command::Key(Shortcut::Changed) => self.voice.binding_changed(c)?,
             Command::Memory { text } => c.set_memory(&text)?,
             Command::Prepare | Command::Key(Shortcut::Open) => {
-                self.panel_field = c.editable_field();
+                if !self.panel_open {
+                    self.panel_field = c.editable_field();
+                    self.panel_open = c.cfg.mode == Mode::Drive;
+                    c.panel_transition();
+                }
                 emit(json!({"type":"open"}));
+            }
+            Command::PanelHidden => {
+                self.panel_open = false;
+                c.panel_transition();
             }
             _ if self.stopping.load(Ordering::Acquire) > 0 || self.hold.is_some() => {}
             Command::Confirm { id, allow } if c.pending_confirmation_id() == Some(id.as_str()) => {
@@ -455,6 +474,7 @@ impl Runtime {
             Command::Text { text } if !text.trim().is_empty() => {
                 Session::reset_input_interrupt();
                 c.resume_input();
+                self.answer_task = None;
                 self.answer_field = self.panel_field.take();
                 c.send_text(&text)?;
             }
@@ -473,6 +493,10 @@ impl Runtime {
                     return Ok(true);
                 }
                 if c.cfg.mode == Mode::Drive {
+                    if self.panel_open || self.answer_task.is_none() {
+                        emit(json!({"type":"inserted","ok":false}));
+                        return Ok(true);
+                    }
                     c.capture_once()?;
                     self.report_hold(c)?;
                 }
@@ -484,6 +508,7 @@ impl Runtime {
             }
             Command::Ptt { down, pointer } => {
                 if down {
+                    self.answer_task = None;
                     self.answer_field = self.panel_field.take();
                     if self.settings.voice_local && created.voice_local != Some(true) {
                         error("The brain does not keep voice local. Check Settings > Voice.");
@@ -495,6 +520,7 @@ impl Runtime {
             }
             Command::Live { on: false } => self.voice.end_live(c)?,
             Command::Live { on: true } => {
+                self.answer_field = None;
                 if self.voice.request_live(
                     &self.settings,
                     created,
@@ -530,6 +556,19 @@ impl Runtime {
     }
 
     fn brain(&mut self, c: &mut Session, event: BrainEvent, mut raw: Value) -> Result<(), String> {
+        // Only an unambiguous user request owns the field. A queued
+        // request or a different turn cannot borrow an earlier answer.
+        if let BrainEvent::TaskUpdated(task) = &event {
+            if task.state == "active" && task.origin.as_deref() == Some("user") && self.answer_task.is_none() {
+                self.answer_task = Some(task.task_id.clone());
+            } else if task.state == "queued"
+                || (task.state == "active" && self.answer_task.as_ref() != Some(&task.task_id))
+                || (self.answer_task.as_ref() == Some(&task.task_id)
+                    && matches!(task.state.as_str(), "stopped" | "failed"))
+            {
+                self.answer_field = None;
+            }
+        }
         match event {
             BrainEvent::Commands(batch) => {
                 if self.insert.as_deref() == Some("")

@@ -2605,11 +2605,55 @@ fn answer_approval_cannot_follow_a_changed_field_or_stop() {
     h.press.set(1);
     std::thread::sleep(Duration::from_secs(1));
     c.answer_confirmation("insert_1", true).unwrap();
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
     assert_eq!(brain.expect("confirm.reply")["approved"], false);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
     *h.editable.borrow_mut() = original.clone();
     assert!(c.insert_answer("safe", original.clone()).unwrap());
     brain.expect("answer.insert");
     c.user_stop().unwrap();
     assert!(!c.insert_answer("safe", original).unwrap());
     assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn insert_approval_revalidates_the_field_on_a_new_frame() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("before-panel".into());
+    *h.editable.borrow_mut() = Some("original".into());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let field = c.editable_field();
+    c.panel_transition();
+    assert!(c.editable_field().is_none());
+    *h.focus.borrow_mut() = Some("after-return".into());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    assert!(c.insert_answer("safe", field).unwrap());
+    brain.expect("answer.insert");
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id":"ask","cmd_id":"insert_1","summary":"Type","countdown_s":60}),
+    );
+    c.pump(T).unwrap();
+    *h.editable.borrow_mut() = None; // The old scene cannot prove editability during the prompt.
+    h.press.set(1);
+    std::thread::sleep(Duration::from_secs(1));
+    c.answer_confirmation("ask", true).unwrap();
+    assert!(brain.idle());
+    *h.editable.borrow_mut() = Some("original".into());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert_eq!(brain.expect("confirm.reply")["approved"], true);
+    let mut request = cmd("insert_1", "type \"safe\"");
+    request["frame_seq"] = json!(2);
+    request["confirmed"] = json!(true);
+    let result = command(&mut brain, &mut c, json!([request]));
+    assert_eq!(result[0]["ok"], true, "{result:?}");
+    assert!(!h.posted.borrow().is_empty());
 }

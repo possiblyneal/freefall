@@ -388,10 +388,21 @@ def test_resident_session(tmp_path, monkeypatch):
                 await until(lambda: len(view.tasks) == 2 and not view.current)
                 assert len(hub.sessions) == 1
                 assert all(t["state"] == "done" for t in view.tasks.values())
+                # The resting Listening label can map to Ready or Done.
+                # Check the actual event to catch a late insertion error.
+                rested = asyncio.Event()
+                runtime.event.connect(
+                    lambda e: (
+                        rested.set()
+                        if e.get("type") == "computer.label.updated" and e.get("data", {}).get("label") == "Listening"
+                        else None
+                    )
+                )
                 view.show_answer("Fixture answer")
                 view.insert_button.click()
                 await until(lambda: view.copy_note.text() == "Dry run")
-                assert not view.insert_button.isEnabled()
+                await until(rested.is_set)
+                assert view.copy_note.text() == "Dry run" and not view.insert_button.isEnabled()
                 view.stop()
             finally:
                 runtime.shutdown()
@@ -1025,7 +1036,7 @@ def test_final_answer_is_exact_to_copy_and_single_use_to_insert(panel, interrupt
     answer = "  A\nB\u2066  "
     view.receive(dict(type="say", data=dict(text=answer)))
     view.copy()
-    assert clipboard.text() == answer and view.copy_note.text() == "Copied"
+    assert clipboard.text() == answer.strip() and view.copy_note.text() == "Copied"
     view.insert()
     view.insert()
     if interruption == "hold":
@@ -1041,7 +1052,7 @@ def test_final_answer_is_exact_to_copy_and_single_use_to_insert(panel, interrupt
     assert [item for item in sent if item["type"] == "insert"] == (
         [] if interruption else [dict(type="insert", text="A B")]
     )
-    assert clipboard.text() == answer
+    assert clipboard.text() == answer.strip()
     clipboard.clear()
 
 
@@ -1052,6 +1063,7 @@ def test_drive_prepares_before_focus_and_refuses_after_sharing_loss(panel):
     view.p.set("mode", "drive")
     view.receive(dict(type="ready"))
     view.hide()
+    assert sent.pop() == dict(type="panel_hidden")
     view.present()
     assert not view.isVisible() and sent == [dict(type="prepare")]
     view.receive(dict(type="open"))
@@ -1068,8 +1080,57 @@ def test_insert_refusal_keeps_the_answer_available_for_copy(panel):
     view, _ = panel
     view.receive(dict(type="ready"))
     view.show_answer("Original answer")
+    view.insert()
+    QTest.qWait(425)
+    view.receive(dict(type="error", data=dict(code="agent_acting", message="Another agent is acting")))
+    assert view.message.text() == "Another agent is acting"
     view.receive(dict(type="error", data=dict(code="insert", message="Insert did not run")))
     assert "Copy" in view.copy_note.text()
     view.copy()
     assert QApplication.clipboard().text() == "Original answer"
     QApplication.clipboard().clear()
+
+
+def test_reopen_cancels_even_before_the_worker_can_prepare(panel):
+    view, sent = panel
+    view.p.select("ollama")
+    view.p.set("drive_consent", True)
+    view.p.set("mode", "drive")
+    view.receive(dict(type="ready"))
+    view.show_answer("First")
+    view.insert()
+    view.present()
+    QTest.qWait(425)
+    assert sent == [dict(type="panel_hidden"), dict(type="prepare")]
+
+
+def test_live_meter_keeps_the_answer_until_the_next_task(panel):
+    view, sent = panel
+    view.receive(dict(type="ready"))
+    sample = dict(type="microphone", on=True, live=True, level=0.1)
+    view.receive(sample)
+    view.show_answer("First")
+    view.receive(sample)
+    assert view.final_answer == "First"
+    for task, state in [(1, "active"), (2, "queued")]:
+        view.task(dict(task_id=task, state=state, title="Request"))
+    view.show_answer("Answer for one")
+    view.insert()
+    for task, state in [(1, "done"), (2, "active"), (2, "done")]:
+        view.task(dict(task_id=task, state=state, title="Request"))
+    view.insert()
+    assert view.final_answer is None and not sent
+
+
+@pytest.mark.parametrize("result", [dict(type="inserted", ok=True), dict(type="error", data=dict(code="insert"))])
+def test_old_receipt_cannot_label_a_new_answer(panel, result):
+    view, sent = panel
+    view.receive(dict(type="ready"))
+    view.show_answer("First")
+    view.insert()
+    QTest.qWait(425)
+    assert sent[-1]["type"] == "insert"
+    view.show_answer("Second")
+    assert not view.insert_button.isEnabled()
+    view.receive(result)
+    assert view.copy_note.text() == "" and view.insert_button.isEnabled()

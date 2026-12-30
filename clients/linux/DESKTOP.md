@@ -137,7 +137,7 @@ the use case in [PR 2850](https://github.com/walidboulanouar/freefall/pull/2850)
 
 ## Copy or insert an answer
 
-**Copy** puts the complete answer on the clipboard, including line
+**Copy** puts the displayed answer on the clipboard, including line
 breaks. A partial response or an error has no answer actions.
 
 In Drive, focus an editable field before opening the command box. Ask
@@ -171,7 +171,7 @@ voice, the WebSocket, approval enforcement and all automation including
   Drive permission, the optional Private target, speech and shortcut
   preferences and privacy settings. A separate `consent` question checks
   recipients before a session or new Live service is allowed.
-- The command box sends `prepare`, `text`, `ptt`, `live`, `insert` and `cancel`.
+- The command box sends `prepare`, `panel_hidden`, `text`, `ptt`, `live`, `insert` and `cancel`.
   Only the final answer can be inserted. `task.updated`,
   `computer.label.updated`, `say.partial` and `say` update the panel.
 - The non-activating **Freefall Controls** window displays Stop or the

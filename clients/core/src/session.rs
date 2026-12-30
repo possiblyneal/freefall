@@ -321,7 +321,7 @@ pub struct Client<T: Transport> {
     dispatched: std::collections::HashSet<String>,
     pending: Option<Question>,
     approved: Option<Approval>,
-    refresh_after_decision: bool,
+    refresh_before_capture: bool,
     frame_focus: VecDeque<(u32, String)>,
     pending_insert: Option<(String, String)>,
     asked: std::collections::HashSet<String>,
@@ -414,7 +414,7 @@ impl<T: Transport> Client<T> {
             dispatched: Default::default(),
             pending: None,
             approved: None,
-            refresh_after_decision: false,
+            refresh_before_capture: false,
             frame_focus: VecDeque::new(),
             pending_insert: None,
             asked: Default::default(),
@@ -726,9 +726,9 @@ impl<T: Transport> Client<T> {
     }
 
     fn publish_frame(&mut self) -> Result<bool, String> {
-        // Resize damage belongs to the approval overlay, so start a
+        // The command panel and approval overlay can resize. Start a
         // fresh verification interval before publishing any more pixels.
-        if std::mem::take(&mut self.refresh_after_decision) {
+        if std::mem::take(&mut self.refresh_before_capture) {
             self.b.capture.request_fresh_frame();
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -1018,12 +1018,6 @@ impl<T: Transport> Client<T> {
             allow && !self.takeover_pending && !self.stopped && !input_interrupted() && age < CONFIRM_TIMEOUT;
         // Bind an approval to both the window and the command. Never
         // reactivate a window on the user's behalf (upstream #2850).
-        if approved && q.command.as_deref().is_some_and(|id| id.starts_with("insert_")) {
-            let original = self.pending_insert.as_ref().map(|(field, _)| field);
-            approved = original.is_some()
-                && self.b.capture.focused_password() == Some(false)
-                && self.b.capture.editable_focus_identity().ok().flatten().as_ref() == original;
-        }
         if let Some(focus) = &q.focus {
             if self.b.capture.focus_identity().ok().flatten().as_ref() != Some(focus) {
                 return self.lost_confirmation_focus();
@@ -1055,6 +1049,18 @@ impl<T: Transport> Client<T> {
     fn finish_drive_decision(&mut self, sent: bool) -> Result<(), String> {
         self.poll_user()?;
         let Some(q) = &self.pending else { return Ok(()) };
+        // The prompt itself resizes the overlay. Compare the editable
+        // field only after capturing the new scene. The normal Drive
+        // checks still pin focus throughout the decision.
+        if sent && q.command.as_deref().is_some_and(|id| id.starts_with("insert_")) {
+            let original = self.pending_insert.as_ref().map(|(field, _)| field);
+            if original.is_none()
+                || self.b.capture.focused_password() != Some(false)
+                || self.b.capture.editable_focus_identity().ok().flatten().as_ref() != original
+            {
+                return self.lost_confirmation_focus();
+            }
+        }
         if sent
             && let (Some(command), Some(focus)) = (&q.command, &q.focus)
             && self.b.capture.frame_focus_identity() == q.focus
@@ -1136,7 +1142,7 @@ impl<T: Transport> Client<T> {
                                 .as_ref()
                                 .is_some_and(|id| !id.is_empty() && !self.dispatched.contains(id)))
                     {
-                        self.refresh_after_decision |= focus.is_some();
+                        self.refresh_before_capture |= focus.is_some();
                         self.pending = Some(Question {
                             id: r.confirm_id.clone(),
                             start: Instant::now(),
