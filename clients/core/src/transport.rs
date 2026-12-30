@@ -1,14 +1,13 @@
 //! The WebSocket to the brain, and an in-memory pair for tests.
 //!
-//! The skeleton speaks plain `ws://` to a brain on this machine only
-//! (127.0.0.1, ::1 or localhost). A remote brain over `wss://` is a later,
-//! opt-in step.
+//! Only the Linux desktop can opt into remote connections over TLS.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
+use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 use crate::protocol::SESSION_PATH;
@@ -85,6 +84,48 @@ fn connect_loopback(addrs: &[SocketAddr], timeout: Duration) -> Result<(TcpStrea
     if !addrs.iter().all(|a| a.ip().is_loopback()) {
         return Err("the brain must be on this machine (loopback)".into());
     }
+    connect_addrs(addrs, timeout)
+}
+
+#[cfg(target_os = "linux")]
+pub fn validate_desktop_url(url: &str) -> Result<(), String> {
+    if url.starts_with("wss://") {
+        remote_endpoint(url).map(|_| ())
+    } else {
+        loopback_addrs(url).map(|_| ())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remote_endpoint(url: &str) -> Result<(&str, u16), String> {
+    let authority = url
+        .strip_prefix("wss://")
+        .and_then(|s| s.strip_suffix(SESSION_PATH))
+        .ok_or("Use wss://host/v1/session for a remote brain")?;
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) if port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse::<u16>().unwrap_or(0))
+        }
+        Some(_) => return Err("Invalid brain port".into()),
+        None => (authority, 443),
+    };
+    if port == 0
+        || host.len() > 253
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || (host.bytes().all(|b| b.is_ascii_digit() || b == b'.') && host.parse::<std::net::Ipv4Addr>().is_err())
+    {
+        return Err("Invalid brain host or port".into());
+    }
+    Ok((host, port))
+}
+
+fn connect_addrs(addrs: &[SocketAddr], timeout: Duration) -> Result<(TcpStream, SocketAddr), String> {
     let deadline = deadline_after(timeout);
     let mut last_err = None;
     for (i, addr) in addrs.iter().enumerate() {
@@ -280,7 +321,7 @@ impl Drop for Pipe {
 }
 
 pub struct WsTransport {
-    ws: WebSocket<Pipe>,
+    ws: WebSocket<MaybeTlsStream<Pipe>>,
     close_reason: Option<String>,
 }
 
@@ -289,6 +330,15 @@ pub struct WsTransport {
 /// a slow planner turn, short enough that a wedged brain does not hang the
 /// client forever with nothing on screen and no way out but Ctrl-C.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn pipe_mut(stream: &mut MaybeTlsStream<Pipe>) -> &mut Pipe {
+    match stream {
+        MaybeTlsStream::Plain(pipe) => pipe,
+        #[cfg(target_os = "linux")]
+        MaybeTlsStream::Rustls(tls) => &mut tls.sock,
+        _ => unreachable!("only plain and rustls streams are constructed"),
+    }
+}
 
 impl WsTransport {
     pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
@@ -299,6 +349,29 @@ impl WsTransport {
     pub fn connect_with(url: &str, timeout: Duration, write_timeout: Duration) -> Result<Self, String> {
         let addrs = loopback_addrs(url)?;
         let (stream, addr) = connect_loopback(&addrs, timeout)?;
+        Self::handshake(url, stream, addr, timeout, write_timeout)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn connect_desktop(url: &str, timeout: Duration, write_timeout: Duration) -> Result<Self, String> {
+        if !url.starts_with("wss://") {
+            return Self::connect_with(url, timeout, write_timeout);
+        }
+        let addrs: Vec<_> = remote_endpoint(url)?
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())?
+            .collect();
+        let (stream, addr) = connect_addrs(&addrs, timeout)?;
+        Self::handshake(url, stream, addr, timeout, write_timeout)
+    }
+
+    fn handshake(
+        url: &str,
+        stream: TcpStream,
+        addr: SocketAddr,
+        timeout: Duration,
+        write_timeout: Duration,
+    ) -> Result<Self, String> {
         stream.set_nodelay(true).ok();
         // Writes stay blocking writes on the socket, bounded by SO_SNDTIMEO; a
         // write that times out ends the session (see `send_error`). Reads never
@@ -308,8 +381,12 @@ impl WsTransport {
             .map_err(|e| e.to_string())?;
         let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
-        let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| handshake_error(addr, e))?;
-        ws.get_mut().block_until = None;
+        #[cfg(target_os = "linux")]
+        let result = tungstenite::client_tls(url, pipe);
+        #[cfg(not(target_os = "linux"))]
+        let result = tungstenite::client::client(url, MaybeTlsStream::Plain(pipe));
+        let (mut ws, _resp) = result.map_err(|e| handshake_error(addr, e))?;
+        pipe_mut(ws.get_mut()).block_until = None;
         Ok(WsTransport { ws, close_reason: None })
     }
 }
@@ -327,8 +404,8 @@ fn send_error(e: tungstenite::Error) -> String {
 
 #[cfg(test)]
 impl WsTransport {
-    fn socket_read_timeout(&self) -> Option<Duration> {
-        self.ws.get_ref().tcp.read_timeout().unwrap()
+    fn socket_read_timeout(&mut self) -> Option<Duration> {
+        pipe_mut(self.ws.get_mut()).tcp.read_timeout().unwrap()
     }
 }
 
@@ -359,7 +436,7 @@ impl Transport for WsTransport {
                     if left.is_zero() {
                         return Ok(None);
                     }
-                    self.ws.get_mut().wait(left);
+                    pipe_mut(self.ws.get_mut()).wait(left);
                     continue;
                 }
                 Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
@@ -406,6 +483,25 @@ impl Transport for MemTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_requires_tls_and_a_valid_authority_off_machine() {
+        assert_eq!(
+            remote_endpoint("wss://brain.example/v1/session").unwrap(),
+            ("brain.example", 443)
+        );
+        for url in [
+            "ws://192.0.2.1:8765/v1/session",
+            "wss://bad@host/v1/session",
+            "wss://bad#host/v1/session",
+            "wss://bad:0/v1/session",
+            "wss://127.1/v1/session",
+            "wss://brain/v1/session?x",
+        ] {
+            assert!(validate_desktop_url(url).is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn only_loopback_brains() {

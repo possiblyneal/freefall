@@ -273,7 +273,7 @@ class Panel(QWidget):
         enabled = self.connected and not self.held
         # A pending Stop resets both checkboxes before the worker can
         # confirm a new recording. Keep the toggles in sync with it.
-        can_record = enabled and not self.pending_stops
+        can_record = enabled and not self.pending_stops and not (p.remote and p.voice_local)
         self.live.setEnabled(can_record and not (p.voice_local or self.local_voice))
         self.mic.setEnabled(can_record)
         self.insert_button.setEnabled(
@@ -294,7 +294,7 @@ class Panel(QWidget):
             )
             b.setChecked(mode == p["mode"])
         vendor = p["provider"]
-        demo = vendor == "fake"
+        demo = vendor == "fake" and not p.remote
         self.note.setText(
             "The Demo model always runs as a dry run (or Guide): it plans and clicks nothing."
             if demo and p["mode"] != "guide"

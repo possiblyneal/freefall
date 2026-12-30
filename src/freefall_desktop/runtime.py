@@ -10,7 +10,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal, QThread
 from PySide6.QtWidgets import QApplication, QInputDialog
 
-from .config import KEYS, clean_env
+from .config import KEYS, clean_env, remote_url
 
 
 def drive_output(screens):
@@ -62,9 +62,13 @@ def environment(values):
 
 
 def endpoint(url, auto):
+    if remote_url(url):
+        if auto:
+            raise ValueError("Turn off automatic startup before using a remote brain.")
+        return None
     match = re.fullmatch(r"ws://(?:localhost|127\.0\.0\.1):(\d{1,5})/v1/session", url)
     if not match or not 1 <= int(match[1]) <= 65535:
-        raise ValueError("Use a local brain URL such as ws://127.0.0.1:8765/v1/session.")
+        raise ValueError("Use ws://127.0.0.1:8765/v1/session or wss://host/v1/session with automatic startup off.")
     port = int(match[1])
     if not auto:
         return port
@@ -111,7 +115,7 @@ class Runtime(QObject):
             if generation == self.generation:
                 self.fail(str(e))
             return
-        self.url = f"ws://127.0.0.1:{self.port}/v1/session"
+        self.url = p["brain"] if self.port is None else f"ws://127.0.0.1:{self.port}/v1/session"
         self.owner = {}
         if not p["auto"]:
             self.run_client()

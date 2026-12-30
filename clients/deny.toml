@@ -34,6 +34,13 @@ allow = [
 ]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 
+# ISC is a permissive license used by the desktop TLS stack.
+exceptions = [
+  { crate = "ring", allow = ["ISC"] },
+  { crate = "untrusted", allow = ["ISC"] },
+  { crate = "rustls-webpki", allow = ["ISC"] },
+]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
