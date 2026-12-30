@@ -529,7 +529,7 @@ def test_login_page_is_only_openais_https_origin():
         assert login_page(bad) is None
 
 
-@pytest.mark.parametrize("choice", ["navigate", "edit", "refresh"])
+@pytest.mark.parametrize("choice", ["navigate", "edit", "refresh", "undo"])
 def test_account_verification_follows_choices_not_page_redraws(prefs, monkeypatch, choice):
     from PySide6.QtTest import QTest
     from freefall_desktop import settings
@@ -539,15 +539,20 @@ def test_account_verification_follows_choices_not_page_redraws(prefs, monkeypatc
     monkeypatch.setattr(settings.Job, "start", lambda job: pending.append(job))
     monkeypatch.setattr(settings.accounts, "detect", lambda **kw: {"codex": settings.accounts.SIGNED_IN})
     prefs.accounts = {"codex": settings.accounts.MISSING}
-    prefs.select("chatgpt" if choice == "refresh" else "ollama")
+    prefs.select("chatgpt" if choice in ("refresh", "undo") else "ollama")
     changes = []
     view = Settings(prefs, lambda: changes.append(prefs["provider"]), lambda: None)
     view.open_page("Models")
-    assert view.plan.isEnabled() == (choice == "refresh")
-    view.check_accounts(signed_in=choice != "refresh")
+    assert view.plan.isEnabled() == (choice in ("refresh", "undo"))
+    view.check_accounts(signed_in=choice not in ("refresh", "undo"))
     if choice == "edit":
         view.model_edit.selectAll()
         QTest.keyClicks(view.model_edit, "custom")
+    elif choice == "undo":
+        from PySide6.QtCore import Qt
+
+        QTest.keyClicks(view.model_edit, "x")
+        QTest.keyClick(view.model_edit, Qt.Key_Backspace)
     else:
         view.open_page("About")
         view.open_page("Models")

@@ -154,7 +154,7 @@ class Settings(QWidget):
         self.sidebar.currentTextChanged.connect(self.render)
         self.login = self.login_url = None
         self.login_note = ""
-        self.account_request = self.selection = self.login_selection = 0
+        self.account_request = self.selection = self.login_selection = self.committed = 0
         self.download = None
         self.model_error = ""
         self.wallet_busy = False
@@ -348,6 +348,7 @@ class Settings(QWidget):
         self.changed()
 
     def selection_changed(self):
+        self.committed += 1
         self.selection += 1
         self.refresh_selection()
 
@@ -445,6 +446,7 @@ class Settings(QWidget):
         self.account_request += 1
         request = self.account_request
         selection = self.login_selection if self.login else self.selection
+        committed = self.committed
         self.login_note = note
         self.refresh_accounts()
 
@@ -467,7 +469,7 @@ class Settings(QWidget):
                 and not note
                 and self.p["auto"]
                 and self.p["provider"] == "chatgpt"
-                and selection == self.selection
+                and committed == self.committed
             ):
                 # A different account can return exactly the same status.
                 self.changed()
