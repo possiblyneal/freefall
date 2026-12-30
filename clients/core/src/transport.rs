@@ -125,6 +125,20 @@ fn remote_endpoint(url: &str) -> Result<(&str, u16), String> {
     Ok((host, port))
 }
 
+#[cfg(target_os = "linux")]
+fn resolve_remote(address: impl ToSocketAddrs + Send + 'static, deadline: Instant) -> Result<Vec<SocketAddr>, String> {
+    // The system resolver has no per-call timeout. A late answer is discarded.
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(address.to_socket_addrs().map(|it| it.collect()));
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| "Brain address lookup timed out".to_string())?
+        .map_err(|e| e.to_string())
+}
+
 fn connect_addrs(addrs: &[SocketAddr], timeout: Duration) -> Result<(TcpStream, SocketAddr), String> {
     let deadline = deadline_after(timeout);
     let mut last_err = None;
@@ -357,12 +371,17 @@ impl WsTransport {
         if !url.starts_with("wss://") {
             return Self::connect_with(url, timeout, write_timeout);
         }
-        let addrs: Vec<_> = remote_endpoint(url)?
-            .to_socket_addrs()
-            .map_err(|e| e.to_string())?
-            .collect();
-        let (stream, addr) = connect_addrs(&addrs, timeout)?;
-        Self::handshake(url, stream, addr, timeout, write_timeout)
+        let (host, port) = remote_endpoint(url)?;
+        let deadline = deadline_after(timeout);
+        let addrs = resolve_remote((host.to_owned(), port), deadline)?;
+        let (stream, addr) = connect_addrs(&addrs, deadline.saturating_duration_since(Instant::now()))?;
+        Self::handshake(
+            url,
+            stream,
+            addr,
+            deadline.saturating_duration_since(Instant::now()),
+            write_timeout,
+        )
     }
 
     fn handshake(
@@ -483,6 +502,43 @@ impl Transport for MemTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_resolution_obeys_the_connection_deadline() {
+        struct Slow;
+        impl ToSocketAddrs for Slow {
+            type Iter = std::iter::Empty<SocketAddr>;
+            fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
+                std::thread::sleep(Duration::from_secs(2));
+                Ok(std::iter::empty())
+            }
+        }
+        let start = Instant::now();
+        assert!(
+            resolve_remote(Slow, deadline_after(Duration::from_millis(50)))
+                .unwrap_err()
+                .contains("timed out")
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_handshake_times_out_on_a_silent_peer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("wss://{}/v1/session", listener.local_addr().unwrap());
+        // TCP queues the connection even though the application stays silent.
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let err = WsTransport::connect_desktop(&url, Duration::from_millis(500), Duration::from_secs(1))
+            .err()
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3), "{err}");
+        assert!(err.contains("timed out") || err.contains("interrupted"), "{err}");
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.read_exact(&mut [0; 1]).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
