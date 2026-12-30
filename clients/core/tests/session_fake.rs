@@ -2139,6 +2139,35 @@ fn drive_approval_needs_the_same_focus_and_a_fresh_physical_decision() {
 }
 
 #[test]
+fn focus_loss_at_drive_delivery_invalidates_the_frame_even_after_focus_returns() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id":"ok","cmd_id":"one","summary":"Send","countdown_s":10}),
+    );
+    c.pump(T).unwrap();
+    h.press.set(1);
+    std::thread::sleep(Duration::from_secs(1));
+    c.answer_confirmation("ok", true).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], true);
+
+    // Dispatch observes the change before the next capture tick.
+    *h.focus.borrow_mut() = Some("B".into());
+    let click = |id, seq| json!([{"cmd_id":id,"line":"click 15 15","mode":"drive","frame_seq":seq}]);
+    assert_eq!(command(&mut brain, &mut c, click("one", 1))[0]["ok"], false);
+    *h.focus.borrow_mut() = Some("A".into());
+    assert_eq!(command(&mut brain, &mut c, click("next", 1))[0]["ok"], false);
+    assert!(h.posted.borrow().is_empty());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    assert_eq!(command(&mut brain, &mut c, click("fresh", 2))[0]["ok"], true);
+}
+
+#[test]
 fn drive_takeover_while_planning_blocks_delayed_work_and_disconnect_releases() {
     let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
     c.enable_interactive_confirmations();

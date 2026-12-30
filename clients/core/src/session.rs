@@ -627,10 +627,15 @@ impl<T: Transport> Client<T> {
         self.last_table_context = None;
     }
 
-    fn lost_confirmation_focus(&mut self) -> Result<(), String> {
+    fn invalidate_input_target(&mut self) {
         self.release_input();
         self.discard_frame_context();
         self.b.capture.request_fresh_frame();
+        self.approved = None;
+    }
+
+    fn lost_confirmation_focus(&mut self) -> Result<(), String> {
+        self.invalidate_input_target();
         self.cancel_confirmation()
     }
 
@@ -1142,8 +1147,9 @@ impl<T: Transport> Client<T> {
             }
             let result = self.execute(&c);
             if !result.ok && self.interactive && self.cfg.mode == Mode::Drive {
-                self.release_input();
-                self.approved = None;
+                // Dispatch or a per-event guard may see lost focus first.
+                // Never let another queued action reuse that frame.
+                self.invalidate_input_target();
             }
             if self.previews_enabled() {
                 self.previews.push((result.ok, lines::preview(parsed)));
