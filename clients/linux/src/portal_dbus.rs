@@ -225,6 +225,7 @@ impl Portal {
                 conn: self.conn.clone(),
                 handle: session,
                 stream,
+                #[cfg(feature = "pipewire")]
                 others: streams,
                 fd: Some(fd),
             },
@@ -439,6 +440,7 @@ pub struct PortalSession {
     conn: Connection,
     handle: OwnedObjectPath,
     pub stream: Stream,
+    #[cfg(feature = "pipewire")]
     others: Vec<Stream>,
     /// The PipeWire remote; taken by the frame source.
     pub fd: Option<OwnedFd>,
@@ -2032,6 +2034,7 @@ mod drive_tests {
                 source_type: Some(portal::SOURCE_MONITOR),
                 ..Default::default()
             },
+            #[cfg(feature = "pipewire")]
             others: Vec::new(),
             fd: None,
         };
