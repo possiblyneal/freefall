@@ -2057,7 +2057,9 @@ impl<T: Transport> Client<T> {
             frontmost_app: app.or_else(|| privacy::frontmost_for_wire(frontmost, &self.cfg.scope)),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
-            ax_focus: if self.frames_held.is_some() {
+            // Private identity heartbeats also update the server's focus
+            // timestamp. Only a settled AX reread may restore focus after a command.
+            ax_focus: if self.frames_held.is_some() || (self.private_program.is_some() && !self.focus_settled) {
                 None
             } else {
                 self.reported_focus.clone()

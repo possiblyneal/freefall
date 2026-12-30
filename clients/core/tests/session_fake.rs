@@ -2694,6 +2694,12 @@ fn private_executable_is_rechecked_before_history_replay() {
         name: "mail".into(),
     };
     let mut c = Client::new(cfg, t, b);
+    brain.say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
+    c.start(T).unwrap();
+    brain.expect("session.create");
+    let mut field = button("Submit", [10, 10, 60, 20], true);
+    field.focused = true;
+    *h.tree.borrow_mut() = vec![field];
     assert!(c.capture_once().unwrap());
     while !brain.idle() {}
     c.replay("summary").unwrap();
@@ -2701,6 +2707,24 @@ fn private_executable_is_rechecked_before_history_replay() {
     assert_eq!(state["private_executable"], "kate");
     assert_eq!(state["frontmost_app"], Value::Null);
     assert!(!state.to_string().contains("/usr/bin"));
+    brain.expect("input.text.append");
+    assert_eq!(state["ax_focus"]["title"], "Submit");
+    // An identity refresh must not promote an unsettled AX sample to
+    // fresh focus just because the server receives it later.
+    let cmds = json!([{"cmd_id":"c_1", "line":"click 10 10", "frame_seq":1, "mode":"dry-run"}]);
+    assert_eq!(command(&mut brain, &mut c, cmds)[0]["ok"], true);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    std::thread::sleep(freefall_client_core::session::FOCUS_SETTLE);
+    c.replay("summary").unwrap();
+    let state = brain.expect("client.state");
+    assert_eq!(state["private_executable"], "kate");
+    assert!(state["ax_focus"].is_null(), "{state}");
+    brain.expect("input.text.append");
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    c.replay("summary").unwrap();
+    assert_eq!(brain.expect("client.state")["ax_focus"]["after_cmd"], "c_1");
     brain.expect("input.text.append");
     // A different executable, even with the same filename, is not this app.
     path.set("/opt/other/kate");
