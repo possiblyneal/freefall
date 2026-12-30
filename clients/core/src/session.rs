@@ -321,8 +321,9 @@ pub struct Client<T: Transport> {
     dispatched: std::collections::HashSet<String>,
     pending: Option<Question>,
     approved: Option<Approval>,
-    refresh_after_decision: bool,
+    refresh_before_capture: bool,
     frame_focus: VecDeque<(u32, String)>,
+    pending_insert: Option<(String, String)>,
     asked: std::collections::HashSet<String>,
     pub cfg: ClientConfig,
     t: T,
@@ -395,6 +396,8 @@ pub struct Client<T: Transport> {
     frames_held: Option<(String, f64)>,
 }
 
+const PANEL_VISIBLE: &str = "Waiting for the command panel to close";
+
 /// `frames_held` while the Private-mode target has no window on screen. X11
 /// and Windows list a minimized window and one on another desktop alike.
 pub const WINDOW_AWAY: &str = "the window is minimized or on another desktop";
@@ -413,8 +416,9 @@ impl<T: Transport> Client<T> {
             dispatched: Default::default(),
             pending: None,
             approved: None,
-            refresh_after_decision: false,
+            refresh_before_capture: false,
             frame_focus: VecDeque::new(),
+            pending_insert: None,
             asked: Default::default(),
             cfg,
             t,
@@ -724,9 +728,9 @@ impl<T: Transport> Client<T> {
     }
 
     fn publish_frame(&mut self) -> Result<bool, String> {
-        // Resize damage belongs to the approval overlay, so start a
+        // The command panel and approval overlay can resize. Start a
         // fresh verification interval before publishing any more pixels.
-        if std::mem::take(&mut self.refresh_after_decision) {
+        if std::mem::take(&mut self.refresh_before_capture) {
             self.b.capture.request_fresh_frame();
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -979,8 +983,13 @@ impl<T: Transport> Client<T> {
         self.pending.as_ref().map(|q| q.id.as_str())
     }
 
+    /// A capture fault must interrupt work. A local panel transition
+    /// only asks the brain to wait for the next verified frame.
     pub fn capture_hold(&self) -> Option<&str> {
-        self.frames_held.as_ref().map(|(reason, _)| reason.as_str())
+        self.frames_held
+            .as_ref()
+            .map(|(reason, _)| reason.as_str())
+            .filter(|why| *why != PANEL_VISIBLE)
     }
 
     pub fn enable_interactive_confirmations(&mut self) {
@@ -990,6 +999,7 @@ impl<T: Transport> Client<T> {
     pub fn cancel_confirmation(&mut self) -> Result<(), String> {
         self.approved = None;
         if let Some(Question { id: confirm_id, .. }) = self.pending.take() {
+            self.pending_insert = None;
             self.send(
                 ev::CONFIRM_REPLY,
                 &ConfirmReply {
@@ -1024,6 +1034,9 @@ impl<T: Transport> Client<T> {
                 && q.start.elapsed() < CONFIRM_TIMEOUT
                 && !input_interrupted();
         }
+        if !approved {
+            self.pending_insert = None;
+        }
         if approved && self.cfg.mode == Mode::Drive {
             // Let the overlay resize. The next capture tick publishes
             // the pixels the brain needs for its stale-target check.
@@ -1043,6 +1056,18 @@ impl<T: Transport> Client<T> {
     fn finish_drive_decision(&mut self, sent: bool) -> Result<(), String> {
         self.poll_user()?;
         let Some(q) = &self.pending else { return Ok(()) };
+        // The prompt itself resizes the overlay. Compare the editable
+        // field only after capturing the new scene. The normal Drive
+        // checks still pin focus throughout the decision.
+        if sent && q.command.as_deref().is_some_and(|id| id.starts_with("insert_")) {
+            let original = self.pending_insert.as_ref().map(|(field, _)| field);
+            if original.is_none()
+                || self.b.capture.focused_password() != Some(false)
+                || self.b.capture.editable_focus_identity().ok().flatten().as_ref() != original
+            {
+                return self.lost_confirmation_focus();
+            }
+        }
         if sent
             && let (Some(command), Some(focus)) = (&q.command, &q.focus)
             && self.b.capture.frame_focus_identity() == q.focus
@@ -1077,6 +1102,7 @@ impl<T: Transport> Client<T> {
                     // nothing stays held; the brain forgets its holds here too.
                     self.takeover_pending = false;
                     self.approved = None;
+                    self.pending_insert = None;
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
@@ -1088,6 +1114,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => {
+                self.pending_insert = None;
                 self.release_input();
                 self.queue.clear();
                 self.wake = None;
@@ -1122,7 +1149,7 @@ impl<T: Transport> Client<T> {
                                 .as_ref()
                                 .is_some_and(|id| !id.is_empty() && !self.dispatched.contains(id)))
                     {
-                        self.refresh_after_decision |= focus.is_some();
+                        self.refresh_before_capture |= focus.is_some();
                         self.pending = Some(Question {
                             id: r.confirm_id.clone(),
                             start: Instant::now(),
@@ -1328,6 +1355,9 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        if c.cmd_id.starts_with("insert_") {
+            self.pending_insert = None;
+        }
         self.last_ran = Some(c.cmd_id.clone());
         self.last_ran_at = Some(Instant::now());
         self.focus_settled = false;
@@ -1412,6 +1442,22 @@ impl<T: Transport> Client<T> {
                 {
                     return Err("off_target_window".into());
                 }
+            }
+        }
+        // An insertion is a one-shot capability. A later command cannot
+        // reuse it, even under a new id or after an approval.
+        if self.cfg.mode == Mode::Drive
+            && (self.pending_insert.is_some() || c.cmd_id.starts_with("insert_"))
+            && !matches!(&line, Line::Release { key } if key == "all")
+        {
+            let Some((original, answer)) = self.pending_insert.take() else {
+                return Err("stale_target".into());
+            };
+            if !c.cmd_id.starts_with("insert_")
+                || !matches!(&line, Line::Type {text} if *text == answer)
+                || self.editable_field().as_ref() != Some(&original)
+            {
+                return Err("stale_target".into());
             }
         }
         if self.linux_background() && matches!(&line,Line::Press{keys} if keys==&["ctrl","a"] || keys==&["control","a"])
@@ -1835,6 +1881,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn interrupt(&mut self, scope: NackScope) -> Result<(), String> {
+        self.pending_insert = None;
         if self.interactive && matches!(scope, NackScope::Escape) {
             // A command already on the wire may arrive after the user
             // resumes. Only frames from after this stop may authorize it.

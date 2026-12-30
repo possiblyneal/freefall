@@ -139,6 +139,34 @@ and [PR 3214](https://github.com/walidboulanouar/freefall/pull/3214).
 The existing resident worker already stays connected between requests,
 the use case in [PR 2850](https://github.com/walidboulanouar/freefall/pull/2850).
 
+## Copy or insert an answer
+
+**Copy** puts the displayed answer on the clipboard, including line
+breaks. A partial response or an error has no answer actions.
+
+In Drive, focus an editable field before opening the command box. Ask
+for the answer. Reopen the panel and choose **Insert**. Freefall hides
+the panel and checks whether focus has returned to the original
+field. It sends one line through the normal safety and approval checks.
+It never activates another window or changes mode to type. If the field cannot
+be verified, use **Copy** and paste manually. An uncertain result can
+mean input already arrived. Check the field before pasting.
+
+Dry-run simulates insertion. Guide and Background offer Copy only.
+The worker remembers the field locally. If the panel was already
+open when Drive connected, close it and focus the field before
+starting a request. Drive pauses screen updates for the open command
+box. Submitting text, releasing Talk or starting Live closes it so
+Drive can check the screen again. A sharing hold, Stop or
+disconnect cancels pending insertion. Reopening the panel during the
+delay cancels it too.
+
+The delay and cancellation checks adapt [PR 868](https://github.com/walidboulanouar/freefall/pull/868).
+The tests cover held frames, moved focus and stale targets from
+[PR 1231](https://github.com/walidboulanouar/freefall/pull/1231),
+[PR 2832](https://github.com/walidboulanouar/freefall/pull/2832)
+and [PR 2621](https://github.com/walidboulanouar/freefall/pull/2621).
+
 ## Session boundary
 
 Qt owns one local brain when automatic startup is on. It starts the
@@ -151,7 +179,7 @@ voice, the WebSocket, approval enforcement and all automation including
   Drive permission, the optional Private target, speech and shortcut
   preferences and privacy settings. A separate `consent` question checks
   recipients before a session or new Live service is allowed.
-- The command box sends `text`, `ptt`, `live`, `insert` and `cancel`.
+- The command box sends `prepare`, `panel_hidden`, `text`, `ptt`, `live`, `insert` and `cancel`.
   Only the final answer can be inserted. `task.updated`,
   `computer.label.updated`, `say.partial` and `say` update the panel.
 - The non-activating **Freefall Controls** window displays Stop or the

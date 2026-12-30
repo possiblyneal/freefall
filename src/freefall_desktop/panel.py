@@ -2,7 +2,7 @@
 
 from math import exp
 from time import time
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QMimeData, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QWidget,
@@ -32,6 +32,9 @@ except ModuleNotFoundError as exc:
     if exc.name not in ("freefall.desktop", "freefall.desktop.controls"):
         raise
     ConfirmPill = StopButton = None
+
+
+STATUSES = ("Thinking", "Working", "Waiting", "Paused", "Done", "Error", "Ready", "Listening")
 
 
 class Activity(QWidget):
@@ -90,6 +93,10 @@ class Activity(QWidget):
     def change(self, status, drive, companion):
         self.buddy.change(status)
         self.buddy.setVisible(companion)
+        # A resize changes KWin's scene and invalidates the field being
+        # verified. Reserve room for routine labels in the current font.
+        metrics = self.status.fontMetrics()
+        self.status.setMinimumWidth(max(map(metrics.horizontalAdvance, STATUSES)) + 2)
         self.status.setText(status)
         self.setVisible(
             drive
@@ -122,6 +129,10 @@ class Panel(QWidget):
         self.pending = []
         self.tasks = {}
         self.session = 0
+        self.final_answer = None
+        self.answer_revision = 0
+        self.inserting = None
+        self.insert_used = False
         self.connection = 0
         self.reconnecting = False
         self.current = None
@@ -191,12 +202,16 @@ class Panel(QWidget):
         self.text = label()
         self.text.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         card.addWidget(self.text)
+        self.copy_button = button("Copy", self.copy, "edit-copy")
         self.insert_button = button("Insert", self.insert)
+        self.insert_button.setToolTip(
+            "Return to the original field to insert one line. Freefall checks the field again."
+        )
         self.copy_note = label()
         self.report_button = button("Copy a report", self.report)
         card.addWidget(
             row(
-                button("Copy", self.copy, "edit-copy"),
+                self.copy_button,
                 self.insert_button,
                 self.report_button,
                 self.copy_note,
@@ -261,7 +276,14 @@ class Panel(QWidget):
         can_record = enabled and not self.pending_stops
         self.live.setEnabled(can_record and not (p.voice_local or self.local_voice))
         self.mic.setEnabled(can_record)
-        self.insert_button.setEnabled(enabled and p.mode != "guide")
+        self.insert_button.setEnabled(
+            enabled
+            and not self.pending_stops
+            and not self.current
+            and self.inserting is None
+            and not self.insert_used
+            and p.mode in ("dry-run", "drive")
+        )
         self.ask.setEnabled(not self.pending and not self.held)
         for mode, b in zip(MODES, self.mode_box.group.buttons()):
             b.setEnabled(mode != "drive" or (p["drive_consent"] and ConfirmPill is not None))
@@ -312,7 +334,17 @@ class Panel(QWidget):
             self.p.set("mode", mode)
             self.changed()
 
-    def present(self):
+    def hideEvent(self, event):
+        if self.connected and self.p.mode == "drive":
+            self.runtime.send("panel_hidden")
+        super().hideEvent(event)
+
+    def present(self, *, prepared=False):
+        if self.insert_used and self.inserting is None:
+            self.answer_revision += 1
+        if self.connected and self.p.mode == "drive" and not self.isVisible() and not prepared and not self.held:
+            if self.runtime.send("prepare"):
+                return
         self.setMaximumHeight(max(1, self.screen().availableGeometry().height() - 48))
         self.show()
         self.raise_()
@@ -330,12 +362,17 @@ class Panel(QWidget):
             super().keyPressEvent(event)
 
     def copy(self):
-        self.copy_text(self.text.text())
+        if self.final_answer is not None:
+            self.copy_text(self.final_answer)
 
     def copy_text(self, text):
         clipboard = QApplication.clipboard()
-        clipboard.setText(text)
-        self.copy_note.setText("Copied" if clipboard.ownsClipboard() else "Could not copy")
+        data = QMimeData()
+        data.setText(text)
+        clipboard.setMimeData(data)
+        self.copy_note.setText(
+            "Copied" if clipboard.ownsClipboard() or clipboard.mimeData() is data else "Could not copy"
+        )
 
     def report(self):
         # Allowlist only app-controlled facts. Exclude URLs, user-defined
@@ -361,22 +398,44 @@ class Panel(QWidget):
         if not self.connected:
             self.copy_note.setText("Not connected to the brain.")
             return
-        text = insert_text(self.text.text())[:MAX_TYPE_CHARS]
+        if (
+            not self.final_answer
+            or self.inserting is not None
+            or self.insert_used
+            or self.current
+            or self.pending_stops
+            or self.held
+            or self.p.mode not in ("dry-run", "drive")
+        ):
+            return
+        text = insert_text(self.final_answer)[:MAX_TYPE_CHARS]
         if not text:
             self.copy_note.setText("Nothing to insert")
             return
         self.hide()
+        self.insert_used = True
+        self.insert_button.setEnabled(False)
+        revision = self.answer_revision
         generation = self.session
 
         def send():
-            if generation == self.session and self.connected and not self.held and not self.isVisible():
-                self.runtime.send("insert", text=text)
-                self.copy_note.setText("Inserting")
+            if generation != self.session or revision != self.answer_revision:
+                return
+            if self.connected and not self.held and not self.isVisible() and self.p.mode in ("dry-run", "drive"):
+                if self.runtime.send("insert", text=text):
+                    self.inserting = revision
+                    self.copy_note.setText("Inserting")
+                else:
+                    self.copy_note.setText("Could not insert")
 
         QTimer.singleShot(350, send)
 
     def talk(self):
         self.runtime.speech.stop()
+        if self.mic.isChecked():
+            self.clear_answer()
+        elif self.p.mode == "drive":
+            self.hide()
         self.runtime.send("ptt", down=self.mic.isChecked())
 
     def microphone(self, on, live=False, level=0):
@@ -445,6 +504,7 @@ class Panel(QWidget):
                 self.retry()
 
     def submitted(self):
+        self.clear_answer()
         if self.pending_stops:
             self.text_after_stop = True
         else:
@@ -474,7 +534,8 @@ class Panel(QWidget):
         if self.consent:
             self.consent.reject()
         self.session += 1
-        self.answer.hide()
+        self.inserting = None
+        self.clear_answer()
         if not self.connected:
             self.held = False
         self.pending.clear()
@@ -506,12 +567,23 @@ class Panel(QWidget):
                 2000, lambda: self.state("Ready") if self.last_status == sequence and self.connected else None
             )
 
+    def clear_answer(self):
+        self.answer_revision += 1
+        self.final_answer = None
+        self.answer.hide()
+
     def show_answer(self, text, problem=False, partial=False):
+        self.clear_answer()
         if text.strip():
             self.text.setText(text.strip())
             self.copy_note.clear()
             self.answer.setTitle("What happened" if problem else "Answer")
-            self.insert_button.setVisible(not problem and not partial and self.p.mode != "guide")
+            if not problem and not partial:
+                self.final_answer = text.strip()
+                self.insert_used = False
+            self.copy_button.setVisible(self.final_answer is not None)
+            self.insert_button.setVisible(self.final_answer is not None and self.p.mode in ("dry-run", "drive"))
+            self.refresh()
             self.report_button.setVisible(problem)
             self.answer.show()
             self.scroll.verticalScrollBar().setValue(0)
@@ -560,6 +632,8 @@ class Panel(QWidget):
         if t["state"] in ("done", "stopped"):
             t.setdefault("end", time())
         if t["state"] == "active":
+            if self.current is not t:
+                self.clear_answer()
             if data.get("origin") == "user" and not t.get("remembered"):
                 t["remembered"] = True
                 if self.p["remember"]:
@@ -574,13 +648,14 @@ class Panel(QWidget):
             if self.status.text() != "Error":
                 self.state({"done": "Done", "failed": "Error"}.get(t["state"], "Ready"))
         self.update_tasks()
+        self.refresh()
 
     def receive(self, event):
         kind = event["type"]
         data = event.get("data") or event
         message = data.get("message", "")
         if kind == "open":
-            self.present()
+            self.present(prepared=True)
         elif kind == "consent":
             if self.consent:
                 self.consent.reject()
@@ -619,6 +694,8 @@ class Panel(QWidget):
                 self.pending_stops = 0
                 self.connection += 1
                 self.speech_stopped = False
+                if self.p.mode == "drive" and self.isVisible():
+                    self.runtime.send("panel_visible")
             self.connected = True
             if self.p["remember"] and self.p.memory.context:
                 self.sync_memory()
@@ -682,6 +759,9 @@ class Panel(QWidget):
                 self.runtime.speech.stop()
                 self.runtime.speech.microphone(False)
                 self.session += 1
+                self.inserting = None
+                if self.p.mode == "drive":
+                    self.insert_used = True
                 self.pending.clear()
                 self.queued_replay = None
                 self.microphone(False)
@@ -716,7 +796,7 @@ class Panel(QWidget):
             # the microphone closed. Only local audio events start listening.
             if status == "Listening" and self.meter.isHidden():
                 status = None if self.status.text() in ("Done", "Error") else "Ready"
-            if status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error", "Ready", "Listening"):
+            if status in STATUSES:
                 if status != self.status.text():
                     self.activity.cancel()
                 self.state(status)
@@ -757,14 +837,30 @@ class Panel(QWidget):
                     )
                 )
             self.update_tasks(save=False)
+        elif (
+            kind == "error"
+            and self.insert_used
+            and self.final_answer
+            and data.get("code") in ("agent_acting", "acting_lock")
+        ):
+            self.message.setText(message)
+        elif kind == "error" and data.get("code") == "insert":
+            revision, self.inserting = self.inserting, None
+            self.refresh()
+            if revision != self.answer_revision:
+                return
+            self.copy_note.setText("Could not insert. Check the field before using Copy.")
+            self.activity.cancel()
+            self.state("Error")
         elif kind in ("say", "say.partial", "error"):
             if kind == "say.partial" and data.get("withdrawn"):
-                self.answer.hide()
+                self.clear_answer()
                 return
             self.show_answer(
                 message if kind == "error" else data.get("text", ""), kind == "error", kind == "say.partial"
             )
             if kind == "error":
+                self.inserting = None
                 self.activity.cancel()
                 self.state("Error")
             elif (
@@ -777,8 +873,16 @@ class Panel(QWidget):
             ):
                 self.runtime.speech.answer(event)
         elif kind == "inserted":
+            revision, self.inserting = self.inserting, None
+            self.refresh()
+            if revision != self.answer_revision:
+                return
             self.copy_note.setText(
-                "Dry run" if data.get("dry_run") else "Inserted" if data.get("ok") else "Could not insert"
+                "Check the original field before using Copy."
+                if not data.get("ok")
+                else "Dry run"
+                if data.get("dry_run")
+                else "Inserted"
             )
         elif kind == "microphone_warning" and not self.meter.isHidden():
             self.mic_warning.setText(message)
@@ -794,9 +898,12 @@ class Panel(QWidget):
                 return
             if data["on"]:
                 self.speech_stopped = bool(data.get("live"))
+            elif self.mic.isChecked() and self.p.mode == "drive":
+                self.hide()  # Global Talk shortcut released over the panel.
             self.runtime.speech.microphone(data["on"])
             if data["on"] and self.meter.isHidden():
                 self.clear_visuals()
+                self.clear_answer()
             self.microphone(data["on"], data.get("live"), data.get("level", 0))
             if not self.current and (data["on"] or self.status.text() == "Listening"):
                 status = "Listening" if data["on"] else "Ready"
@@ -808,6 +915,8 @@ class Panel(QWidget):
             if data["on"]:
                 self.speech_stopped = True
                 self.runtime.speech.stop()
+                if self.p.mode == "drive" and not self.pending_stops:
+                    self.hide()
             self.live.setChecked(data["on"])
             self.detail.setText(
                 data.get("error") or ("Listening and watching" if data["on"] else "Talk while it watches and acts")

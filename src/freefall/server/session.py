@@ -3070,7 +3070,9 @@ class Session:
             result = []
             try:
                 await self.fresh()
-                result = await self.brain().raw(["type " + quote(text)])
+                brain = self.brain()
+                brain.inserting = True
+                result = await brain.raw(["type " + quote(text)])
                 return result
             except AgentActing as exc:
                 # Say why first; the insert error below still closes the app's note.
@@ -3078,7 +3080,11 @@ class Session:
                 return result
             finally:
                 # A line sent but not read back (public #3454) did run.
-                if not (result and (result[-1].endswith(" (ok)") or " (sent, not verified (" in result[-1])):
+                last = result[-1] if result else ""
+                simulated = self.mode == "dry-run" and last.endswith(
+                    (" (ok, would ask user)", " (ok, simulated)", " (ok, simulated, would ask user)")
+                )
+                if not (simulated or last.endswith(" (ok)") or " (sent, not verified (" in last):
                     # Denied, blocked, refused (Guide mode), stopped or failed:
                     # the app replaces its "Inserting" note.
                     await self.emit("error", code="insert", message="Insert did not run")

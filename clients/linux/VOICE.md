@@ -40,6 +40,9 @@ Send `start` once. A minimal dry run uses this message.
 | Panel sends | Worker behavior |
 | --- | --- |
 | `consent` with `id` and `allow` | Echo the active disclosure’s ID. Each prompt has its own ID so a delayed answer cannot authorize another recipient. The first screen frame waits for acceptance. A new Live recipient requires acceptance before recording. |
+| `prepare` | In Drive, check the original field before showing the panel. Wait for `open`. |
+| `panel_visible` | Tell a newly connected Drive worker that the panel is already visible. No original field is available. |
+| `panel_hidden` | Resume Drive capture. The brain waits for a fresh frame before acting. |
 | `text` or `insert` with `text` | Submit a request or insert an answer through the brain's normal safety gate. |
 | `ptt` with `down` | Hold to talk. Release once to transcribe. Optionally include a verified `pointer` with `x` and `y` on release. Wayland global shortcuts supply no pointer. |
 | `live` with `on` | Start or stop continuous voice. Audio waits for the brain's Live acknowledgement. The brain interprets speech, interruption and spoken stop. Replies use text. |
