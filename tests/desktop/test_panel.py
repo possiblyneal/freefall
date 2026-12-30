@@ -621,3 +621,52 @@ def test_stop_blocks_late_hosted_replies_until_next_request(panel, monkeypatch):
     view.submit()
     view.receive(dict(type="say", id="fresh", data=dict(text="new answer")))
     assert len(lookups) == 1
+
+
+@pytest.mark.parametrize("close_controls", [False, True])
+def test_new_request_survives_previous_stop_ack(panel, monkeypatch, close_controls):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    lookups = []
+    monkeypatch.setattr(speech.Job, "start", lambda job: lookups.append(job))
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.receive(dict(type="ready"))
+    if close_controls:
+        view.activity.close()
+    else:
+        view.stop()
+    view.ask.setText("new")
+    view.submit()
+    view.receive(dict(type="say", id="late", data=dict(text="old answer")))
+    assert not lookups
+    view.receive(dict(type="cancelled"))
+    view.receive(dict(type="say", id="new", data=dict(text="fresh answer")))
+    assert len(lookups) == 1
+
+
+@pytest.mark.parametrize("submit_during_live", [False, True])
+def test_live_shutdown_never_forwards_an_inflight_answer(panel, monkeypatch, submit_during_live):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    requests = []
+    monkeypatch.setattr(speech.Job, "start", lambda job: requests.append(job))
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="microphone", on=True, live=True))
+    view.receive(dict(type="live.state", data=dict(on=True)))
+    if submit_during_live:
+        view.ask.setText("new")
+        view.submit()
+    view.live.click()
+    view.receive(dict(type="microphone", on=False))
+    view.receive(dict(type="live.state", data=dict(on=False)))
+    view.receive(dict(type="say", id="late", data=dict(text="Live answer")))
+    assert not requests
+    view.receive(dict(type="microphone", on=True, live=False))
+    view.receive(dict(type="microphone", on=False))
+    view.receive(dict(type="say", id="next", data=dict(text="Talk answer")))
+    assert len(requests) == 1

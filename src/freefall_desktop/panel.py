@@ -38,6 +38,7 @@ class Activity(QWidget):
         self.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.request = None
+        self.stop = stop
         self.send = send
         self.pill = None
         self.layout_box = QVBoxLayout(self)
@@ -88,8 +89,7 @@ class Activity(QWidget):
         self.adjustSize()
 
     def closeEvent(self, event):
-        self.cancel()
-        self.send("cancel")
+        self.stop()
         super().closeEvent(event)
 
 
@@ -103,6 +103,7 @@ class Panel(QWidget):
         self.connected = False
         self.local_voice = False
         self.speech_stopped = False
+        self.pending_stops = 0
         self.last_status = 0
         self.held = False
         self.pending = []
@@ -361,7 +362,7 @@ class Panel(QWidget):
         if self.p.mode == "drive":
             self.hide()
         if self.connected and self.runtime.send("text", text=text):
-            self.speech_stopped = False
+            self.speech_stopped = self.live.isChecked()
             self.ask.clear()
             self.state("Thinking")
         else:
@@ -372,7 +373,8 @@ class Panel(QWidget):
 
     def stop(self):
         self.reset_task()
-        self.runtime.send("cancel")
+        if self.runtime.send("cancel") and self.connected:
+            self.pending_stops += 1
 
     def reset_task(self):
         self.speech_stopped = True
@@ -495,6 +497,7 @@ class Panel(QWidget):
             self.message.setText("\n".join(filter(None, (self.message.text(), message))))
         elif kind in ("ready", "reconnected"):
             if not self.connected:
+                self.pending_stops = 0
                 self.connection += 1
                 self.speech_stopped = False
             self.connected = True
@@ -532,7 +535,12 @@ class Panel(QWidget):
             if kind != "reconnecting":
                 self.present()
         elif kind == "cancelled":
-            self.reset_task()
+            # Local Stop already reset the task. Its acknowledgement can
+            # follow the next submission. A portal Stop has no local reset.
+            if self.pending_stops:
+                self.pending_stops -= 1
+            else:
+                self.reset_task()
         elif kind == "confirm_closed":
             if event.get("id") == self.activity.request:
                 self.activity.cancel()
@@ -593,6 +601,7 @@ class Panel(QWidget):
                 and self.connected
                 and not self.held
                 and not self.live.isChecked()
+                and not self.pending_stops
                 and not self.speech_stopped
             ):
                 self.runtime.speech.answer(event)
@@ -610,8 +619,8 @@ class Panel(QWidget):
         elif kind == "live.activity":
             self.detail.setText("Speaking" if data["who"] == "agent" and data["active"] else "Listening and watching")
         elif kind == "microphone":
-            if data["on"] and not data.get("live"):
-                self.speech_stopped = False
+            if data["on"]:
+                self.speech_stopped = bool(data.get("live"))
             self.runtime.speech.microphone(data["on"])
             self.microphone(data["on"], data.get("live"), data.get("level", 0))
             if not data.get("live") and not self.current:
@@ -619,6 +628,11 @@ class Panel(QWidget):
                 if status != self.status.text():
                     self.state(status)
         elif kind == "live.state":
+            # The worker reports Live off before the brain has drained its
+            # replies. Only a fresh text or Talk request can resume playback.
+            if data["on"]:
+                self.speech_stopped = True
+                self.runtime.speech.stop()
             self.live.setChecked(data["on"])
             self.detail.setText(
                 data.get("error") or ("Listening and watching" if data["on"] else "Talk while it watches and acts")
