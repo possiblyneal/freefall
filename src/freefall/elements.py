@@ -20,11 +20,12 @@ import math
 import time
 import re
 import unicodedata
+from bisect import bisect_left
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from .commands import element_name, element_role, quote
+from .commands import GRID, element_name, element_role, grid_to_px, quote
 
 # Password field roles (macOS AXSecureTextField; "password" from the Windows
 # and Linux clients; AT-SPI's own name, password text).
@@ -116,6 +117,15 @@ def _int(v: Any) -> int | None:
     return v if type(v) is int and -(2**31) <= v < 2**31 else None
 
 
+def _grid_bounds(first: int, last: int, size: int) -> tuple[int, int]:
+    """Invert the executor's pixel conversion, including its rounding at edges."""
+
+    def pixel(value: int) -> int:
+        return grid_to_px(value, size)
+
+    return bisect_left(range(GRID), first, key=pixel), bisect_left(range(GRID), last + 1, key=pixel) - 1
+
+
 @dataclass
 class ElementTable:
     table: str  # the client's id for this table; element commands carry it back
@@ -151,7 +161,14 @@ class ElementTable:
     def fits(self, width: int, height: int) -> bool:
         return (self.width, self.height) == (width, height)
 
-    def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS, focused: int | None = None) -> list[str]:
+    def lines(
+        self,
+        space: str = "pixels",
+        limit: int = MAX_ELEMENTS,
+        focused: int | None = None,
+        *,
+        range_bounds: bool = False,
+    ) -> list[str]:
         """Compact prompt lines: `#2 button "Search" @734,144`.
 
         The point is the element's centre in the coordinate space the model
@@ -182,6 +199,15 @@ class ElementTable:
                 line += " (behind another window: press it by number, a click there misses)"
             if n == focused and el.get("role") not in SECURE_ROLES:
                 line += " (keyboard focus)"
+            if range_bounds and el["role"] == "slider":
+                x, y = el["x"], el["y"]
+                right, bottom = x + el["w"] - 1, y + el["h"] - 1
+                if space == "norm1000":
+                    x, right = _grid_bounds(x, right, self.width)
+                    y, bottom = _grid_bounds(y, bottom, self.height)
+                if x <= right and y <= bottom:
+                    cx, cy = min(right, max(x, cx)), min(bottom, max(y, cy))
+                    line += f" (bounds {x},{y} to {right},{bottom})"
             out.append(f"{line} @{cx},{cy}")
         return out
 

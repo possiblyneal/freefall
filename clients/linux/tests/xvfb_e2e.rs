@@ -73,10 +73,27 @@ fn background_replace(target: TargetBinding, status_file: &str) {
             .owner
     };
     wait_for("foreground selection", || primary() != x11rb::NONE);
-    let before = (stack(), x.pointer().unwrap(), primary());
+    let keys = || conn.query_keymap().unwrap().reply().unwrap().keys;
+    let before = (stack(), x.pointer().unwrap(), primary(), keys());
     let (mut b, h) = fakes::backends(Some(target));
     h.windows.borrow_mut()[0].rect = [0., 0., 1280., 800.];
-    b.ax = Box::new(AtspiAx::new(DbusSource::connect().unwrap(), Box::new(ProcProbe)));
+    // Change process lifetime or request Stop during the fresh accessibility walk.
+    struct Probe(std::rc::Rc<std::cell::Cell<usize>>);
+    impl ProcessProbe for Probe {
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            match self.0.get() {
+                5 => freefall_client_core::session::interrupt_input(),
+                6 => return None,
+                _ => {}
+            }
+            ProcProbe.start_time(pid)
+        }
+    }
+    let stage = std::rc::Rc::new(std::cell::Cell::new(0));
+    b.ax = Box::new(AtspiAx::new(
+        DbusSource::connect().unwrap(),
+        Box::new(Probe(stage.clone())),
+    ));
     let mut cfg = ClientConfig::new(freefall_linux::CLIENT_NAME);
     cfg.mode = Mode::Background;
     cfg.scope = CaptureScope::Private {
@@ -87,19 +104,67 @@ fn background_replace(target: TargetBinding, status_file: &str) {
     let (client, mut brain) = mem_pair();
     let mut c = Client::new(cfg, client, b);
     c.capture_once().unwrap();
-    let mut number = None;
+    let mut controls = Vec::new();
     while let Some(message) = brain.recv(Duration::ZERO).unwrap() {
         if let Incoming::Text(line) = message {
             let event: Value = serde_json::from_str(&line).unwrap();
             if let Some(rows) = event["data"]["elements"].as_array() {
-                number = rows
-                    .iter()
-                    .find(|e| e["title"] == "Name")
-                    .map(|e| e["n"].as_u64().unwrap());
+                controls = rows.clone();
             }
         }
     }
-    let n = number.unwrap();
+    let control = |title: &str| controls.iter().find(|e| e["title"] == title).unwrap();
+    let n = control("Name")["n"].as_u64().unwrap();
+    let button = control("Press me");
+    let bar = controls
+        .iter()
+        .find(|e| e["role"] == "slider")
+        .unwrap_or_else(|| panic!("{controls:?}"));
+    let bx = bar["x"].as_i64().unwrap() + 1;
+    let y = bar["y"].as_i64().unwrap() + 1;
+    let end = bx + bar["w"].as_i64().unwrap() - 2;
+    let pressed = status(status_file)["pressed"].as_u64().unwrap();
+    let commands = [
+        format!("click {} {}", button["x"], button["y"]),
+        format!("scroll {bx} {y} 10 0"),
+        format!("drag {bx} {y} {end} {y}"),
+        format!("focus #{}", bar["n"]),
+        "press home".into(),
+        format!("drag {bx} {y} {end} {y}"),
+        format!("click {} {}", button["x"], button["y"]),
+        format!("scroll {} {} 0 10", button["x"], button["y"]),
+    ];
+    for (i, line) in commands.iter().enumerate() {
+        stage.set(i);
+        let mut command = json!({"cmd_id":format!("range{i}"),"line":line,"mode":"background","frame_seq":1});
+        if i == 3 {
+            command["element"] = json!({"table":"t1","n":bar["n"]});
+        }
+        brain
+            .send_text(
+                json!({"type":"computer.commands","id":"e","session":"s_1","ts":1.0,"data":{"cmds":[command]}})
+                    .to_string(),
+            )
+            .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        if i == 5 {
+            assert!(freefall_client_core::session::input_interrupted());
+            Client::<freefall_client_core::transport::MemTransport>::reset_input_interrupt();
+        }
+        assert_eq!(c.results.last().unwrap().ok, i < 5, "{line}: {:?}", c.results);
+        match i {
+            0 => wait_for("click", || status(status_file)["pressed"] == pressed + 1),
+            1 => wait_for("scroll", || status(status_file)["range"].as_f64() == Some(10.)),
+            2 => wait_for("drag", || {
+                status(status_file)["range"].as_f64().is_some_and(|v| v > 95.)
+            }),
+            4 => wait_for("home", || status(status_file)["range"].as_f64() == Some(0.)),
+            _ => {}
+        }
+    }
+    assert_eq!(status(status_file)["range"].as_f64(), Some(0.));
+    assert_eq!(status(status_file)["pressed"], pressed + 1);
+    c.results.clear();
     let element = json!({"table":"t1","n":n});
     let cmds = json!([
         {"cmd_id":"a","line":format!("focus #{n}"),"element":element,"mode":"background","frame_seq":1},
@@ -120,7 +185,7 @@ fn background_replace(target: TargetBinding, status_file: &str) {
     while let Some(event) = conn.poll_for_event().unwrap() {
         assert!(!matches!(event, x11rb::protocol::Event::FocusOut(_)), "lost focus");
     }
-    assert_eq!((stack(), x.pointer().unwrap(), primary()), before);
+    assert_eq!((stack(), x.pointer().unwrap(), primary(), keys()), before);
 }
 
 fn enabled() -> bool {

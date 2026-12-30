@@ -1,8 +1,8 @@
 //! Planned events to Linux input operations, and the background-mode rule.
 //!
 //! Background mode never touches the pointer or the keyboard: on Linux it
-//! acts only through AT-SPI on the bound target's elements (`press #N`,
-//! `type #N`, `focus #N`), so coordinate input is refused there. Drive mode
+//! acts only through AT-SPI on the bound target's elements (including
+//! verified coordinate hits). Raw events are refused. Drive mode
 //! posts system input through XTest (X11) or the RemoteDesktop portal
 //! (Wayland); both use the operations below.
 

@@ -5,8 +5,8 @@ import os
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import qVersion
-from PyQt6.QtWidgets import QApplication, QLineEdit
+from PyQt6.QtCore import Qt, qVersion
+from PyQt6.QtWidgets import QApplication, QLineEdit, QPushButton, QScrollBar, QVBoxLayout, QWidget
 
 
 def main():
@@ -14,15 +14,34 @@ def main():
     app = QApplication(["freefall-qt"])
     entry = QLineEdit()
     entry.setAccessibleName("Name")
-    entry.move(850, 100)  # Beside the two GTK fixtures.
+    window = QWidget()
+    layout = QVBoxLayout(window)
+    button = QPushButton("Press me")
+    bar = QScrollBar(Qt.Orientation.Horizontal)
+    bar.setRange(0, 100)
+    pressed = 0
+    for widget in (entry, button, bar):
+        layout.addWidget(widget)
+    window.move(850, 100)  # Beside the two GTK fixtures.
 
     def save():
         tmp = status.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"pid": os.getpid(), "name": entry.text()}), encoding="utf-8")
+        tmp.write_text(
+            json.dumps({"pid": os.getpid(), "name": entry.text(), "pressed": pressed, "range": bar.value()}),
+            encoding="utf-8",
+        )
         tmp.replace(status)
 
     entry.textChanged.connect(save)
-    entry.show()
+
+    def click():
+        nonlocal pressed
+        pressed += 1
+        save()
+
+    button.clicked.connect(click)
+    bar.valueChanged.connect(save)
+    window.show()
     save()
     print(f"Qt {qVersion()} QLineEdit ready", flush=True)
     return app.exec()

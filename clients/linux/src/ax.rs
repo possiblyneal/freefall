@@ -103,6 +103,23 @@ impl<S: Source> Accessibility for AtspiAx<S> {
             .edit_field(&o, element.value.as_deref().ok_or(INSERT_UNAVAILABLE)?, edit)
     }
 
+    fn adjust(
+        &mut self,
+        target: TargetBinding,
+        element: &AxElement,
+        edit: freefall_client_core::backend::RangeEdit,
+    ) -> Result<(), String> {
+        let obj = self.lookup(element).ok_or("stale_target")?.obj.clone();
+        if self.last_target != Some(target)
+            || self.probe.start_time(target.pid) != Some(target.start_time)
+            || self.src.pid(&obj.bus) != Some(target.pid)
+            || element.role != "slider"
+        {
+            return Err("stale_target".into());
+        }
+        self.src.adjust(&obj, edit)
+    }
+
     fn empty_table_hint(&self) -> Option<&'static str> {
         Some(if self.registered {
             "The app registered with AT-SPI but exposed no usable controls. Open the target view and retry."
