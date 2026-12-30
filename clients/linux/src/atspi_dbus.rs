@@ -1055,14 +1055,15 @@ impl DbusSource {
             }
             Ok(v)
         };
-        for app in self.apps().map_err(|_| UNKNOWN)? {
+        let apps = self.apps().map_err(|_| UNKNOWN)?;
+        for app in &apps {
             check()?;
             if self.pid(&app.bus) != Some(pid) {
                 continue;
             }
             owners.push(app.clone());
             check()?;
-            for top in self.children(&app).map_err(|_| UNKNOWN)? {
+            for top in self.children(app).map_err(|_| UNKNOWN)? {
                 if top.bus != app.bus || budget == 0 {
                     return Err(UNKNOWN);
                 }
@@ -1295,6 +1296,12 @@ impl DbusSource {
             return Err(UNKNOWN);
         }
         check()?;
+        // D-Bus unique names are stable. A registry change could add a
+        // second owner for this PID, even if the first frame did not move.
+        if chromium_owner.is_some() && self.apps().map_err(|_| UNKNOWN)? != apps {
+            return Err(UNKNOWN);
+        }
+        check()?;
         if self.pid(&root.bus) != Some(pid) {
             return Err(UNKNOWN);
         }
@@ -1414,6 +1421,24 @@ mod privacy_tests {
         }
     }
 
+    struct ChangingApps {
+        owner: String,
+        second: String,
+        first_read: bool,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl ChangingApps {
+        fn get_children(&mut self) -> Vec<(String, OwnedObjectPath)> {
+            let path = OwnedObjectPath::try_from("/app").unwrap();
+            let mut apps = vec![(self.owner.clone(), path.clone())];
+            if !std::mem::take(&mut self.first_read) {
+                apps.push((self.second.clone(), path));
+            }
+            apps
+        }
+    }
+
     struct Toolkit(&'static str);
 
     #[zbus::interface(name = "org.a11y.atspi.Application")]
@@ -1465,6 +1490,22 @@ mod privacy_tests {
         assert!(probe([0., 0., 80., 60.], &[]).is_err());
         server.remove::<Node, _>("/field").unwrap();
         server.at("/field", node(None, focused, 79)).unwrap();
+        assert!(!probe(window, &[]).unwrap().secure);
+        let second = bus.connect();
+        server.remove::<Node, _>(ROOT).unwrap();
+        server
+            .at(
+                ROOT,
+                ChangingApps {
+                    owner: service.unique_name().unwrap().to_string(),
+                    second: second.unique_name().unwrap().to_string(),
+                    first_read: true,
+                },
+            )
+            .unwrap();
+        assert!(probe(window, &[]).is_err(), "a second owner appeared during inspection");
+        server.remove::<ChangingApps, _>(ROOT).unwrap();
+        server.at(ROOT, node(Some("/app"), 0, 1)).unwrap();
         assert!(!probe(window, &[]).unwrap().secure);
         server.remove::<Node, _>("/field").unwrap();
         server.at("/field", node(Some("/second"), focused, 79)).unwrap();
