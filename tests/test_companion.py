@@ -86,6 +86,7 @@ def test_insert_types_through_the_gate_in_dry_run():
             await until(ws, "computer.safety.finished")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["mode"] == "dry-run"
+            assert c["cmd_id"].startswith("insert_")
             assert c["line"] == 'type "The meeting is at 3 pm. Bring the slides."'
             await ack(ws, c)
             return await s.job, c["line"]

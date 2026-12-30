@@ -23,6 +23,10 @@ pub(super) struct Runtime {
     pending: Vec<String>,
     halted: bool,
     since: Option<Instant>,
+    // Opening the panel to read an answer must not replace the field
+    // remembered when the request was made.
+    panel_field: Option<String>,
+    answer_field: Option<String>,
     insert: Option<String>,
     confirmation: Option<String>,
     hold: Option<String>,
@@ -48,6 +52,8 @@ impl Runtime {
             pending: Vec::new(),
             halted: false,
             since: None,
+            panel_field: None,
+            answer_field: None,
             insert: None,
             confirmation: None,
             hold: None,
@@ -88,7 +94,7 @@ impl Runtime {
                 Err(e) => Err(e),
             };
             let Err(reason) = result else { return Ok(()) };
-            self.insert = None;
+            self.clear_insert();
             if self.ready.is_some() {
                 self.pending.clear();
                 self.since = Some(Instant::now());
@@ -131,7 +137,7 @@ impl Runtime {
                 return false;
             }
             Command::Text { text } => self.pending.push(text),
-            Command::Key(Shortcut::Open) => emit(json!({"type":"open"})),
+            Command::Prepare | Command::Key(Shortcut::Open) => emit(json!({"type":"open"})),
             Command::Key(Shortcut::Talk(true)) | Command::Ptt { down: true, .. } | Command::Live { on: true } => {
                 error("Connecting. Talk again when ready.")
             }
@@ -370,7 +376,7 @@ impl Runtime {
             if self.hold.is_none() && self.ready.is_some() {
                 self.voice.interrupted();
                 voice::live_off();
-                self.insert = None;
+                self.clear_insert();
                 c.pause_work()?;
                 self.close_confirmation();
             }
@@ -381,10 +387,16 @@ impl Runtime {
         Ok(())
     }
 
+    fn clear_insert(&mut self) {
+        self.panel_field = None;
+        self.answer_field = None;
+        self.insert = None;
+    }
+
     fn cancel(&mut self, c: &mut Session) -> Result<(), String> {
         self.halted = true;
         self.visual = None;
-        self.insert = None;
+        self.clear_insert();
         self.voice.interrupted();
         if !c.stopped() {
             c.user_stop()?;
@@ -404,7 +416,12 @@ impl Runtime {
         when: Instant,
     ) -> Result<bool, String> {
         let cmd = match cmd {
-            Command::Key(Shortcut::Talk(down)) => Command::Ptt { down, pointer: None },
+            Command::Key(Shortcut::Talk(down)) => {
+                if down {
+                    self.panel_field = c.editable_field();
+                }
+                Command::Ptt { down, pointer: None }
+            }
             other => other,
         };
         match cmd {
@@ -424,7 +441,10 @@ impl Runtime {
             }
             Command::Key(Shortcut::Changed) => self.voice.binding_changed(c)?,
             Command::Memory { text } => c.set_memory(&text)?,
-            Command::Key(Shortcut::Open) => emit(json!({"type":"open"})),
+            Command::Prepare | Command::Key(Shortcut::Open) => {
+                self.panel_field = c.editable_field();
+                emit(json!({"type":"open"}));
+            }
             _ if self.stopping.load(Ordering::Acquire) > 0 || self.hold.is_some() => {}
             Command::Confirm { id, allow } if c.pending_confirmation_id() == Some(id.as_str()) => {
                 c.answer_confirmation(&id, allow)?;
@@ -435,6 +455,7 @@ impl Runtime {
             Command::Text { text } if !text.trim().is_empty() => {
                 Session::reset_input_interrupt();
                 c.resume_input();
+                self.answer_field = self.panel_field.take();
                 c.send_text(&text)?;
             }
             Command::Replay { text } if !text.trim().is_empty() => {
@@ -448,15 +469,22 @@ impl Runtime {
             }
             Command::Insert { text } if c.cfg.mode != Mode::Guide => {
                 let text = insert_text(&text);
-                if !text.is_empty() {
-                    Session::reset_input_interrupt();
-                    c.resume_input();
-                    c.insert_answer(&text)?;
+                if self.insert.is_some() {
+                    return Ok(true);
+                }
+                if c.cfg.mode == Mode::Drive {
+                    c.capture_once()?;
+                    self.report_hold(c)?;
+                }
+                if !text.is_empty() && c.insert_answer(&text, self.answer_field.take())? {
                     self.insert = Some(String::new());
+                } else {
+                    emit(json!({"type":"inserted", "ok":false}));
                 }
             }
             Command::Ptt { down, pointer } => {
                 if down {
+                    self.answer_field = self.panel_field.take();
                     if self.settings.voice_local && created.voice_local != Some(true) {
                         error("The brain does not keep voice local. Check Settings > Voice.");
                         return Ok(true);
@@ -505,7 +533,9 @@ impl Runtime {
         match event {
             BrainEvent::Commands(batch) => {
                 if self.insert.as_deref() == Some("")
-                    && let Some(cmd) = batch.cmds.iter().find(|v| v.line.starts_with("type "))
+                    && let Some(cmd) = batch.cmds.iter().find(|v| {
+                        v.line.starts_with("type ") && (c.cfg.mode == Mode::DryRun || v.cmd_id.starts_with("insert_"))
+                    })
                 {
                     self.insert = Some(cmd.cmd_id.clone());
                 }
@@ -598,7 +628,7 @@ impl Runtime {
                     self.halted = c.stopped();
                 }
                 if kind == ev::ERROR {
-                    self.insert = None;
+                    self.clear_insert();
                     raw["message"] = raw["data"]["message"].clone();
                 }
                 emit(raw);

@@ -2538,3 +2538,78 @@ fn visual_targets_require_the_original_focus_and_shared_frame() {
     assert!(!c.visual_current(1));
     assert!(h.posted.borrow().is_empty());
 }
+
+#[test]
+fn answer_insertion_rechecks_the_original_field_and_is_single_use() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    assert!(c.editable_field().is_none());
+    *h.editable.borrow_mut() = Some("original".into());
+    let field = c.editable_field().unwrap();
+    *h.editable.borrow_mut() = Some("other".into());
+    assert!(!c.insert_answer("safe", Some(field.clone())).unwrap());
+    assert!(brain.idle());
+    *h.editable.borrow_mut() = Some("original".into());
+    assert!(c.insert_answer("safe", Some(field.clone())).unwrap());
+    brain.expect("answer.insert");
+    *h.editable.borrow_mut() = None;
+    assert_eq!(
+        command(&mut brain, &mut c, json!([cmd("insert_1", "type \"safe\"")]))[0]["ok"],
+        false
+    );
+    assert!(h.posted.borrow().is_empty());
+    *h.editable.borrow_mut() = Some("original".into());
+    // A stale result invalidates the entire frame. Return manually and
+    // capture the field again before making another request.
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    assert!(c.insert_answer("safe", Some(field)).unwrap());
+    brain.expect("answer.insert");
+    let mut request = cmd("insert_2", "type \"safe\"");
+    request["frame_seq"] = json!(2);
+    let result = command(&mut brain, &mut c, json!([request]));
+    assert_eq!(result[0]["ok"], true, "{result:?}");
+    let count = h.posted.borrow().len();
+    assert!(count > 0);
+    assert_eq!(
+        command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"insert_3","line":"type \"safe\"","frame_seq":2,"mode":"drive"}])
+        )[0]["ok"],
+        false
+    );
+    assert_eq!(h.posted.borrow().len(), count);
+}
+
+#[test]
+fn answer_approval_cannot_follow_a_changed_field_or_stop() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    *h.editable.borrow_mut() = Some("original".into());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let original = c.editable_field();
+    assert!(c.insert_answer("safe", original.clone()).unwrap());
+    brain.expect("answer.insert");
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id":"insert_1","cmd_id":"insert_1","summary":"Type","countdown_s":60}),
+    );
+    c.pump(T).unwrap();
+    *h.editable.borrow_mut() = Some("moved".into());
+    h.press.set(1);
+    std::thread::sleep(Duration::from_secs(1));
+    c.answer_confirmation("insert_1", true).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], false);
+    *h.editable.borrow_mut() = original.clone();
+    assert!(c.insert_answer("safe", original.clone()).unwrap());
+    brain.expect("answer.insert");
+    c.user_stop().unwrap();
+    assert!(!c.insert_answer("safe", original).unwrap());
+    assert!(h.posted.borrow().is_empty());
+}

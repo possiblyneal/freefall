@@ -323,6 +323,7 @@ pub struct Client<T: Transport> {
     approved: Option<Approval>,
     refresh_after_decision: bool,
     frame_focus: VecDeque<(u32, String)>,
+    pending_insert: Option<(String, String)>,
     asked: std::collections::HashSet<String>,
     pub cfg: ClientConfig,
     t: T,
@@ -415,6 +416,7 @@ impl<T: Transport> Client<T> {
             approved: None,
             refresh_after_decision: false,
             frame_focus: VecDeque::new(),
+            pending_insert: None,
             asked: Default::default(),
             cfg,
             t,
@@ -990,6 +992,7 @@ impl<T: Transport> Client<T> {
     pub fn cancel_confirmation(&mut self) -> Result<(), String> {
         self.approved = None;
         if let Some(Question { id: confirm_id, .. }) = self.pending.take() {
+            self.pending_insert = None;
             self.send(
                 ev::CONFIRM_REPLY,
                 &ConfirmReply {
@@ -1015,6 +1018,12 @@ impl<T: Transport> Client<T> {
             allow && !self.takeover_pending && !self.stopped && !input_interrupted() && age < CONFIRM_TIMEOUT;
         // Bind an approval to both the window and the command. Never
         // reactivate a window on the user's behalf (upstream #2850).
+        if approved && q.command.as_deref().is_some_and(|id| id.starts_with("insert_")) {
+            let original = self.pending_insert.as_ref().map(|(field, _)| field);
+            approved = original.is_some()
+                && self.b.capture.focused_password() == Some(false)
+                && self.b.capture.editable_focus_identity().ok().flatten().as_ref() == original;
+        }
         if let Some(focus) = &q.focus {
             if self.b.capture.focus_identity().ok().flatten().as_ref() != Some(focus) {
                 return self.lost_confirmation_focus();
@@ -1023,6 +1032,9 @@ impl<T: Transport> Client<T> {
                 && q.press.zip(self.b.capture.user_press()).is_some_and(|(a, b)| b > a)
                 && q.start.elapsed() < CONFIRM_TIMEOUT
                 && !input_interrupted();
+        }
+        if !approved {
+            self.pending_insert = None;
         }
         if approved && self.cfg.mode == Mode::Drive {
             // Let the overlay resize. The next capture tick publishes
@@ -1077,6 +1089,7 @@ impl<T: Transport> Client<T> {
                     // nothing stays held; the brain forgets its holds here too.
                     self.takeover_pending = false;
                     self.approved = None;
+                    self.pending_insert = None;
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
@@ -1088,6 +1101,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => {
+                self.pending_insert = None;
                 self.release_input();
                 self.queue.clear();
                 self.wake = None;
@@ -1328,6 +1342,9 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        if c.cmd_id.starts_with("insert_") {
+            self.pending_insert = None;
+        }
         self.last_ran = Some(c.cmd_id.clone());
         self.last_ran_at = Some(Instant::now());
         self.focus_settled = false;
@@ -1412,6 +1429,22 @@ impl<T: Transport> Client<T> {
                 {
                     return Err("off_target_window".into());
                 }
+            }
+        }
+        // An insertion is a one-shot capability. A later command cannot
+        // reuse it, even under a new id or after an approval.
+        if self.cfg.mode == Mode::Drive
+            && (self.pending_insert.is_some() || c.cmd_id.starts_with("insert_"))
+            && !matches!(&line, Line::Release { key } if key == "all")
+        {
+            let Some((original, answer)) = self.pending_insert.take() else {
+                return Err("stale_target".into());
+            };
+            if !c.cmd_id.starts_with("insert_")
+                || !matches!(&line, Line::Type {text} if *text == answer)
+                || self.editable_field().as_ref() != Some(&original)
+            {
+                return Err("stale_target".into());
             }
         }
         if self.linux_background() && matches!(&line,Line::Press{keys} if keys==&["ctrl","a"] || keys==&["control","a"])
@@ -1835,6 +1868,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn interrupt(&mut self, scope: NackScope) -> Result<(), String> {
+        self.pending_insert = None;
         if self.interactive && matches!(scope, NackScope::Escape) {
             // A command already on the wire may arrive after the user
             // resumes. Only frames from after this stop may authorize it.

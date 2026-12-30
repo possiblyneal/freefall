@@ -65,6 +65,7 @@ enum Command {
     Replay {
         text: String,
     },
+    Prepare,
     Insert {
         text: String,
     },

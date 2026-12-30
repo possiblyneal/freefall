@@ -388,6 +388,10 @@ def test_resident_session(tmp_path, monkeypatch):
                 await until(lambda: len(view.tasks) == 2 and not view.current)
                 assert len(hub.sessions) == 1
                 assert all(t["state"] == "done" for t in view.tasks.values())
+                view.show_answer("Fixture answer")
+                view.insert_button.click()
+                await until(lambda: view.copy_note.text() == "Dry run")
+                assert not view.insert_button.isEnabled()
                 view.stop()
             finally:
                 runtime.shutdown()
@@ -1006,3 +1010,66 @@ def test_replay_interrupts_speech_and_resumes_after_stop(panel, monkeypatch):
     view.receive(dict(type="cancelled"))
     view.receive(dict(type="say", id="new", data=dict(text="Fresh answer")))
     assert player.busy
+
+
+@pytest.mark.parametrize("interruption", [None, "hold", "stop", "replace", "reopen"])
+def test_final_answer_is_exact_to_copy_and_single_use_to_insert(panel, interruption):
+    view, sent = panel
+    view.receive(dict(type="ready"))
+    clipboard = QApplication.clipboard()
+    clipboard.setText("untouched")
+    view.receive(dict(type="say.partial", data=dict(text="draft")))
+    view.copy()
+    view.insert()
+    assert clipboard.text() == "untouched" and not sent and view.isVisible()
+    answer = "  A\nB\u2066  "
+    view.receive(dict(type="say", data=dict(text=answer)))
+    view.copy()
+    assert clipboard.text() == answer and view.copy_note.text() == "Copied"
+    view.insert()
+    view.insert()
+    if interruption == "hold":
+        view.receive(dict(type="capture_hold", message="Privacy"))
+        view.receive(dict(type="capture_hold", message=None))
+    elif interruption == "stop":
+        view.stop()
+    elif interruption == "replace":
+        view.receive(dict(type="say", data=dict(text="Other")))
+    elif interruption == "reopen":
+        view.present()
+    QTest.qWait(425)
+    assert [item for item in sent if item["type"] == "insert"] == (
+        [] if interruption else [dict(type="insert", text="A B")]
+    )
+    assert clipboard.text() == answer
+    clipboard.clear()
+
+
+def test_drive_prepares_before_focus_and_refuses_after_sharing_loss(panel):
+    view, sent = panel
+    view.p.select("ollama")
+    view.p.set("drive_consent", True)
+    view.p.set("mode", "drive")
+    view.receive(dict(type="ready"))
+    view.hide()
+    view.present()
+    assert not view.isVisible() and sent == [dict(type="prepare")]
+    view.receive(dict(type="open"))
+    assert view.isVisible()
+    view.receive(dict(type="say", data=dict(text="Ready")))
+    view.receive(dict(type="capture_hold", message="Private field"))
+    view.receive(dict(type="capture_hold", message=None))
+    view.insert()
+    assert not view.insert_button.isEnabled()
+    assert sent == [dict(type="prepare")]
+
+
+def test_insert_refusal_keeps_the_answer_available_for_copy(panel):
+    view, _ = panel
+    view.receive(dict(type="ready"))
+    view.show_answer("Original answer")
+    view.receive(dict(type="error", data=dict(code="insert", message="Insert did not run")))
+    assert "Copy" in view.copy_note.text()
+    view.copy()
+    assert QApplication.clipboard().text() == "Original answer"
+    QApplication.clipboard().clear()

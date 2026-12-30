@@ -3070,7 +3070,9 @@ class Session:
             result = []
             try:
                 await self.fresh()
-                result = await self.brain().raw(["type " + quote(text)])
+                brain = self.brain()
+                brain.inserting = True
+                result = await brain.raw(["type " + quote(text)])
                 return result
             except AgentActing as exc:
                 # Say why first; the insert error below still closes the app's note.

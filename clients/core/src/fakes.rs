@@ -25,6 +25,7 @@ pub struct FakeCapture {
     pub display: DisplayInfo,
     pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
+    pub editable: Rc<RefCell<Option<String>>>,
     pub press: Rc<std::cell::Cell<u64>>,
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     /// The owner the next frames report (Private mode). None = full screen.
@@ -61,6 +62,7 @@ impl FakeCapture {
             },
             context: Rc::default(),
             focus: Rc::default(),
+            editable: Rc::default(),
             press: Rc::default(),
             windows: Rc::default(),
             owner: None,
@@ -103,6 +105,12 @@ impl Capture for FakeCapture {
     }
     fn frame_focus_identity(&self) -> Option<String> {
         self.focus.borrow().clone()
+    }
+    fn editable_focus_identity(&mut self) -> Result<Option<String>, String> {
+        Ok(self.editable.borrow().clone())
+    }
+    fn focused_password(&self) -> Option<bool> {
+        self.editable.borrow().as_ref().map(|_| false)
     }
     fn focus_identity(&mut self) -> Result<Option<String>, String> {
         Ok(self.frame_focus_identity())
@@ -277,6 +285,7 @@ impl ProcessProbe for FakeProbe {
 pub struct FakeHandles {
     pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
+    pub editable: Rc<RefCell<Option<String>>>,
     pub press: Rc<std::cell::Cell<u64>>,
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     pub grabs: Rc<RefCell<u32>>,
@@ -319,6 +328,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let handles = FakeHandles {
         context: capture.context.clone(),
         focus: capture.focus.clone(),
+        editable: capture.editable.clone(),
         press: capture.press.clone(),
         windows: capture.windows.clone(),
         grabs: capture.grabs.clone(),

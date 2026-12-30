@@ -803,9 +803,11 @@ def _same_app(read_in, front) -> bool:
 
 
 def _cmd_serial(cmd_id) -> int:
-    """c_000000000012 -> 12; 0 for anything else (no command run yet)."""
-    if isinstance(cmd_id, str) and cmd_id.startswith("c_") and cmd_id[2:].isdigit() and len(cmd_id) <= 24:
-        return int(cmd_id[2:])
+    """Ordinary commands and insertions share one session serial."""
+    if isinstance(cmd_id, str) and len(cmd_id) <= 24:
+        kind, _, serial = cmd_id.partition("_")
+        if kind in ("c", "insert") and serial.isdecimal():
+            return int(serial)
     return 0
 
 
@@ -1326,6 +1328,7 @@ class SessionBrain(Brain):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.inserting = False
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
@@ -1757,7 +1760,10 @@ class SessionBrain(Brain):
     async def _start_cmd(self, cmd, frame):
         s = self.executor.s
         s.serial += 1
-        s.cmd_id = f"c_{s.serial:012d}"
+        # Distinguish an answer from another task's typing, including at
+        # approval time. The desktop keeps the original field locally.
+        prefix = "insert" if self.inserting else "c"
+        s.cmd_id = f"{prefix}_{s.serial:012d}"
         # Where the line will act, so the overlay can fly there while the gate
         # decides (feedback only: nothing is posted before the gate allows it,
         # and a denied or stopped line never reaches the client).

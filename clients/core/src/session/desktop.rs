@@ -87,8 +87,42 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
-    pub fn insert_answer(&mut self, text: &str) -> Result<(), String> {
-        self.send(ev::ANSWER_INSERT, &json!({"text":text}))
+    /// Capture verifies that its frame still describes this editable field.
+    /// The field identity stays local across the panel's activation.
+    pub fn editable_field(&mut self) -> Option<String> {
+        if self.cfg.mode != Mode::Drive
+            || self.capture_revoked()
+            || self.stopped
+            || self.b.capture.privacy_hold().is_some()
+            || self.b.capture.focused_password() != Some(false)
+        {
+            return None;
+        }
+        self.b
+            .capture
+            .editable_focus_identity()
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn insert_answer(&mut self, text: &str, original: Option<String>) -> Result<bool, String> {
+        if self.pending_insert.is_some() || self.stopped || self.capture_revoked() || self.capture_hold().is_some() {
+            return Ok(false);
+        }
+        match self.cfg.mode {
+            Mode::DryRun => (),
+            Mode::Drive => {
+                let Some(original) = original else { return Ok(false) };
+                if self.editable_field().as_ref() != Some(&original) {
+                    return Ok(false);
+                }
+                self.pending_insert = Some((original, text.into()));
+            }
+            _ => return Ok(false),
+        }
+        self.send(ev::ANSWER_INSERT, &json!({"text":text}))?;
+        Ok(true)
     }
 
     /// CLI history is consumed at exit. A resident client delivers events
