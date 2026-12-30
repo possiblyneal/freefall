@@ -1,6 +1,7 @@
 //! Private, newline-delimited desktop IPC. The parent owns the UI and the
 //! brain process. This child alone owns the microphone, portal and socket.
 mod audio;
+mod guide;
 #[cfg(feature = "pipewire")]
 mod microphone;
 mod runtime;
@@ -27,6 +28,7 @@ type Session = Client<WsTransport>;
 struct Settings {
     mode: Mode,
     private: Option<String>,
+    drive_output: Option<String>,
     microphone: Option<String>,
     live_provider: Option<String>,
     talk_shortcut: Option<String>,
@@ -227,7 +229,11 @@ fn run(args: &[String]) -> Result<(), String> {
     let private = settings.private.as_deref().filter(|s| !s.is_empty());
     let (backends, monitor, target) = if fake {
         let target = private.map(|_| freefall_client_core::runner::FAKE_TARGET);
-        (fakes::backends(target).0, monitor::ChannelMonitor::idle(), target)
+        let (backends, fixture) = fakes::backends(target);
+        if cfg.mode == Mode::Drive {
+            *fixture.focus.borrow_mut() = Some("fixture editor".into());
+        }
+        (backends, monitor::ChannelMonitor::idle(), target)
     } else {
         if display::detect(&|key| std::env::var(key).ok()) != display::DisplayServer::Wayland {
             return Err("The desktop session needs Wayland".into());
@@ -245,7 +251,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .unwrap_or_else(|| monitor::STOP_SHORTCUT_TRIGGER.into()),
             events,
         };
-        let mut real = crate::linux::build(cfg.mode, private, Some(shortcuts))?;
+        let mut real = crate::linux::build(cfg.mode, private, Some(shortcuts), settings.drive_output.as_deref())?;
         real.backends.capture.set_see_freefall(settings.see_freefall);
         if real.stops.shortcut.is_none() {
             shortcut_error(&real.stops.missing.join(". "));

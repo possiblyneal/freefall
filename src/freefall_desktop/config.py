@@ -61,6 +61,7 @@ DEFAULTS = dict(
     share="",
     speed=1,
     see_freefall=False,
+    companion=True,
 )
 
 

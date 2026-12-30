@@ -48,6 +48,55 @@ The tray also opens History and [Settings](SETTINGS.md). History keeps the lates
 your current session. Quit before removing the environment, application
 entry and icon. Turn off **Open Freefall at login** before uninstalling.
 
+## Choosing a display
+
+Share one full monitor in the Plasma picker for Guide or Background.
+Plasma may reuse a saved choice without showing the picker. To choose
+again, quit Freefall, remove only the saved screen choice at
+`~/.freefall/portal-restore/screencast-monitor.token` and reconnect.
+
+For Drive on multiple monitors, select a connector in Freefall before
+approving KDE’s desktop-wide remote control request. Freefall uses one
+video stream and requires the focused window to fit within that display
+for input. Reconnect to switch displays in Drive. After a layout change,
+reconnect in any mode to verify the new geometry.
+
+## Companion
+
+The Drop in **Freefall Controls** shows the session status beside Stop.
+Turn it off under **Settings → General → Show the Freefall companion**.
+Drive keeps Stop available with the companion hidden. A separate
+click-through Drop marks a verified Drive target if there is room beside
+it. The Drop stays still for reduced motion and uses the Plasma palette.
+
+For on-screen markers install Debian’s matching Qt packages
+`python3-pyside6.qtquick`, `qml6-module-qtquick`,
+`qml6-module-qtqml-workerscript` and `qml6-module-org-kde-layershell`.
+Without the layer module, controls still show status. Freefall masks its
+own surfaces unless **Let the model see Freefall** is enabled.
+
+## Guide
+
+Guide never sends input. The panel shows the answer and a plain text
+direction. On a verified shared display, the client can also show a
+labeled pointer, arrow, highlight or circle. It keeps the original v1
+command set and does not request the extended drawing protocol. The
+companion preference controls the Drop independently of Guide.
+
+Marks expire together after eight seconds without new ink. Stop,
+a sharing pause, loss of the source or disconnect clears them. An
+unverified frame gets no placement. If a mark would cover Stop or
+the layer module is unavailable, follow the direction in the panel.
+
+The design adapts upstream Freefall ideas for
+[vector marks](https://github.com/walidboulanouar/freefall/pull/3022),
+[frame-bound pointers](https://github.com/walidboulanouar/freefall/pull/2405),
+[click-through overlays](https://github.com/walidboulanouar/freefall/pull/1706),
+[text directions](https://github.com/walidboulanouar/freefall/pull/2806)
+and [v1 no-input tests](https://github.com/walidboulanouar/freefall/pull/879).
+The [spring animation](https://github.com/walidboulanouar/freefall/pull/3621)
+was reviewed for placement. The KDE marker is stationary.
+
 ## Connect an MCP client
 
 Start sharing and check the recipients in Freefall. When the desktop

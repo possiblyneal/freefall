@@ -218,12 +218,15 @@ impl Portal {
             // A session left open would keep its grant (and an indicator).
             close_session(&self.conn, &session);
         }
-        let (stream, fd, new_token) = started?;
+        let (mut streams, fd, new_token) = started?;
+        let stream = streams.pop().ok_or("the portal started no stream")?;
         Ok((
             PortalSession {
                 conn: self.conn.clone(),
                 handle: session,
                 stream,
+                #[cfg(feature = "pipewire")]
+                others: streams,
                 fd: Some(fd),
             },
             new_token,
@@ -236,7 +239,7 @@ impl Portal {
         private: bool,
         remote: bool,
         restore_token: Option<&str>,
-    ) -> Result<(Stream, OwnedFd, Option<String>), String> {
+    ) -> Result<(Vec<Stream>, OwnedFd, Option<String>), String> {
         let handle = ObjectPath::from(session);
         if remote {
             let token = self.token();
@@ -268,16 +271,17 @@ impl Portal {
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
-        if streams.len() != 1 {
-            return Err("the portal must grant exactly one stream".into());
+        if streams.is_empty() || (!remote && streams.len() != 1) {
+            return Err("the portal must grant exactly one stream for screen sharing".into());
         }
-        let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
-        if remote {
-            let devices = results.get("devices").and_then(|v| u32::try_from(v).ok());
-            validate_drive(&stream, devices, private)?;
-        }
-        if private {
-            portal::validate_private_source(&stream)?;
+        for stream in &streams {
+            if remote {
+                let devices = results.get("devices").and_then(|v| u32::try_from(v).ok());
+                validate_drive(stream, devices, private)?;
+            }
+            if private {
+                portal::validate_private_source(stream)?;
+            }
         }
         let new_token = results.get("restore_token").and_then(|v| match &**v {
             Value::Str(s) => Some(s.to_string()),
@@ -296,7 +300,7 @@ impl Portal {
             .body()
             .deserialize()
             .map_err(e)?;
-        Ok((stream, fd, new_token))
+        Ok((streams, fd, new_token))
     }
 }
 
@@ -320,7 +324,9 @@ fn source_options<'a>(
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token));
     o.insert("types", Value::from(portal::source_type(private)));
-    o.insert("multiple", Value::from(false));
+    // KDE RemoteDesktop combines monitors into a single workspace
+    // unless explicitly asked for separate output nodes.
+    o.insert("multiple", Value::from(remote && !private));
     if cursor_modes.is_some_and(|m| m & portal::CURSOR_EMBEDDED != 0) {
         o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
     }
@@ -434,6 +440,8 @@ pub struct PortalSession {
     conn: Connection,
     handle: OwnedObjectPath,
     pub stream: Stream,
+    #[cfg(feature = "pipewire")]
+    others: Vec<Stream>,
     /// The PipeWire remote; taken by the frame source.
     pub fd: Option<OwnedFd>,
 }
@@ -442,6 +450,13 @@ pub(crate) const WAITING_FOR_FRAME: &str = "Screen paused. Waiting for a fresh f
 pub(crate) const SHARING_REVOKED: &str = "The desktop stopped sharing or revoked permission";
 
 impl PortalSession {
+    #[cfg(feature = "pipewire")]
+    pub(crate) fn grants(&mut self) -> Vec<Stream> {
+        let mut streams = std::mem::take(&mut self.others);
+        streams.push(self.stream.clone());
+        streams
+    }
+
     fn active(&self) -> Result<(), String> {
         let reply = crate::bus::with_timeout(
             Duration::from_millis(200),
@@ -502,6 +517,9 @@ pub use crate::frames::{FrameRead, RawFrame};
 /// without waiting: in Private mode the source holds only drawn frames, and
 /// [`FrameSource::wait_frame`] is the one way pixels come out.
 pub trait FrameSource {
+    fn output(&self) -> &str {
+        ""
+    }
     fn take_frame(&self, timeout: Duration) -> Result<FrameRead, String>;
     fn discard_cached(&self);
     fn latest_size(&self) -> Result<Option<[u32; 2]>, String>;
@@ -664,6 +682,10 @@ impl Capture for PortalCapture {
     fn user_press(&self) -> Option<u64> {
         self.guard.counters().ok().map(|a| if a[4] == 1 { a[2] } else { 0 })
     }
+    fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
+        self.session.active().ok()?;
+        self.guard.visual_context()
+    }
     fn frame_focus_identity(&self) -> Option<String> {
         self.guard.frame.borrow().as_ref().map(|e| e.focus.clone())
     }
@@ -778,6 +800,12 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.grab_checked(plan, 0)
+    }
+}
+
+impl PortalCapture {
+    fn grab_checked(&mut self, plan: &CapturePlan, retries: u8) -> Result<Frame, String> {
         let before = self.before.take().ok_or(UNKNOWN)?;
         self.hold = None;
         let (f, presented) = match self.pending.take() {
@@ -820,15 +848,23 @@ impl Capture for PortalCapture {
         self.hold = Some(UNKNOWN);
         self.session.active()?;
         let after = self.guard.probe().inspect_err(|reason| self.hold = Some(*reason))?;
+        let previous = self.guard.frame.borrow().clone();
         if let Err(reason) = mask(
             &mut canvas,
             plan,
             self.see,
             &before,
             &after,
-            self.guard.frame.borrow().as_ref(),
+            previous.as_ref(),
             presented,
         ) {
+            // Mapping a Freefall layer changes KWin's scene. Discard that
+            // buffer and allow a repaint and a page flip before pausing.
+            // Every replacement still needs two stable probes and masking.
+            let retry = retries < 2
+                && before.focus == after.focus
+                && !after.secure
+                && (before.own != after.own || (retries > 0 && same_scene(&before, &after)));
             let before_stamp = before.presented;
             self.before = Some(retry_baseline(before, after));
             self.hold = Some(if presented <= before_stamp {
@@ -836,6 +872,15 @@ impl Capture for PortalCapture {
             } else {
                 reason
             });
+            if retry {
+                self.frames.discard_cached();
+                self.refresh();
+                if let Some(Ok((frame, _))) = &self.pending
+                    && [frame.width, frame.height] == [f.width, f.height]
+                {
+                    return self.grab_checked(plan, retries + 1);
+                }
+            }
             return Err(reason.into());
         }
         let now = Instant::now();
@@ -1847,6 +1892,7 @@ mod guarded_tests {
         assert!(validate_drive(&stream, Some(3), true).is_err());
         assert!(validate_drive(&stream, Some(3), false).is_ok());
         let options = source_options("test", false, None, true, Some("old"));
+        assert_eq!(options["multiple"], Value::from(true));
         assert!(!options.contains_key("restore_token"));
         assert!(!options.contains_key("persist_mode"));
     }
@@ -1988,6 +2034,8 @@ mod drive_tests {
                 source_type: Some(portal::SOURCE_MONITOR),
                 ..Default::default()
             },
+            #[cfg(feature = "pipewire")]
+            others: Vec::new(),
             fd: None,
         };
         let mut held = Held::default();

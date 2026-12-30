@@ -150,7 +150,17 @@ impl Desktop {
         self.windows.iter().find(|w| w.id == self.front).ok_or(UNKNOWN)
     }
 
-    fn check_action(&self, baseline: [u64; 5], modifiers: u32) -> Result<(), &'static str> {
+    fn on_output(&self, output: [i32; 4]) -> Result<(), &'static str> {
+        let [x, y, w, h] = self.front()?.rect;
+        let [left, top, width, height] = output.map(f64::from);
+        if x >= left && y >= top && x + w <= left + width && y + h <= top + height {
+            Ok(())
+        } else {
+            Err(OFF_TARGET)
+        }
+    }
+
+    fn check_action(&self, output: [i32; 4], baseline: [u64; 5], modifiers: u32) -> Result<(), &'static str> {
         if self.activity != baseline[0] || self.stop != baseline[1] || input_interrupted() {
             return Err(INTERRUPT);
         }
@@ -158,11 +168,11 @@ impl Desktop {
         if front.own || front.vault || !self.windows.iter().any(|w| w.indicator) || self.modifiers != modifiers {
             return Err(OFF_TARGET);
         }
-        Ok(())
+        self.on_output(output)
     }
 
-    fn check(&self, baseline: [u64; 5], op: &Op, modifiers: u32) -> Result<(), &'static str> {
-        self.check_action(baseline, modifiers)?;
+    fn check(&self, output: [i32; 4], baseline: [u64; 5], op: &Op, modifiers: u32) -> Result<(), &'static str> {
+        self.check_action(output, baseline, modifiers)?;
         let front = self.front()?;
         // Adapted from upstream #1347. A pointer must still hit the
         // intended window, even if a new surface appeared after motion.
@@ -197,25 +207,34 @@ impl Evidence {
     }
 }
 
-pub fn bind_display(stream: &mut Stream, outputs: &[i32]) -> Result<(), &'static str> {
-    let [x, y, w, h] = outputs else {
-        return Err("For password masking, share one display with a single enabled output.");
-    };
-    if stream.source_type != Some(SOURCE_MONITOR)
-        || stream.size != Some([*w, *h])
-        || *w <= 0
-        || *h <= 0
-        || stream.position.is_some_and(|p| p != [*x, *y])
+fn select_output(stream: &mut Stream, outputs: &[i32], names: &[String], output: &str) -> Result<u32, &'static str> {
+    let (rows, tail) = outputs.as_chunks::<4>();
+    if stream.source_type != Some(SOURCE_MONITOR) || output.is_empty() || names.len() != rows.len() || !tail.is_empty()
     {
         return Err(UNAVAILABLE);
     }
-    stream.position = Some([*x, *y]);
-    Ok(())
+    let mut selected = names.iter().enumerate().filter(|(_, name)| *name == output);
+    let (index, _) = selected
+        .next()
+        .ok_or("Choose one full monitor in the KDE picker and reconnect.")?;
+    let [x, y, w, h] = rows[index];
+    if selected.next().is_some()
+        || w <= 0
+        || h <= 0
+        || stream.size != Some([w, h])
+        || stream.position.is_some_and(|p| p != [x, y])
+    {
+        return Err(UNAVAILABLE);
+    }
+    stream.position = Some([x, y]);
+    Ok(index as u32)
 }
 
 pub struct Guard {
     owner: String,
+    generation: u64,
     display: Vec<i32>,
+    selected: Cell<Option<u32>>,
     pointer: Cell<Option<(f64, f64)>>,
     conn: Connection,
     parent: u32,
@@ -258,7 +277,9 @@ impl Guard {
     pub(crate) fn fixture(conn: Connection, owner: String) -> Self {
         Self {
             owner,
+            generation: 0,
             display: Vec::new(),
+            selected: Cell::default(),
             pointer: Cell::default(),
             bus: RefCell::new(DbusSource::fixture(conn.clone())),
             conn,
@@ -308,7 +329,9 @@ impl Guard {
         }
         let mut guard = Self {
             owner: owner.to_string(),
+            generation: 0,
             display: Vec::new(),
+            selected: Cell::default(),
             pointer: Cell::default(),
             conn,
             parent,
@@ -321,7 +344,7 @@ impl Guard {
                 .counters()
                 .map_err(|_| "Freefall needs the KWin safety plugin to verify capture and user takeover")?,
         );
-        guard.display = guard.outputs()?;
+        (guard.generation, guard.display) = guard.outputs()?;
         Ok(guard)
     }
 
@@ -352,15 +375,21 @@ impl Guard {
         Ok(layout)
     }
 
-    fn outputs(&self) -> Result<Vec<i32>, &'static str> {
-        self.read("outputs", &())?
+    fn outputs(&self) -> Result<(u64, Vec<i32>), &'static str> {
+        let data = self.read("outputLayout", &())?;
+        let (generation, rows) = data.split_first().ok_or(UNAVAILABLE)?;
+        let layout = rows
             .iter()
             .map(|n| n.parse().map_err(|_| UNAVAILABLE))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((generation.parse().map_err(|_| UNAVAILABLE)?, layout))
     }
 
-    pub fn bind(&self, stream: &mut Stream) -> Result<(), &'static str> {
-        bind_display(stream, &self.display)
+    pub fn bind(&self, stream: &mut Stream, output: &str) -> Result<(), &'static str> {
+        let names = self.read("outputNames", &(self.generation,))?;
+        self.selected
+            .set(Some(select_output(stream, &self.display, &names, output)?));
+        Ok(())
     }
 
     pub fn activity(&self) -> u64 {
@@ -423,7 +452,8 @@ impl Guard {
     }
 
     fn desktop(&self, op: Option<&Op>) -> Result<Desktop, &'static str> {
-        if self.outputs()? != self.display {
+        let (generation, rows) = self.outputs()?;
+        if generation != self.generation || rows != self.display {
             return Err(UNAVAILABLE);
         }
         let point = match op {
@@ -434,7 +464,14 @@ impl Guard {
             }
             _ => (0., 0., 0),
         };
-        Desktop::parse(&self.read("snapshotV2", &point)?, self.parent).ok_or(UNKNOWN)
+        let args = (
+            point.0,
+            point.1,
+            point.2,
+            self.selected.get().ok_or(UNAVAILABLE)?,
+            generation,
+        );
+        Desktop::parse(&self.read("snapshotV3", &args)?, self.parent).ok_or(UNKNOWN)
     }
 
     fn inspect(&self, desk: &Desktop) -> Result<Evidence, &'static str> {
@@ -505,6 +542,20 @@ impl Guard {
         Ok((fresh.focus, desktop))
     }
 
+    fn selected_rect(&self) -> Result<[i32; 4], &'static str> {
+        let index = self.selected.get().ok_or(UNAVAILABLE)? as usize;
+        self.display.as_chunks::<4>().0.get(index).copied().ok_or(UNAVAILABLE)
+    }
+
+    pub fn visual_context(&self) -> Option<(String, Vec<Rect>)> {
+        let (fresh, desk) = self.checked_probe(None).ok()?;
+        desk.on_output(self.selected_rect().ok()?).ok()?;
+        if fresh.secure {
+            return None;
+        }
+        Some((fresh.focus.clone(), fresh.masks(true, false)))
+    }
+
     pub fn verify(&self) -> Result<String, &'static str> {
         self.verified(None).map(|(focus, _)| focus)
     }
@@ -514,7 +565,7 @@ impl Guard {
         if desk.buttons != 0 {
             return Err(INTERRUPT);
         }
-        desk.check_action(self.last.get(), 0)
+        desk.check_action(self.selected_rect()?, self.last.get(), 0)
     }
 
     pub fn before(&self, op: &Op, held: &freefall_client_core::plan::Held) -> Result<(), &'static str> {
@@ -532,7 +583,7 @@ impl Guard {
                     _ => 0,
                 }
             });
-        desk.check(self.last.get(), op, modifiers)?;
+        desk.check(self.selected_rect()?, self.last.get(), op, modifiers)?;
         if let Op::Motion { x, y } = op {
             self.pointer.set(Some((*x, *y)));
         }
@@ -543,6 +594,52 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Layout(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+    #[zbus::interface(name = "ai.freefall.Guard")]
+    impl Layout {
+        #[zbus(name = "outputNames")]
+        fn names(&self, generation: u64) -> Vec<String> {
+            assert_eq!(generation, 7);
+            vec!["DP-1".into(), "DP-2".into()]
+        }
+        #[zbus(name = "outputLayout")]
+        fn outputs(&self) -> Vec<String> {
+            let generation = self.0.load(std::sync::atomic::Ordering::Relaxed);
+            [generation as i32, 0, 0, 1920, 1080, -1280, -100, 1280, 720]
+                .map(|v| v.to_string())
+                .to_vec()
+        }
+        #[zbus(name = "snapshotV3")]
+        fn snapshot(&self, _x: f64, _y: f64, _kind: u32, selected: u32, generation: u64) -> Vec<String> {
+            assert_eq!((selected, generation), (1, 7));
+            [
+                "-1200",
+                "0",
+                "100",
+                "100",
+                "2",
+                "42",
+                "0",
+                "0",
+                "0",
+                "front",
+                "front",
+                "0",
+                "front",
+                &std::process::id().to_string(),
+                "editor",
+                "editor",
+                "-1200",
+                "0",
+                "100",
+                "100",
+                "0",
+            ]
+            .map(String::from)
+            .to_vec()
+        }
+    }
 
     #[test]
     fn wayland_peer_refuses_a_full_listener_without_waiting() {
@@ -595,22 +692,58 @@ mod tests {
     }
 
     #[test]
-    fn missing_position_needs_one_matching_output_and_never_widens_private() {
+    fn twins_need_the_granted_output_name_even_if_a_region_has_the_same_size() {
         let mut s = Stream {
             source_type: Some(SOURCE_MONITOR),
-            size: Some([1280, 720]),
+            size: Some([1200, 900]),
             ..Default::default()
         };
-        let one = [-1280, 0, 1280, 720];
-        assert!(bind_display(&mut s, &[]).is_err());
-        assert!(bind_display(&mut s, &[one, one].concat()).is_err());
-        assert!(bind_display(&mut s, &[0, 0, 1920, 1080]).is_err());
-        bind_display(&mut s, &one).unwrap();
-        assert_eq!(s.position, Some([-1280, 0]));
-        assert!(bind_display(&mut s, &[0, 0, 1280, 720]).is_err());
+        let displays = [0, 0, 1200, 900, -1200, -25, 1200, 900];
+        let names = ["DP-1".to_string(), "DP-2".to_string()];
+        assert!(select_output(&mut s, &displays, &names, "0,0 1200x900").is_err());
+        assert!(select_output(&mut s, &displays, &names, "").is_err());
+        assert_eq!(select_output(&mut s, &displays, &names, "DP-2"), Ok(1));
+        assert_eq!(s.position, Some([-1200, -25]));
+        assert!(select_output(&mut s, &displays, &names, "DP-1").is_err());
+        assert!(select_output(&mut s, &displays, &["DP-2".into(), "DP-2".into()], "DP-2").is_err());
         s.source_type = Some(crate::portal::SOURCE_WINDOW);
-        assert!(bind_display(&mut s, &one).is_err());
+        assert!(select_output(&mut s, &displays, &names, "DP-2").is_err());
     }
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn selected_output_clock_expires_even_if_hotplug_restores_the_same_geometry() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let bus = crate::test_bus::TestBus::start();
+        let generation = Arc::new(AtomicU64::new(7));
+        let builder = bus
+            .connection()
+            .serve_at("/FreefallGuard", Layout(generation.clone()))
+            .unwrap();
+        let service = crate::bus::connect(builder, Duration::from_secs(10)).unwrap();
+        let mut guard = Guard::fixture(bus.connect(), service.unique_name().unwrap().to_string());
+        (guard.generation, guard.display) = guard.outputs().unwrap();
+        let mut stream = Stream {
+            size: Some([1280, 720]),
+            source_type: Some(SOURCE_MONITOR),
+            ..Default::default()
+        };
+        guard.bind(&mut stream, "DP-2").unwrap();
+        assert_eq!(guard.desktop(None).unwrap().presented, 42);
+        let map = freefall_client_core::plan::Mapping {
+            region: stream.bounds(None).unwrap(),
+            frame: [1920, 1080],
+        };
+        let (x, y) = map.to_global(301, 151).unwrap();
+        assert_eq!((x, y), (-1079., 1.));
+        let [left, top] = stream.origin(false);
+        assert_eq!((x - left, y - top), (201., 101.));
+        generation.store(8, Ordering::Relaxed);
+        assert!(guard.desktop(Some(&Op::Motion { x, y })).is_err());
+    }
+
     #[test]
     fn takeover_overlay_and_hit_are_required_even_with_the_right_focus() {
         let pid = std::process::id().to_string();
@@ -622,16 +755,21 @@ mod tests {
         .to_vec();
         let mut desk = Desktop::parse(&raw, 0).unwrap();
         let op = Op::Motion { x: 20., y: 20. };
+        let output = [0, 0, 40, 40];
         desk.windows[0].own = false;
-        assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_err());
-        assert!(desk.check_action([3, 0, 0, 0, 0], 0).is_err());
+        assert!(desk.check(output, [3, 0, 0, 0, 0], &op, 0).is_err());
+        assert!(desk.check_action(output, [3, 0, 0, 0, 0], 0).is_err());
         desk.windows[0].indicator = true;
-        assert!(desk.check_action([3, 0, 0, 0, 0], 0).is_ok());
-        assert!(desk.check_action([2, 0, 0, 0, 0], 0).is_err());
-        assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_ok());
-        assert_eq!(desk.check([2, 0, 0, 0, 0], &op, 0), Err(INTERRUPT));
+        for outside in [[-1200, -25, 1200, 900], [-1200, -25, 1220, 900]] {
+            assert_eq!(desk.check_action(outside, [3, 0, 0, 0, 0], 0), Err(OFF_TARGET));
+            assert_eq!(desk.check(outside, [3, 0, 0, 0, 0], &op, 0), Err(OFF_TARGET));
+        }
+        assert!(desk.check_action(output, [3, 0, 0, 0, 0], 0).is_ok());
+        assert!(desk.check_action(output, [2, 0, 0, 0, 0], 0).is_err());
+        assert!(desk.check(output, [3, 0, 0, 0, 0], &op, 0).is_ok());
+        assert_eq!(desk.check(output, [2, 0, 0, 0, 0], &op, 0), Err(INTERRUPT));
         desk.hit = "overlay".into();
-        assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_err());
+        assert!(desk.check(output, [3, 0, 0, 0, 0], &op, 0).is_err());
         raw[2] = "41".into();
         assert!(Desktop::parse(&raw, 0).is_none());
         raw[2] = "40".into();

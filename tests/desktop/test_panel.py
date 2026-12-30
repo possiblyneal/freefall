@@ -482,6 +482,95 @@ def test_missing_disclosure_id_cannot_authorize(panel):
     assert "disclosure" in view.message.text()
 
 
+def test_companion_tracks_session_and_hiding_keeps_stop(panel):
+    view, sent = panel
+    view.receive(dict(type="ready"))
+    buddy = view.activity.buddy
+    for status in ("Ready", "Listening", "Thinking", "Working", "Paused", "Error", "Done"):
+        if status == "Listening":
+            view.receive(dict(type="microphone", on=True))
+        view.receive(dict(type="computer.label.updated", label=status))
+        assert buddy.isVisible() and status in buddy.accessibleName()
+        assert buddy.focusPolicy() == Qt.NoFocus and buddy.testAttribute(Qt.WA_TransparentForMouseEvents)
+    view.p.set("companion", False)
+    view.refresh()
+    assert buddy.isHidden() and view.activity.basic.isVisible()
+    view.receive(dict(type="cancelled"))
+    assert not view.activity.isVisible()
+    view.p.set("companion", True)
+    view.refresh()
+    view.receive(dict(type="reconnecting"))
+    assert not buddy.isVisible()
+    assert not sent
+
+
+def test_guide_text_stays_through_done_and_clears_on_stop_hold_disconnect(panel):
+    view, sent = panel
+    view.p.set("mode", "guide")
+    view.p.set("companion", False)
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="say", text="Select Search"))
+    assert view.insert_button.isHidden()
+    view.insert()
+    assert not sent
+    for end in (
+        dict(type="visual_clear"),
+        dict(type="cancelled"),
+        dict(type="capture_hold", message="Paused"),
+        dict(type="reconnecting"),
+    ):
+        view.receive(dict(type="capture_hold", message=""))
+        view.receive(dict(type="guide", direction="Look for Search near the top left."))
+        view.receive(dict(type="computer.label.updated", label="Done"))
+        assert view.direction.text().startswith("Look for Search") and not view.direction.isHidden()
+        view.receive(end)
+        assert view.direction.isHidden() and not view.direction.text()
+
+
+@pytest.mark.parametrize("mode,kind", [("guide", "guide"), ("drive", "companion")])
+def test_stop_discards_buffered_guide_and_companion_until_last_ack(panel, mode, kind):
+    view, _ = panel
+    view.p.select("ollama")
+    view.p.set("drive_consent", True)
+    view.p.set("mode", mode)
+    view.receive(dict(type="ready"))
+    painted = []
+    view.layers.guide = view.layers.target = painted.append
+    mark = dict(type=kind, direction="Look for File", region=[0, 0, 800, 600])
+    view.stop()
+    view.stop()
+    for _ in range(2):
+        view.receive(mark)
+        assert not painted and view.direction.isHidden() and not view.direction.text()
+        view.receive(dict(type="cancelled"))
+    view.receive(mark)
+    assert painted == [mark]
+    assert view.direction.isHidden() == (mode == "drive")
+
+
+def test_resting_label_does_not_interrupt_guide_completion_or_error(panel):
+    view, sent = panel
+    view.p.set("mode", "guide")
+    view.receive(dict(type="ready"))
+    task = dict(type="task.updated", task_id=4, title="Guide")
+    view.receive(dict(task, state="active"))
+    view.receive(dict(type="guide", direction="Look for File"))
+    view.receive(dict(type="guide", direction="Look for Save"))
+    view.receive(dict(task, state="done"))
+    view.receive(dict(type="computer.label.updated", label="Listening"))
+    assert view.activity.buddy.status == "Done"
+    assert view.direction.text() == "Look for File\nLook for Save"
+    view.receive(dict(type="microphone", on=True, live=True))
+    assert view.activity.buddy.status == "Listening" and not view.direction.text()
+    view.receive(dict(type="microphone", on=False, live=True))
+    assert view.activity.buddy.status == "Ready"
+    view.receive(dict(task, state="active"))
+    view.receive(dict(type="error", message="Stopped"))
+    view.receive(dict(task, state="done"))
+    view.receive(dict(type="computer.label.updated", label="Listening"))
+    assert view.activity.buddy.status == "Error"
+
+
 def test_reply_speech_is_opt_in_final_once_and_interruptible(panel, monkeypatch, tmp_path):
     from freefall_desktop import speech
 

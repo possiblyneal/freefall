@@ -498,6 +498,33 @@ fn declined_live_disclosure_resets_switch_without_sending_audio() {
 }
 
 #[test]
+fn only_an_executed_drive_click_reaches_the_companion() {
+    let mut d = Desktop::with_settings(json!({"type":"start","mode":"drive","drive_consent":true}));
+    let mut b = d.ready(false);
+    for (id, confirmed) in [("click", false), ("unapproved", true)] {
+        let seq = b.expect("screen");
+        b.say(
+            "computer.commands",
+            json!({"cmds":[{"cmd_id":id,"line":"click 15 15","frame_seq":seq,"confirmed":confirmed,"mode":"drive"}]}),
+        );
+        let receipt = b.expect("computer.command.results");
+        assert_eq!(receipt["results"][0]["ok"], !confirmed, "{receipt}");
+        let mut markers = Vec::new();
+        let start = Instant::now();
+        loop {
+            let event = d.events.recv_timeout(LIMIT.saturating_sub(start.elapsed())).unwrap();
+            if event["type"] == "computer.commands" {
+                break;
+            }
+            if event["type"] == "companion" {
+                markers.push(event["point"].clone());
+            }
+        }
+        assert_eq!(markers.len(), if confirmed { 0 } else { 1 }, "{markers:?}");
+    }
+}
+
+#[test]
 fn insert_is_one_safe_line_and_reports_the_command_result() {
     let mut d = Desktop::new();
     let mut b = d.ready(false);

@@ -16,11 +16,8 @@
 //! That holds for key names too: `press pgdn` is `press pagedown`
 //! (`KEY_ALIASES`). Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Linux desktop shows v1 Guide ink. Do not advertise the richer draw
+//! capability until its complete grammar and event contract are supported.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -335,6 +332,51 @@ fn canonical(verb: &str) -> &str {
     }
 }
 
+/// Only the coordinate forms in GUIDE_PROMPT_V1. Never interpret a pointer
+/// delegation, an element reference or a richer draw command as a position.
+pub enum Guide {
+    Point(i64, i64, String),
+    Arrow(i64, i64, i64, i64),
+    Highlight(i64, i64, i64, i64),
+    Circle(i64, i64, i64),
+    Clear,
+}
+
+pub fn guide(line: &str) -> Option<Guide> {
+    let line = line.trim();
+    let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let (numbers, label) = rest.split_at(rest.find(['"', '\'']).unwrap_or(rest.len()));
+    let mut coords = tokens(numbers.trim_end().strip_suffix(':').unwrap_or(numbers));
+    let mut next = || int(coords.next()).ok().filter(|v| *v >= 0);
+    let mark = match verb.to_ascii_lowercase().as_str() {
+        "point" => {
+            let text = unquote(label).ok()?;
+            if (!label.is_empty() && !is_quoted(label))
+                || text.chars().count() > 120
+                || text
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            {
+                return None;
+            }
+            Guide::Point(next()?, next()?, text)
+        }
+        _ if !label.is_empty() => return None,
+        "arrow" => {
+            let (x, y, u, v) = (next()?, next()?, next()?, next()?);
+            if (x, y) == (u, v) {
+                return None;
+            }
+            Guide::Arrow(x, y, u, v)
+        }
+        "highlight" => Guide::Highlight(next()?, next()?, next().filter(|v| *v > 0)?, next().filter(|v| *v > 0)?),
+        "circle" => Guide::Circle(next()?, next()?, next().filter(|v| *v > 0)?),
+        "clear" if rest.is_empty() => Guide::Clear,
+        _ => return None,
+    };
+    coords.next().is_none().then_some(mark)
+}
+
 pub fn parse(line: &str) -> Result<Line, String> {
     let line = line.trim();
     let end = line
@@ -433,6 +475,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
+        "arrow" | "highlight" | "circle" | "clear" if guide(line).is_some() => Line::NoInput { verb: verb.into() },
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
