@@ -1325,7 +1325,7 @@ class Session:
                 # companies, and before any request it queued.
                 self.start_warming()
             case "answer.insert":
-                await self.insert_answer(d.get("text"))
+                await self.insert_answer(d.get("text"), d.get("element"))
             case "draw.event":
                 self.draw_event(d)
             case "live.start":
@@ -3045,8 +3045,8 @@ class Session:
             finally:
                 await self.label("Listening")
 
-    async def insert_answer(self, text):
-        """Type an answer Freefall gave into the focused field: one `type`
+    async def insert_answer(self, text, element=None):
+        """Type an answer into the focused field or a verified Background element: one `type`
         line through the same path as MCP act (safety gate, current mode,
         client acknowledgement). Runs as the session job so Stop cancels it."""
         if not isinstance(text, str):
@@ -3072,7 +3072,32 @@ class Session:
                 await self.fresh()
                 brain = self.brain()
                 brain.inserting = True
-                result = await brain.raw(["type " + quote(text)])
+                if element is None:
+                    result = await brain.raw(["type " + quote(text)])
+                else:
+                    # Assess the actual Background destination, independently
+                    # of keyboard focus. The client checks the same reference.
+                    if (
+                        self.mode != "background"
+                        or resolve_platform(self.platform) != "linux"
+                        or not self.private_capture
+                        or not isinstance(element, dict)
+                        or type(n := element.get("n")) is not int
+                    ):
+                        return result
+
+                    def verify(table):
+                        if (
+                            table is None
+                            or table.table != element.get("table")
+                            or (table.get(n) or {}).get("role") != "field"
+                        ):
+                            raise ValueError("stale insertion field")
+
+                    try:
+                        result = await brain.raw([f"type #{n} " + quote(text)], check=verify)
+                    except ValueError:
+                        return result
                 return result
             except AgentActing as exc:
                 # Say why first; the insert error below still closes the app's note.

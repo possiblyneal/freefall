@@ -130,6 +130,7 @@ class Panel(QWidget):
         self.tasks = {}
         self.session = 0
         self.final_answer = None
+        self.background_destination = False
         self.answer_revision = 0
         self.inserting = None
         self.insert_used = False
@@ -204,9 +205,7 @@ class Panel(QWidget):
         card.addWidget(self.text)
         self.copy_button = button("Copy", self.copy, "edit-copy")
         self.insert_button = button("Insert", self.insert)
-        self.insert_button.setToolTip(
-            "Return to the original field to insert one line. Freefall checks the field again."
-        )
+        self.insert_button.setToolTip("Insert one line in the original field. Freefall checks the field again.")
         self.copy_note = label()
         self.report_button = button("Copy a report", self.report)
         card.addWidget(
@@ -282,7 +281,7 @@ class Panel(QWidget):
             and not self.current
             and self.inserting is None
             and not self.insert_used
-            and p.mode in ("dry-run", "drive")
+            and self.can_insert()
         )
         self.ask.setEnabled(not self.pending and not self.held)
         for mode, b in zip(MODES, self.mode_box.group.buttons()):
@@ -392,6 +391,9 @@ class Panel(QWidget):
             lines.append(f"Last task steps: {len(last['steps'])}")
         self.copy_text("\n".join(lines))
 
+    def can_insert(self):
+        return self.p.mode in ("dry-run", "drive") or (self.p.mode == "background" and self.background_destination)
+
     def insert(self):
         if self.p.mode == "guide":
             return
@@ -405,7 +407,7 @@ class Panel(QWidget):
             or self.current
             or self.pending_stops
             or self.held
-            or self.p.mode not in ("dry-run", "drive")
+            or not self.can_insert()
         ):
             return
         text = insert_text(self.final_answer)[:MAX_TYPE_CHARS]
@@ -421,7 +423,7 @@ class Panel(QWidget):
         def send():
             if generation != self.session or revision != self.answer_revision:
                 return
-            if self.connected and not self.held and not self.isVisible() and self.p.mode in ("dry-run", "drive"):
+            if self.connected and not self.held and not self.isVisible() and self.can_insert():
                 if self.runtime.send("insert", text=text):
                     self.inserting = revision
                     self.copy_note.setText("Inserting")
@@ -569,10 +571,11 @@ class Panel(QWidget):
 
     def clear_answer(self):
         self.answer_revision += 1
+        self.background_destination = False
         self.final_answer = None
         self.answer.hide()
 
-    def show_answer(self, text, problem=False, partial=False):
+    def show_answer(self, text, problem=False, partial=False, destination=False):
         self.clear_answer()
         if text.strip():
             self.text.setText(text.strip())
@@ -580,9 +583,10 @@ class Panel(QWidget):
             self.answer.setTitle("What happened" if problem else "Answer")
             if not problem and not partial:
                 self.final_answer = text.strip()
+                self.background_destination = self.p.mode == "background" and destination
                 self.insert_used = False
             self.copy_button.setVisible(self.final_answer is not None)
-            self.insert_button.setVisible(self.final_answer is not None and self.p.mode in ("dry-run", "drive"))
+            self.insert_button.setVisible(self.final_answer is not None and self.can_insert())
             self.refresh()
             self.report_button.setVisible(problem)
             self.answer.show()
@@ -767,6 +771,9 @@ class Panel(QWidget):
                 self.runtime.speech.microphone(False)
                 self.session += 1
                 self.inserting = None
+                if self.p.mode == "background":
+                    self.background_destination = False
+                    self.insert_button.hide()
                 if self.p.mode == "drive":
                     self.insert_used = True
                 self.pending.clear()
@@ -864,7 +871,10 @@ class Panel(QWidget):
                 self.clear_answer()
                 return
             self.show_answer(
-                message if kind == "error" else data.get("text", ""), kind == "error", kind == "say.partial"
+                message if kind == "error" else data.get("text", ""),
+                kind == "error",
+                kind == "say.partial",
+                destination=data.get("can_insert") is True,
             )
             if kind == "error":
                 self.inserting = None

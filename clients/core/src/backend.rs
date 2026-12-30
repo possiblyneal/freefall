@@ -111,6 +111,9 @@ pub enum AxAction {
 /// Local Background editing. Binding a field never requests keyboard focus.
 pub enum FieldEdit<'a> {
     Bind,
+    /// A Background answer may be inserted into an empty field too.
+    Destination,
+    Answer(&'a str),
     /// Validate the entire range for local replacement. Leave PRIMARY untouched.
     SelectAll,
     Replace(&'a str),

@@ -165,7 +165,16 @@ It never activates another window or changes mode to type. If the field cannot
 be verified, use **Copy** and paste manually. An uncertain result can
 mean input already arrived. Check the field before pasting.
 
-Dry-run simulates insertion. Guide and Background offer Copy only.
+In Background, share an app with one visible, enabled text field.
+**Insert** appears on a final reply when Freefall can verify the same
+editable field and contents as when you asked. A password field,
+selected text or ambiguous destination rules out insertion. After the
+usual safety and approval checks, Freefall checks the process, field and
+contents again and uses AT-SPI to insert one line at the caret. It leaves
+the foreground app, clipboard and selection alone. If the result is
+uncertain, check the field before using **Copy**.
+
+Dry-run simulates insertion. Guide offers Copy only.
 The worker remembers the field locally. If the panel was already
 open when Drive connected, close it and focus the field before
 starting a request. Drive pauses screen updates for the open command
