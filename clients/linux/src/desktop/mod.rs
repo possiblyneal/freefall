@@ -59,6 +59,12 @@ enum Command {
     Text {
         text: String,
     },
+    Memory {
+        text: String,
+    },
+    Replay {
+        text: String,
+    },
     Insert {
         text: String,
     },

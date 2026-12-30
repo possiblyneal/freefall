@@ -348,6 +348,9 @@ impl Runtime {
             if self.confirmation.as_deref() != c.pending_confirmation_id() {
                 self.close_confirmation();
             }
+            for result in &c.results {
+                emit(json!({"type":"step_result","cmd_id":result.cmd_id,"ok":result.ok}));
+            }
             c.clear_history();
         }
     }
@@ -420,6 +423,7 @@ impl Runtime {
                 self.stopping.fetch_sub(1, Ordering::AcqRel);
             }
             Command::Key(Shortcut::Changed) => self.voice.binding_changed(c)?,
+            Command::Memory { text } => c.set_memory(&text)?,
             Command::Key(Shortcut::Open) => emit(json!({"type":"open"})),
             _ if self.stopping.load(Ordering::Acquire) > 0 || self.hold.is_some() => {}
             Command::Confirm { id, allow } if c.pending_confirmation_id() == Some(id.as_str()) => {
@@ -432,6 +436,15 @@ impl Runtime {
                 Session::reset_input_interrupt();
                 c.resume_input();
                 c.send_text(&text)?;
+            }
+            Command::Replay { text } if !text.trim().is_empty() => {
+                if c.cfg.mode != Mode::DryRun {
+                    error("Replay requires Dry-run");
+                } else {
+                    Session::reset_input_interrupt();
+                    c.resume_input();
+                    c.replay(&text)?;
+                }
             }
             Command::Insert { text } if c.cfg.mode != Mode::Guide => {
                 let text = insert_text(&text);
@@ -536,21 +549,23 @@ impl Runtime {
                     .cmds
                     .iter()
                     .filter_map(|cmd| {
-                        let verb = cmd.line.split_whitespace().next()?;
-                        matches!(
-                            verb,
-                            "click"
-                                | "double"
-                                | "move"
-                                | "drag"
-                                | "scroll"
-                                | "type"
-                                | "press"
-                                | "hold"
-                                | "release"
-                                | "open"
-                        )
-                        .then(|| json!({"line":verb}))
+                        use freefall_client_core::lines::{Line, parse};
+                        let verb = match parse(&cmd.line).ok()? {
+                            Line::Click { .. } => "click",
+                            Line::Double { .. } => "double",
+                            Line::Move { .. } => "move",
+                            Line::Drag { .. } => "drag",
+                            Line::Scroll { .. } => "scroll",
+                            Line::Type { .. } | Line::TypeElement { .. } => "type",
+                            Line::Press { .. } | Line::PressElement { .. } => "press",
+                            Line::Hold { .. } => "hold",
+                            Line::Release { .. } => "release",
+                            Line::Open { .. } => "open",
+                            Line::FocusElement { .. } => "focus",
+                            Line::Wait { .. } => "wait",
+                            Line::NoInput { .. } => return None,
+                        };
+                        Some(json!({"line":verb,"cmd_id":cmd.cmd_id}))
                     })
                     .collect();
                 if !steps.is_empty() {
@@ -597,13 +612,13 @@ impl Runtime {
     }
 }
 
-// A privacy hold waits for recovery. A compositor that cannot deliver
-// its first buffer must not strand a new session or its queued requests.
 fn completed(results: &[freefall_client_core::protocol::CommandResult], id: &str) -> bool {
     let mut matching = results.iter().filter(|r| r.cmd_id == id);
     matching.next().is_some_and(|r| r.ok) && matching.next().is_none()
 }
 
+// A privacy hold waits for recovery. A compositor that cannot deliver
+// its first buffer must not strand a new session or its queued requests.
 fn first_frame(hold: Option<&str>, elapsed: Duration) -> Result<bool, &'static str> {
     match hold {
         None | Some(crate::portal_dbus::WAITING_FOR_FRAME) if elapsed >= crate::portal::FIRST_FRAME_TIMEOUT => {

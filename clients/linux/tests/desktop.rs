@@ -508,7 +508,10 @@ fn insert_is_one_safe_line_and_reports_the_command_result() {
         json!({"cmds":[{"cmd_id":"type1","line":"type \"a b\"","seq":1}]}),
     );
     // Progress names the action without exposing its arguments to the UI.
-    assert_eq!(d.event("computer.commands")["data"], json!({"cmds":[{"line":"type"}]}));
+    assert_eq!(
+        d.event("computer.commands")["data"],
+        json!({"cmds":[{"line":"type","cmd_id":"type1"}]})
+    );
     let result = b.expect("computer.command.results");
     assert_eq!(result["results"][0]["cmd_id"], "type1");
     assert_eq!(d.event("inserted"), json!({"type":"inserted","ok":true,"dry_run":true}));
@@ -573,4 +576,32 @@ fn another_cancel_invalidates_live_consent_even_when_already_stopped() {
     d.event("cancelled");
     d.send(json!({"type":"stop"}));
     d.event("stopped");
+}
+
+#[test]
+fn history_replay_requires_dry_run_and_keeps_model_origin() {
+    let mut d = Desktop::new();
+    let mut b = d.ready(false);
+    d.send(json!({"type":"replay","text":"Open Calendar"}));
+    assert_eq!(
+        b.expect("input.text.append"),
+        json!({"text":"Open Calendar","replay":true})
+    );
+
+    let mut live = Desktop::with_settings(json!({"type":"start","mode":"background"}));
+    let _brain = live.ready(false);
+    live.send(json!({"type":"replay","text":"Open Calendar"}));
+    assert!(live.event("error")["message"].as_str().unwrap().contains("Dry-run"));
+}
+
+#[test]
+fn memory_sync_and_clear_precede_the_next_request() {
+    let mut d = Desktop::new();
+    let mut b = d.ready(false);
+    for text in ["I prefer Kate", ""] {
+        d.send(json!({"type":"memory","text":text}));
+        d.send(json!({"type":"text","text":"plan"}));
+        assert_eq!(b.expect("memory.set")["text"], text);
+        b.expect("input.text.append");
+    }
 }
