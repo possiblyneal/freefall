@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout, QLineEdit, QLi
 
 from .settings import button, row, label
 
-ACTIONS = {"click", "double", "move", "drag", "scroll", "type", "press", "hold", "release", "open"}
+ACTIONS = {"wait", "focus", "click", "double", "move", "drag", "scroll", "type", "press", "hold", "release", "open"}
 CLOCKS = dict(obs="See", net="Send", inf="Think", disp="Act", app="App", fb="Check")
 
 
@@ -106,12 +106,12 @@ class History(QWidget):
 
 def saved_task(task):
     # Command arguments stay in Rust. When a type step may be echoed in
-    # another field, omit free text from disk for the entire task.
+    # another field, omit notes from disk. Keep unrelated requests replayable.
     record = {k: task[k] for k in ("title", "start", "state", "mode", "notes")}
     record["end"] = task.get("end", time())
     record["actions"] = [{k: a[k] for k in ("verb", "ok", "clock")} for a in task["actions"]]
     if any(a["verb"] == "type" for a in task["actions"]):
-        record.update(title="[typed text]", notes=[])
+        record["notes"] = []
     return record
 
 

@@ -514,3 +514,12 @@ def test_history_retains_unfinished_and_restarts_with_private_records(panel):
     assert "Task 202" in other.recent.text()
     assert (view.p.directory / "history.json").stat().st_mode & 0o777 == 0o600
     other.deleteLater()
+
+
+def test_history_single_note_and_typing_aliases(panel):
+    view, _ = panel
+    view.task(dict(task_id="a", title="Sign in", state="active", notes="One note"))
+    view.task(dict(task_id="a", title="Sign in", state="done", notes=None))
+    assert "One note" in view.history.detail.toPlainText()
+    view.task(dict(task_id="b", title='write "example"', state="done"))
+    assert "example" not in view.archive.read_text()

@@ -360,6 +360,7 @@ class Panel(QWidget):
     def replay(self, task):
         if (
             self.current
+            or self.status.text() in ("Thinking", "Working", "Waiting", "Listening")
             or self.held
             or self.pending
             or self.live.isChecked()
@@ -406,8 +407,11 @@ class Panel(QWidget):
                 self.retry()
 
     def stop(self):
-        self.reset_task()
+        self.activity.cancel()
+        if self.consent:
+            self.consent.reject()
         self.runtime.send("cancel")
+        self.reset_task()
 
     def reset_task(self):
         self.activity.cancel()
@@ -482,8 +486,14 @@ class Panel(QWidget):
     def task(self, data):
         key = (self.connection, str(data["task_id"]))
         t = self.tasks.setdefault(key, dict(start=time(), steps=[], actions=[], mode=self.p.mode))
-        t.update(title=redact(data["title"]), state=data["state"], notes=[redact(n) for n in data.get("notes", [])])
-        if re.search(r"(?i)\b(type|typing|paste|password|passcode|secret|token|api key)\b", t["title"]):
+        notes = data.get("notes")
+        if isinstance(notes, str):
+            notes = [notes]
+        if notes is not None:
+            t["notes"] = [redact(n) for n in notes]
+        t.setdefault("notes", [])
+        t.update(title=redact(data["title"]), state=data["state"])
+        if re.search(r"(?i)\b(type|write|typing|paste|password|passcode|secret|token|api key)\b", t["title"]):
             t.update(title="type [typed text]" if t["title"].lower().startswith("type ") else "[redacted]", notes=[])
         if t["state"] in ("done", "stopped"):
             t.setdefault("end", time())
@@ -625,7 +635,7 @@ class Panel(QWidget):
                                 for k in CLOCKS
                                 if isinstance(data.get(k), (float, int)) and 0 <= data[k] < 1e10
                             }
-                        self.update_tasks()
+                        self.update_tasks(save="end" in task)
                         return
         elif kind == "computer.commands" and self.current:
             for cmd in data.get("cmds", []):
@@ -638,7 +648,7 @@ class Panel(QWidget):
                         verb, verb.capitalize()
                     )
                 )
-            self.update_tasks()
+            self.update_tasks(save=False)
         elif kind in ("say", "say.partial", "error"):
             if kind == "say.partial" and data.get("withdrawn"):
                 self.answer.hide()

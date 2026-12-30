@@ -480,21 +480,23 @@ impl Runtime {
                     .cmds
                     .iter()
                     .filter_map(|cmd| {
-                        let verb = cmd.line.split_whitespace().next()?;
-                        matches!(
-                            verb,
-                            "click"
-                                | "double"
-                                | "move"
-                                | "drag"
-                                | "scroll"
-                                | "type"
-                                | "press"
-                                | "hold"
-                                | "release"
-                                | "open"
-                        )
-                        .then(|| json!({"line":verb,"cmd_id":cmd.cmd_id}))
+                        use freefall_client_core::lines::{Line, parse};
+                        let verb = match parse(&cmd.line).ok()? {
+                            Line::Click { .. } => "click",
+                            Line::Double { .. } => "double",
+                            Line::Move { .. } => "move",
+                            Line::Drag { .. } => "drag",
+                            Line::Scroll { .. } => "scroll",
+                            Line::Type { .. } | Line::TypeElement { .. } => "type",
+                            Line::Press { .. } | Line::PressElement { .. } => "press",
+                            Line::Hold { .. } => "hold",
+                            Line::Release { .. } => "release",
+                            Line::Open { .. } => "open",
+                            Line::FocusElement { .. } => "focus",
+                            Line::Wait { .. } => "wait",
+                            Line::NoInput { .. } => return None,
+                        };
+                        Some(json!({"line":verb,"cmd_id":cmd.cmd_id}))
                     })
                     .collect();
                 if !steps.is_empty() {
