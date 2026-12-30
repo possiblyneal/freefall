@@ -1,0 +1,154 @@
+//! Private Background on Wayland. Like upstream #2868, use a blank frame
+//! for table coordinates. No portal, screen pixels or global input grant.
+use crate::atspi::{self, ObjRef, Source, has_state, state};
+use crate::pixels::Canvas;
+use freefall_client_core::backend::{Capture, Frame};
+use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+use freefall_client_core::protocol::DisplayInfo;
+
+const UNAVAILABLE: &str =
+    "Private Background needs one visible, accessible app window. Check accessibility and reconnect.";
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Window {
+    owner: TargetBinding,
+    root: ObjRef,
+    size: [u32; 2],
+}
+
+impl Window {
+    pub fn resolve(src: &mut dyn Source, owner: TargetBinding, probe: &dyn ProcessProbe) -> Result<Self, String> {
+        let apps = atspi::target_apps(src, owner, probe)?;
+        let [app] = apps.as_slice() else {
+            return Err(UNAVAILABLE.into());
+        };
+        let mut window = None;
+        for root in src.children(app)? {
+            if root.bus != app.bus {
+                return Err(UNAVAILABLE.into());
+            }
+            let info = src.info(&root)?;
+            if !has_state(&info.states, state::SHOWING) {
+                continue;
+            }
+            let [_, _, w, h] = info.extents.ok_or(UNAVAILABLE)?;
+            if i64::from(w) * i64::from(h) > 16_000_000
+                || window.is_some()
+                || !(1..=8192).contains(&w)
+                || !(1..=8192).contains(&h)
+            {
+                return Err(UNAVAILABLE.into());
+            }
+            window = Some(Self {
+                owner,
+                root,
+                size: [w as u32, h as u32],
+            });
+        }
+        window.ok_or_else(|| UNAVAILABLE.into())
+    }
+
+    pub fn check(&self, src: &mut dyn Source, probe: &dyn ProcessProbe) -> Result<(), String> {
+        if *self != Self::resolve(src, self.owner, probe)? {
+            return Err("stale_target".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Controls {
+    window: Window,
+    jpeg: Vec<u8>,
+}
+
+impl Controls {
+    pub fn new(window: Window) -> Result<Self, String> {
+        let [width, height] = window.size;
+        Ok(Self {
+            window,
+            jpeg: Canvas::black(width, height).jpeg(75)?,
+        })
+    }
+    fn bounds(&self) -> [f64; 4] {
+        let [w, h] = self.window.size;
+        [0., 0., w.into(), h.into()]
+    }
+}
+
+impl Capture for Controls {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        let [_, _, width_pt, height_pt] = self.bounds();
+        vec![DisplayInfo {
+            id: 1,
+            origin: [0., 0.],
+            width_pt,
+            height_pt,
+            scale: 1.,
+        }]
+    }
+    fn display_bounds(&self, id: u32) -> Option<[f64; 4]> {
+        (id == 1).then(|| self.bounds())
+    }
+    fn windows(&self) -> Vec<WindowInfo> {
+        vec![WindowInfo {
+            owner: self.window.owner,
+            rect: self.bounds(),
+            on_screen: true,
+        }]
+    }
+    fn grab(&mut self, id: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        if id != 1 || plan.keep.is_none() || plan.target_pid != Some(self.window.owner.pid) {
+            return Err(UNAVAILABLE.into());
+        }
+        let [width, height] = self.window.size;
+        Ok(Frame {
+            captured: None,
+            jpeg: self.jpeg.clone(),
+            width,
+            height,
+            owner: Some(self.window.owner),
+        })
+    }
+}
+/// An accessibility-only grant does not authorize launching or activating apps.
+pub(crate) struct NoDesktopInput;
+
+impl freefall_client_core::backend::Input for NoDesktopInput {
+    fn name(&self) -> &'static str {
+        "at-spi"
+    }
+    fn post(
+        &mut self,
+        _: &[freefall_client_core::plan::PlannedEvent],
+        _: freefall_client_core::protocol::Mode,
+        _: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        Err(crate::input::BACKGROUND_REFUSAL.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atspi::tests::{Alive, FakeBus, obj};
+    use std::collections::HashMap;
+
+    #[test]
+    fn one_window_only_and_no_rebinding_by_size_or_name() {
+        let owner = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let mut bus = FakeBus::fixture();
+        bus.window_relative = true;
+        let first = Window::resolve(&mut bus, owner, &probe).unwrap();
+        assert_eq!(first.size, [400, 300]);
+        assert!(bus.text_reads.is_empty());
+        assert!(bus.info_reads.iter().all(|o| o.bus == ":1.5"));
+        let root = obj(":1.5", "/org/a11y/atspi/accessible/root");
+        let other = obj(":1.5", "/replacement");
+        bus.nodes.insert(other.clone(), bus.nodes[&obj(":1.5", "/w")].clone());
+        bus.nodes.get_mut(&root).unwrap().1.push(other.clone());
+        assert!(Window::resolve(&mut bus, owner, &probe).is_err());
+        bus.nodes.get_mut(&root).unwrap().1 = vec![other];
+        assert!(first.check(&mut bus, &probe).is_err());
+    }
+}

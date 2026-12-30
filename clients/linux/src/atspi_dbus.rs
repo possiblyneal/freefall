@@ -83,7 +83,7 @@ impl DbusSource {
         Self::open(bus, true, CALL_TIMEOUT)
     }
 
-    pub(crate) fn read_only() -> Result<Self, String> {
+    pub(crate) fn without_enabling() -> Result<Self, String> {
         Self::open(Builder::session().map_err(e)?, false, Duration::from_millis(100))
     }
 
@@ -254,6 +254,72 @@ impl Source for DbusSource {
         } else {
             Err("bad_command: focus was refused".into())
         }
+    }
+
+    fn edit_field(
+        &mut self,
+        o: &ObjRef,
+        value: &str,
+        edit: freefall_client_core::backend::FieldEdit<'_>,
+    ) -> Result<(), String> {
+        use crate::ax::INSERT_UNAVAILABLE;
+        use freefall_client_core::backend::FieldEdit;
+        const SELECTION: &str = "selection_unverified";
+        const WRITE: &str = "replacement_unverified: check the field before continuing";
+        let (b, p) = (o.bus.as_str(), o.path.as_str());
+        let count = || self.prop::<i32>(b, p, TEXT, "CharacterCount");
+        // A table value can be a prefix. Never select more than was shown.
+        let length = count().map_err(|_| INSERT_UNAVAILABLE)?;
+        if !(1..=crate::atspi::MAX_TEXT).contains(&length) {
+            return Err(INSERT_UNAVAILABLE.into());
+        }
+        let matches_value = |expected: &str| -> Result<bool, String> {
+            let role: u32 = self.call(b, p, ACCESSIBLE, "GetRole", &())?;
+            let name: String = self.call(b, p, ACCESSIBLE, "GetRoleName", &())?;
+            if role == 0 || role == crate::atspi::ROLE_PASSWORD_TEXT || crate::atspi::role(&name) != ("field", false) {
+                return Ok(false);
+            }
+            let n = count()?;
+            if n < 0 || n as usize > expected.len() {
+                return Ok(false);
+            }
+            Ok(self.call::<_, String>(b, p, TEXT, "GetText", &(0i32, n))? == expected)
+        };
+        if matches_value(value) != Ok(true) {
+            return Err("stale_target".into());
+        }
+        if matches!(edit, FieldEdit::Bind) {
+            return Ok(());
+        }
+        let selections = || self.call::<_, i32>(b, p, TEXT, "GetNSelections", &());
+        if matches!(edit, FieldEdit::SelectAll) {
+            let result: Result<bool, _> = match selections() {
+                Ok(0) => self.call(b, p, TEXT, "AddSelection", &(0i32, length)),
+                Ok(1) => self.call(b, p, TEXT, "SetSelection", &(0i32, 0i32, length)),
+                _ => return Err(SELECTION.into()),
+            };
+            if result != Ok(true) {
+                return Err(SELECTION.into());
+            }
+        }
+        if selections() != Ok(1)
+            || self.call::<_, (i32, i32)>(b, p, TEXT, "GetSelection", &(0i32,)) != Ok((0, length))
+            || matches_value(value) != Ok(true)
+        {
+            return Err(SELECTION.into());
+        }
+        if let FieldEdit::Replace(text) = edit {
+            if freefall_client_core::session::input_interrupted() {
+                return Err("stale_target".into());
+            }
+            // Never delete and then insert. A lost reply may follow a successful write.
+            if self.call::<_, bool>(b, p, EDITABLE, "SetTextContents", &(text,)) != Ok(true)
+                || matches_value(text) != Ok(true)
+            {
+                return Err(WRITE.into());
+            }
+        }
+        Ok(())
     }
 
     fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {

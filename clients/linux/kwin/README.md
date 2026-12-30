@@ -46,7 +46,8 @@ control blocks input and a change of focus cancels approval.
 
 Only a monitor whose logical geometry matches the single enabled output
 is accepted. The Debian KDE portal can omit its position. Freefall checks
-the output again on each probe. A Private request stops before the picker
+the output again on each probe. Private Background uses [accessible controls](../../README.md#background-controls)
+without screen pixels. Other Private requests stop before the picker
 because the KDE window stream lacks owner evidence. It never falls back
 to a monitor. Other compositors cannot supply the required KWin checks.
 

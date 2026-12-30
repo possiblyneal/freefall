@@ -266,7 +266,10 @@ class Preferences(QObject):
 
     def consent_summary(self):
         scope = "Only " + self["app"] + "’s windows" if self["private"] else "Every window on the display you share"
-        summary = f"{scope} and app controls, including covered text, can be sent to the brain. Your voice is shared while you talk or use Live.\n\n"
+        scope += " and app controls"
+        if self["private"] and self.mode == "background":
+            scope = f"Only {self['app']}’s accessible controls (one window, no screen pixels)"
+        summary = f"{scope}, including covered text, can be sent to the brain. Your voice is shared while you talk or use Live.\n\n"
         summary += (
             "Selected model: " + PROVIDERS[self["provider"]] + " (" + self.model + ")"
             if self["auto"]

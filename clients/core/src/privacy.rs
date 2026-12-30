@@ -494,11 +494,17 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
 /// beyond its limit. Those can rule out a match but never receive an action.
 #[derive(PartialEq)]
 pub(crate) struct ActionTable {
+    pub identities: Vec<Option<String>>,
     pub elements: Vec<AxElement>,
     pub omitted: Vec<(String, [i64; 4])>,
 }
 
-pub(crate) fn action_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> ActionTable {
+pub(crate) fn action_table(
+    ax: &dyn crate::backend::Accessibility,
+    roots: &[AxNode],
+    binding: TargetBinding,
+    frame: [u32; 2],
+) -> ActionTable {
     let found = rows(roots, binding, frame, &|n| !n.offscreen);
     let omitted = found
         .iter()
@@ -508,8 +514,10 @@ pub(crate) fn action_table(roots: &[AxNode], binding: TargetBinding, frame: [u32
             (role.to_owned(), node.rect)
         })
         .collect();
+    let elements = number(found);
     ActionTable {
-        elements: number(found),
+        identities: elements.iter().map(|e| ax.identity(e)).collect(),
+        elements,
         omitted,
     }
 }

@@ -87,10 +87,10 @@ names this flag.
 | Part | X11 | Wayland |
 |---|---|---|
 | Full screen (default) | root window, RandR monitors | ScreenCast monitor and PipeWire with the [KWin safety plugin](linux/kwin/README.md) |
-| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | refused when the portal cannot prove which process owns the stream |
+| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | Background shares controls only. Private screen capture requires portal owner evidence |
 | Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | masked before encoding from KWin geometry by default |
 | Accessibility | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only); full-screen runs never touch AT-SPI | read-only AT-SPI focus and password geometry check for shared screens |
-| Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | requires a verified Private target |
+| Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, local field binding, pointer and keyboard untouched; coordinate input refused | requires a verified Private target |
 | Drive mode | XTest (refused while the user holds a modifier; the agent's own held keys do not count) | fresh RemoteDesktop grant for keyboard and pointer, visible Stop, verified focus and a bound emergency shortcut |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | KWin input monitor and GlobalShortcuts shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
@@ -102,8 +102,10 @@ enable accessibility and restart the app. If it registered but the control
 list is empty, open the view you want and retry. In both cases Freefall
 stops before submitting the task.
 
-On Wayland, keep one window visible in the shared app. Freefall maps
-window-relative AT-SPI positions to the shared frame.
+On Wayland, Private Background requires one visible window. Freefall
+sends a blank frame for window-relative control coordinates. It requests
+no desktop pixels, activation or input grant. Reconnect if the window is
+resized or replaced. Apps without usable controls require manual entry.
 
 **Pressing a button** uses its listed action. For Chromium controls,
 Freefall tries `doDefault` only when no more specific press action is
@@ -114,6 +116,22 @@ activation. You can still stop the run during that wait.
 **Typing** with `type #8 "hello"` runs the offline safety check and
 writes to field 8 only while the same list still applies. Check the number
 again if the list changes. Freefall refuses ambiguous controls.
+
+**Replacing text** takes three consecutive commands. Use `focus #8` to bind
+an editable field locally, `press ctrl+a` to select its contents through
+AT-SPI, then `type #8 "new value"`. The client checks the complete value
+and selection before writing once. The window stays in the background.
+A secure field or a truncated value cannot be replaced this way.
+
+The local selection and refusal handling draw on Kyzcreig’s
+[#1667](https://github.com/walidboulanouar/freefall/pull/1667) and
+ahengLLL’s [#2948](https://github.com/walidboulanouar/freefall/pull/2948).
+The window binding adapts jaytarr’s
+[#2868](https://github.com/walidboulanouar/freefall/pull/2868).
+Field checks draw on Theskr142’s
+[#2621](https://github.com/walidboulanouar/freefall/pull/2621).
+shineday999’s [#3057](https://github.com/walidboulanouar/freefall/pull/3057)
+informed the field role comparison. Background never calls GrabFocus.
 
 ### When Background cannot finish a step
 

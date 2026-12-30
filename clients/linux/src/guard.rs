@@ -28,7 +28,7 @@ struct Window {
     indicator: bool,
 }
 
-fn manager(name: &str) -> bool {
+pub(crate) fn manager(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     is_password_manager(&name, "")
         || [
@@ -249,7 +249,7 @@ impl Guard {
             pointer: Cell::default(),
             conn,
             parent,
-            bus: RefCell::new(DbusSource::read_only().map_err(|_| UNAVAILABLE)?),
+            bus: RefCell::new(DbusSource::without_enabling().map_err(|_| UNAVAILABLE)?),
             last: Cell::default(),
             frame: RefCell::default(),
         };

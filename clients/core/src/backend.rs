@@ -82,7 +82,23 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// Local Background editing. Binding a field never requests keyboard focus.
+pub enum FieldEdit<'a> {
+    Bind,
+    SelectAll,
+    Replace(&'a str),
+}
+
 pub trait Accessibility {
+    /// Local only. Distinguish identical-looking controls recreated between reads.
+    fn identity(&self, _element: &AxElement) -> Option<String> {
+        None
+    }
+
+    fn edit_field(&mut self, _target: TargetBinding, _element: &AxElement, _edit: FieldEdit<'_>) -> Result<(), String> {
+        Err("background_focus: no local field binding".into())
+    }
+
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.

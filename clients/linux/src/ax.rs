@@ -2,7 +2,7 @@
 //! act on its elements without the pointer (Action, Component.GrabFocus,
 //! EditableText). Generic over the D-Bus seam so it is tested on any OS.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, FieldEdit};
 use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
@@ -18,9 +18,21 @@ pub struct AtspiAx<S: Source> {
     listed: Vec<Listed>,
     last_target: Option<TargetBinding>,
     registered: bool,
+    pub(crate) window: Option<crate::window::Window>,
 }
 
 impl<S: Source> AtspiAx<S> {
+    fn lookup(&self, element: &AxElement) -> Option<&Listed> {
+        let rect = [element.x, element.y, element.w, element.h];
+        atspi::find(
+            &self.listed,
+            &element.role,
+            element.title.as_ref(),
+            element.label.as_ref(),
+            rect,
+        )
+    }
+
     pub fn new(src: S, probe: Box<dyn ProcessProbe>) -> Self {
         AtspiAx {
             src,
@@ -28,6 +40,7 @@ impl<S: Source> AtspiAx<S> {
             listed: Vec::new(),
             last_target: None,
             registered: false,
+            window: None,
         }
     }
 }
@@ -35,12 +48,49 @@ impl<S: Source> AtspiAx<S> {
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.last_target = None;
+        if let Some(window) = &self.window {
+            window.check(&mut self.src, self.probe.as_ref())?;
+        }
         let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
         self.registered = !apps.is_empty();
         let (roots, listed) = atspi::read_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps)?;
+        if let Some(window) = &self.window {
+            window.check(&mut self.src, self.probe.as_ref())?;
+        }
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)
+    }
+
+    fn identity(&self, element: &AxElement) -> Option<String> {
+        let row = self.lookup(element)?;
+        Some(format!("{}:{}:{}", row.obj.bus, row.obj.path, row.focused))
+    }
+
+    fn edit_field(&mut self, target: TargetBinding, element: &AxElement, edit: FieldEdit<'_>) -> Result<(), String> {
+        let row = self.lookup(element).ok_or("stale_target")?;
+        let o = row.obj.clone();
+        let focused = row.focused;
+        if self.last_target != Some(target)
+            || self.probe.start_time(target.pid) != Some(target.start_time)
+            || self.src.pid(&o.bus) != Some(target.pid)
+        {
+            return Err("stale_target".into());
+        }
+        let info = self.src.info(&o).map_err(|_| "stale_target")?;
+        if element.role != "field"
+            || info.secure()
+            || atspi::role(&info.role_name).0 != "field"
+            || !info.has("Text")
+            || !info.has("EditableText")
+            || element.enabled == Some(false)
+            || !atspi::has_state(&info.states, atspi::state::SHOWING)
+            || atspi::has_state(&info.states, atspi::state::FOCUSED) != focused
+        {
+            return Err(INSERT_UNAVAILABLE.into());
+        }
+        self.src
+            .edit_field(&o, element.value.as_deref().ok_or(INSERT_UNAVAILABLE)?, edit)
     }
 
     fn empty_table_hint(&self) -> Option<&'static str> {
@@ -55,15 +105,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         if self.last_target != Some(target) || self.probe.start_time(target.pid) != Some(target.start_time) {
             return Err("stale_target".into());
         }
-        let rect = [element.x, element.y, element.w, element.h];
-        let found = atspi::find(
-            &self.listed,
-            &element.role,
-            element.title.as_ref(),
-            element.label.as_ref(),
-            rect,
-        )
-        .ok_or("stale_target")?;
+        let found = self.lookup(element).ok_or("stale_target")?;
         let preferred = atspi::press_actions(&found.role);
         let found = found.obj.clone();
         if element.role == SECURE_ROLE {

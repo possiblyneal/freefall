@@ -2223,3 +2223,33 @@ fn static_screen_gets_fresh_damage_on_a_new_desktop_connection() {
         backends = c.into_backends();
     }
 }
+
+#[test]
+fn linux_rejected_selection_cannot_append_or_change_the_next_task() {
+    let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| cfg.platform = Some("linux".into()));
+    h.tree.borrow_mut().push(AxNode {
+        role: "field".into(),
+        value: Some("old".into()),
+        ..button("Name", [20, 20, 100, 24], true)
+    });
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    let write = json!({"cmd_id":"write","line":"type #1 \"new\"","mode":"background","element":{"table":"t1","n":1}});
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id":"select","line":"press ctrl+a","mode":"background"},write]),
+    );
+    assert_eq!(r[0]["error"], "selection_unverified");
+    assert_eq!(r[1]["ok"], false);
+    assert!(h.acted.borrow().is_empty() && h.posted.borrow().is_empty());
+    h.tree.borrow_mut()[0].value = Some("changed".into());
+    let r = command(&mut brain, &mut c, json!([write]));
+    assert_eq!(r[0]["error"], "stale_target");
+    assert!(h.acted.borrow().is_empty());
+    h.tree.borrow_mut()[0].value = Some("old".into());
+    let r = command(&mut brain, &mut c, json!([write]));
+    assert_eq!(r[0]["observed"]["via"], "ax-insert");
+}

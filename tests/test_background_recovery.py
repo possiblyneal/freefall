@@ -181,7 +181,10 @@ def test_linux_background_hint_and_elements_only_refusal_recovers(monkeypatch):
     assert recoverable(focus, "background") == linux_focus
     assert "type #N" in linux_focus and "Click it by its position" not in linux_focus
     assert recoverable(focus, "background", "windows") == RECOVERY_HINTS["background_focus"]
-    assert "focus #N" not in LINUX_BACKGROUND_HINT
+    assert "focus #N" in LINUX_BACKGROUND_HINT and "press ctrl+a" in LINUX_BACKGROUND_HINT
+    assert "type #N" in LINUX_BACKGROUND_HINT
+    assert "manual" in recoverable("selection_unverified", "background", "linux")
+    assert recoverable("replacement_unverified", "background", "linux") is None
     # No element table this turn: coordinates are refused here too, so the
     # rejection must not suggest them; it tells the planner to say so.
     rejected = parse_line('type #1 "test"', elements=None, elements_only=True)

@@ -27,6 +27,56 @@ use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, X11Capture, XTestInput, start_monitor};
 use serde_json::Value;
 
+fn background_replace(target: TargetBinding, status_file: &str) {
+    use freefall_client_core::{
+        Client, ClientConfig, fakes,
+        transport::{Incoming, Transport, mem_pair},
+    };
+    use serde_json::json;
+    let (mut b, h) = fakes::backends(Some(target));
+    h.windows.borrow_mut()[0].rect = [0., 0., 1280., 800.];
+    b.ax = Box::new(AtspiAx::new(DbusSource::connect().unwrap(), Box::new(ProcProbe)));
+    let mut cfg = ClientConfig::new(freefall_linux::CLIENT_NAME);
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "Fixture".into(),
+    };
+    let (client, mut brain) = mem_pair();
+    let mut c = Client::new(cfg, client, b);
+    c.capture_once().unwrap();
+    let mut number = None;
+    while let Some(message) = brain.recv(Duration::ZERO).unwrap() {
+        if let Incoming::Text(line) = message {
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if let Some(rows) = event["data"]["elements"].as_array() {
+                number = rows
+                    .iter()
+                    .find(|e| e["title"] == "Name")
+                    .map(|e| e["n"].as_u64().unwrap());
+            }
+        }
+    }
+    let n = number.unwrap();
+    let element = json!({"table":"t1","n":n});
+    let cmds = json!([
+        {"cmd_id":"a","line":format!("focus #{n}"),"element":element,"mode":"background","frame_seq":1},
+        {"cmd_id":"b","line":"press ctrl+a","mode":"background","frame_seq":1},
+        {"cmd_id":"c","line":format!(r#"type #{n} "新月🙂""#),"element":element,"mode":"background","frame_seq":1}
+    ]);
+    brain
+        .send_text(
+            json!({"type":"computer.commands","id":"e","session":"s_1","ts":1.0,"data":{"cmds":cmds}}).to_string(),
+        )
+        .unwrap();
+    c.pump(Duration::from_millis(200)).unwrap();
+    assert_eq!(c.results.len(), 3, "{:?}", c.results);
+    assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
+    assert!(h.posted.borrow().is_empty());
+    wait_for("replacement", || status(status_file)["name"] == "新月🙂");
+}
+
 fn enabled() -> bool {
     if std::env::var("FREEFALL_LINUX_E2E").as_deref() == Ok("1") {
         return true;
@@ -96,6 +146,7 @@ fn qt_insert_text() {
         expected.push_str(text);
         assert_eq!(actual, expected, "QLineEdit after inserting {text:?}");
     }
+    background_replace(target, "FREEFALL_QT_STATUS");
 }
 
 #[test]
@@ -213,6 +264,7 @@ fn xvfb_end_to_end() {
             status("FREEFALL_FIXTURE_STATUS")["name"] == name.as_str()
         });
     }
+    background_replace(target, "FREEFALL_FIXTURE_STATUS");
     assert_eq!(status("FREEFALL_OTHER_STATUS")["name"], "");
     assert_eq!(
         status("FREEFALL_OTHER_STATUS")["pressed"],

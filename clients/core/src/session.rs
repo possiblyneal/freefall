@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends, TypedCheck};
+use crate::backend::{AxAction, Backends, FieldEdit, TypedCheck};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -274,7 +274,15 @@ fn unique_target<'a>(
             return None;
         }
     }
+    if before.identities.get(requested.n? as usize - 1)? != now.identities.get(current.n? as usize - 1)? {
+        return None;
+    }
     Some(current)
+}
+
+enum BackgroundField {
+    Bound(ElementRef),
+    Selected(ElementRef),
 }
 
 // One desktop session per client process. The stdin reader can stop a
@@ -321,6 +329,8 @@ pub struct Client<T: Transport> {
     /// The gate-only rows and frame size also have to match for `unchanged`.
     last_table_context: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
+    // Consumed by the next line, including a rejected line. Never posted as keys.
+    field: Option<BackgroundField>,
     arbiter: InputArbiter,
     /// Successful Background actions not yet answered with a fresh frame (public #549).
     background_actions: u8,
@@ -405,6 +415,7 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             last_table_context: None,
             table_serial: 0,
+            field: None,
             arbiter: InputArbiter::new(),
             background_actions: 0,
             queue: VecDeque::new(),
@@ -736,7 +747,7 @@ impl<T: Transport> Client<T> {
         // A quiet Wayland stream can reuse pixels that predate this read.
         let read_t = (buffered && self.cfg.mode == Mode::Background).then(|| self.now());
         self.report_focus(&tree, target)?;
-        let snapshot = privacy::action_table(&tree, target, size);
+        let snapshot = privacy::action_table(self.b.ax.as_ref(), &tree, target, size);
         let offscreen = privacy::gate_table(&tree, target, size, &snapshot.elements);
         if let Some((table, previous)) = self.tables.back()
             && *previous == snapshot
@@ -1031,11 +1042,13 @@ impl<T: Transport> Client<T> {
                     .unwrap_or_else(|| task.task_id.to_string());
                 if task.state == "active" && self.open_task.as_ref() != Some(&id) {
                     self.open_task = Some(id);
+                    self.field = None;
                     self.opened_app = None;
                 } else if matches!(task.state.as_str(), "done" | "failed" | "stopped")
                     && self.open_task.as_ref() == Some(&id)
                 {
                     self.open_task = None;
+                    self.field = None;
                     self.opened_app = None;
                 }
             }
@@ -1092,8 +1105,21 @@ impl<T: Transport> Client<T> {
             if self.previews_enabled() {
                 self.previews.push((result.ok, lines::preview(parsed)));
             }
+            let abort = !result.ok && self.linux_background();
             self.finished.push(result);
             self.queue.pop_front();
+            // A failed selection must never turn the rest of a batch into an append.
+            if abort {
+                while let Some(skipped) = self.queue.pop_front() {
+                    self.finished.push(CommandResult {
+                        cmd_id: skipped.cmd_id,
+                        ok: false,
+                        at: self.now(),
+                        error: Some("bad_command: earlier action failed".into()),
+                        observed: None,
+                    });
+                }
+            }
         }
         self.send_results()
     }
@@ -1136,6 +1162,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        let field = self.field.take();
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
@@ -1178,8 +1205,19 @@ impl<T: Transport> Client<T> {
                 }
             }
         }
+        if self.linux_background() && matches!(&line,Line::Press{keys} if keys==&["ctrl","a"] || keys==&["control","a"])
+        {
+            let Some(BackgroundField::Bound(r)) = field else {
+                return Err("selection_unverified".into());
+            };
+            let (target, current) = self.resolve_element(&r, true)?;
+            self.b.ax.edit_field(target, &current, FieldEdit::SelectAll)?;
+            self.field = Some(BackgroundField::Selected(r));
+            self.record_action();
+            return Ok(json!({"via":"ax-select-all"}));
+        }
         if line.is_element() {
-            return self.run_element(c, &line);
+            return self.run_element(c, &line, field);
         }
         if matches!(&line, Line::Release { key } if key == "all") {
             if self.cfg.mode == Mode::DryRun {
@@ -1326,6 +1364,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn release(&mut self, back: bool) -> Vec<String> {
+        self.field = None;
         if self.cfg.mode.posts_nothing() {
             return Vec::new();
         }
@@ -1427,8 +1466,27 @@ impl<T: Transport> Client<T> {
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+    fn linux_background(&self) -> bool {
+        self.cfg.mode == Mode::Background && self.cfg.platform.as_deref() == Some("linux")
+    }
+
+    fn resolve_element(&mut self, r: &ElementRef, editing: bool) -> Result<(TargetBinding, AxElement), String> {
         let target = self.binding().ok_or("no_target_app")?;
+        let n = r.n;
+        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+        let el = table.elements.iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
+        // Re-read: the element must still be there with the same role, name and frame.
+        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        let now = privacy::action_table(self.b.ax.as_ref(), &tree, target, m.frame);
+        let current = unique_target(table, &now, el).ok_or("stale_target")?;
+        if editing && (el.value != current.value || el.dialog != current.dialog) {
+            return Err("stale_target".into());
+        }
+        Ok((target, current.clone()))
+    }
+
+    fn run_element(&mut self, c: &WireCommand, line: &Line, field: Option<BackgroundField>) -> Result<Value, String> {
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
@@ -1437,13 +1495,8 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
-        let el = table.elements.iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
-        // Re-read: the element must still be there with the same role, name and frame.
-        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
-        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let now = privacy::action_table(&tree, target, m.frame);
-        let current = unique_target(table, &now, el).ok_or("stale_target")?;
+        let (target, row) = self.resolve_element(r, self.linux_background())?;
+        let current = &row;
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
@@ -1464,6 +1517,23 @@ impl<T: Transport> Client<T> {
         let secure_row = current.role == privacy::SECURE_ROLE;
         if self.cfg.mode == Mode::Background && secure_row {
             return Err(privacy::SECURE_BACKGROUND_FOCUS.into());
+        }
+        if self.linux_background() {
+            if let (Some(BackgroundField::Selected(selected)), AxAction::Insert(text)) = (field, &action) {
+                if selected != *r {
+                    return Err("stale_target".into());
+                }
+                self.b.ax.edit_field(target, current, FieldEdit::Replace(text))?;
+                self.record_action();
+                return Ok(
+                    json!({"via":"ax-value","verified":true,"element":{"role":current.role,"title":current.title,"label":current.label}}),
+                );
+            }
+            if current.role == "field" && action == AxAction::Focus {
+                self.b.ax.edit_field(target, current, FieldEdit::Bind)?;
+                self.field = Some(BackgroundField::Bound(r.clone()));
+                return Ok(json!({"via":"ax-bind"}));
+            }
         }
         if self.cfg.mode == Mode::Background
             && (matches!(action, AxAction::Focus)
@@ -1496,6 +1566,7 @@ impl<T: Transport> Client<T> {
             }
             self.b.ax.act(target, current, &AxAction::Focus)?;
             self.secure_focus = true;
+            let m = self.frames.back().ok_or("no_frame_mapping")?.1;
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
             let via = self.post(&c.cmd_id, &events, Some(target))?;
             self.record_action();

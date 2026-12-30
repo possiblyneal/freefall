@@ -188,10 +188,11 @@ BACKGROUND_HINT = (
 # a refusal. Say what actually works there instead.
 LINUX_BACKGROUND_HINT = (
     "Mode: background on Linux. You act inside app windows while the user keeps their own pointer and "
-    "keyboard focus, and only element commands reach the app: press #N and type #N from this "
-    "turn's element list. Clicks, coordinates, focus and key presses (including press return) are refused in "
-    "this mode; they need Drive mode. If a page needs a key no element can send, such as an address bar "
-    "or a search box that only submits on Enter, say so with say instead of trying keys."
+    "keyboard focus. Use press #N on controls and type #N to insert in a field. To replace the entire "
+    "value of an editable field, write focus #N, press ctrl+a, then type #N on consecutive lines for "
+    "the same field. This targets the field locally without activating the window. Follow this rule "
+    "even when other instructions suggest plain type. Coordinates, clicks and other keys (including "
+    "Return) are unavailable. If the task needs one, ask the user with say."
 )
 
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"

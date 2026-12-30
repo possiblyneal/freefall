@@ -804,7 +804,7 @@ def _cmd_serial(cmd_id) -> int:
 LINUX_BACKGROUND_REFUSAL = "bad_command: background mode on Linux acts on elements only"
 LINUX_BACKGROUND_RECOVERY = (
     "background mode on Linux acts on elements only. Use press #N or type #N from this "
-    "turn's element list; clicks, coordinates, focus and key presses (including press return) are refused "
+    "turn's element list. Only focus #N then press ctrl+a then type #N can replace a field. Other keys and clicks are refused "
     "here and need Drive mode. If the page needs a key no element can send, say so with say."
 )
 
@@ -989,7 +989,7 @@ def recoverable(error, mode, platform=None):
             return DRIVE_HINTS.get(code)
         return RECOVERY_HINTS.get(code) if code in DRIVE_RETRYABLE else None
     if mode == "background" and resolve_platform(platform) == "linux":
-        if code == "atspi_insert_unavailable":
+        if code in ("atspi_insert_unavailable", "selection_unverified"):
             return (
                 "The field cannot accept text through AT-SPI. Do not retry or send keys. "
                 "Use say to ask the user to enter it manually. Drive requires a client with a consent flow."

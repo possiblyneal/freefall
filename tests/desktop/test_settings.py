@@ -428,3 +428,13 @@ def test_no_brain_and_unresponsive_worker_shutdown(prefs, monkeypatch):
     assert "did not answer" in events[-1]["message"]
     assert client.worker is None
     proc.kill.assert_called_once()
+
+
+def test_private_background_discloses_accessibility_only(prefs):
+    prefs.set("provider", "openai")
+    prefs.set("private", True)
+    prefs.set("app", "Editor")
+    assert "Editor" in prefs.consent_summary()
+    assert "no screen pixels" in prefs.consent_summary()
+    prefs.set("mode", "guide")
+    assert "no screen pixels" not in prefs.consent_summary()

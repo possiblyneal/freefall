@@ -185,6 +185,14 @@ pub trait Source {
     /// with none of them is refused: action 0 could be anything.
     fn do_action(&mut self, obj: &ObjRef, preferred: &[&str]) -> Result<(), String>;
     fn grab_focus(&mut self, obj: &ObjRef) -> Result<(), String>;
+    fn edit_field(
+        &mut self,
+        _obj: &ObjRef,
+        _value: &str,
+        _edit: freefall_client_core::backend::FieldEdit<'_>,
+    ) -> Result<(), String> {
+        Err(crate::ax::INSERT_UNAVAILABLE.into())
+    }
     /// EditableText.InsertText at the caret (the end when there is none).
     fn insert_text(&mut self, obj: &ObjRef, text: &str) -> Result<(), String>;
 }
@@ -245,6 +253,7 @@ pub struct Listed {
     pub label: Option<String>,
     pub rect: [i64; 4],
     pub obj: ObjRef,
+    pub focused: bool,
 }
 
 /// Screen extents to pixels of a frame that shows `region` at `frame` size.
@@ -377,6 +386,7 @@ impl Walk<'_> {
                 label: None,
                 rect,
                 obj: obj.clone(),
+                focused: a.focused,
             });
             return Some(a);
         }
@@ -386,6 +396,7 @@ impl Walk<'_> {
             label: some(&a.description),
             rect,
             obj: obj.clone(),
+            focused: a.focused,
         });
         let children = self.src.children(obj).unwrap_or_else(|_| {
             self.incomplete_windows |= depth == 0;
