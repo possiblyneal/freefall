@@ -1205,3 +1205,17 @@ def test_voice_request_returns_focus_before_drive_resumes(panel, source):
     assert sent[:2] == [dict(type="panel_visible"), dict(type="panel_hidden")]
     if source == "talk":
         assert sent[2] == dict(type="ptt", down=False)
+
+
+def test_remote_voice_is_local_to_the_server(panel):
+    view, _ = panel
+    view.p.set("auto", False)
+    view.p.set("brain", "wss://brain.example.org/v1/session")
+    view.receive(dict(type="ready", voice_local=True, missing_key_env="OPENAI_API_KEY"))
+    assert "remote brain" in view.message.text()
+    assert "this computer" not in view.message.text()
+    assert "Settings > Models" not in view.message.text()
+    assert view.mic.isEnabled() and not view.live.isEnabled()
+    view.p.set("voice_local", True)
+    view.refresh()
+    assert not view.mic.isEnabled()

@@ -702,11 +702,18 @@ class Panel(QWidget):
             self.reconnecting = False
             self.local_voice = data.get("voice_local", self.local_voice)
             if data.get("missing_key_env"):
-                message += " Missing key: " + str(data["missing_key_env"]) + ". Open Settings > Models."
+                message += " Missing key: " + str(data["missing_key_env"]) + "."
+                message += " Check the remote brain configuration." if self.p.remote else " Open Settings > Models."
             if data.get("verified") is False:
                 message += " The brain was started separately."
-            if self.local_voice:
-                message += " Voice stays on this computer. Live is off."
+            if self.p.remote and self.p.voice_local:
+                message += " Microphone and Live are off for this remote brain."
+            elif self.local_voice:
+                message += (
+                    " Talk sends audio to the remote brain for transcription. Live is off."
+                    if self.p.remote
+                    else " Voice stays on this computer. Live is off."
+                )
             if data.get("verified") and hasattr(self.runtime, "port"):
                 message += f" MCP brain port: {self.runtime.port}."
             self.message.setText(message.strip())
