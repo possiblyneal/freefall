@@ -127,6 +127,7 @@ def _check_line(line: str) -> str:
 class AppNotes:
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser()
+        self.blocking = True
 
     @classmethod
     def in_data_dir(cls, data_dir: str | Path) -> AppNotes:
@@ -203,7 +204,10 @@ class AppNotes:
         fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | (0 if self.blocking else fcntl.LOCK_NB))
+                except BlockingIOError:
+                    raise AppNotesError("Another program is updating app notes. Try again.") from None
                 yield
             elif msvcrt is not None:
                 _lock_windows(fd)

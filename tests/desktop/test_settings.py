@@ -441,8 +441,12 @@ def test_manage_app_notes_with_cli(prefs, monkeypatch):
     notes = settings.notes
     notes.app.setCurrentText("kate")
     notes.line.setText("Use plain text")
-    notes.add.click()
     store = AppNotes.in_data_dir(prefs.directory)
+    with store._locked():
+        notes.add.click()
+        assert "Try again" in notes.message.text()
+        assert notes.line.text() == "Use plain text"
+    notes.add.click()
     assert store.all() == {"kate": ["Use plain text"]}
     store.add("mail", "Short subjects")
     settings.open_page("App Notes")

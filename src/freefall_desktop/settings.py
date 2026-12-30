@@ -694,6 +694,7 @@ class NotesEditor(QWidget):
     def __init__(self, store, choices):
         super().__init__()
         self.store = store
+        self.store.blocking = False  # Never stall Stop while the CLI holds the lock.
         self.choices = choices
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)

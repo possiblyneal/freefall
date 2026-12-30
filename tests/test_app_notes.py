@@ -611,7 +611,8 @@ def test_versionless_app_notes_can_still_be_edited(store):
     assert store.add("Mail", "Second") == ("Mail", ["First", "Second"])
 
 
-def test_linux_notes_follow_only_recent_verified_app(tmp_path, store, monkeypatch):
+@pytest.mark.parametrize("create", [{}, {"platform": "linux"}])
+def test_linux_notes_follow_only_recent_verified_app(tmp_path, store, monkeypatch, create):
     import time
     from brain_host import as_brain_host
 
@@ -621,7 +622,7 @@ def test_linux_notes_follow_only_recent_verified_app(tmp_path, store, monkeypatc
     store.add("kate.exe.app", "Another app")
     store.add("mail", "Mail only")
     try:
-        asyncio.run(s.create({"platform": "linux"}))
+        asyncio.run(s.create(create))
         b = s.brain(planning=True)
         s.state_t = time.monotonic()
         s.state.update(frontmost_app="kate")

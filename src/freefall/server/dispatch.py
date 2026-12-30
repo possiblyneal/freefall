@@ -1362,7 +1362,7 @@ class SessionBrain(Brain):
         s = self.executor.s
         if not self.app_notes:
             return None
-        if s.platform != "linux":
+        if resolve_platform(s.platform) != "linux":
             return super().planner_notes()
         # A Private target string is a selector, not a verified executable.
         # KDE reports the active executable with fresh whole-screen captures.
