@@ -191,6 +191,9 @@ the report. Private Background never sends another app's identity or a
 desktop pointer hit. The Insert interface supplies a local editable-field
 identity for comparison after the user returns. Drive also checks the activation
 generation, so returning to an app cannot restore a previous approval.
+The client reports a focus change without sending the local identity.
+This expires MCP observations even when two fields share a role and
+their pixels look the same.
 
 This adapts the state reporting in Rawson08’s
 [#1295](https://github.com/walidboulanouar/freefall/pull/1295)

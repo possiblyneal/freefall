@@ -384,6 +384,9 @@ pub struct Client<T: Transport> {
     /// The `ax_focus` of the last `client.state` sent (None: none, as before
     /// the first report).
     reported_focus: Option<AxFocus>,
+    // Keep the window and AT-SPI identity local, even when two fields
+    // have indistinguishable pixels and the same public role.
+    reported_desktop: Option<String>,
     /// What [`Client::keep_alive`] read and did not act on, oldest first;
     /// `pump` hands it over before reading the socket again.
     unread: VecDeque<Result<Incoming, String>>,
@@ -450,6 +453,7 @@ impl<T: Transport> Client<T> {
             last_ran_at: None,
             focus_settled: true,
             reported_focus: None,
+            reported_desktop: None,
             unread: VecDeque::new(),
             frames_held: None,
         }
@@ -1902,7 +1906,11 @@ impl<T: Transport> Client<T> {
         context: Option<crate::backend::DesktopContext>,
     ) -> Result<(), String> {
         let app = context.as_ref().map(|c| c.app.clone());
+        let identity = context
+            .as_ref()
+            .and_then(|_| self.frame_focus.back().map(|(_, id)| id.clone()));
         let state = ClientState {
+            focus_changed: (identity != self.reported_desktop).then_some(true),
             frontmost_bundle: app.clone(),
             // A role with no name cannot prove what Return or Delete would do.
             focus_role: context.as_ref().map(|c| c.role.clone()),
@@ -1922,7 +1930,9 @@ impl<T: Transport> Client<T> {
             frames_held: self.frames_held.as_ref().map(|(why, _)| why.clone()),
             frames_held_since: self.frames_held.as_ref().map(|(_, since)| *since),
         };
-        self.send(ev::CLIENT_STATE, &state)
+        self.send(ev::CLIENT_STATE, &state)?;
+        self.reported_desktop = identity;
+        Ok(())
     }
 
     /// Tell the brain what has keyboard focus in the bound target, read from

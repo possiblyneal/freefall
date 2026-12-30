@@ -2465,6 +2465,18 @@ fn screen_context_is_fresh_and_point_queries_never_fall_back_to_private_tables()
     c.end_audio(Some(Point { x: 31., y: 42. })).unwrap();
     brain.expect("client.state");
     assert_eq!(brain.expect("input.audio.end")["pointer"], json!({"x":31.0,"y":42.0}));
+    *h.focus.borrow_mut() = Some("second field".into());
+    assert!(c.capture_once().unwrap());
+    let moved = brain.expect("client.state");
+    assert_eq!(moved["focus_changed"], true);
+    assert_eq!(moved["focus_role"], "field");
+    assert!(!moved.to_string().contains("second field"));
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert!(c.capture_once().unwrap());
+    assert!(brain.expect("client.state").get("focus_changed").is_none());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
     *h.focus.borrow_mut() = Some("different".into());
     c.send_text("hello").unwrap();
     let cleared = brain.expect("client.state");

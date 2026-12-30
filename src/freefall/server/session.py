@@ -1260,7 +1260,8 @@ class Session:
                 self.state.pop("frontmost_bundle", None)
                 if resolve_platform(self.platform) == "linux":
                     self.state.pop("frontmost_app", None)
-                self.state.pop("focus_role", None)
+                role_before = self.state.pop("focus_role", None)
+                self.state.pop("focus_changed", None)
                 self.state.pop("pointer_role", None)
                 # And for a hold: the model reads the state as a hint, and a
                 # window that is back is not away any more.
@@ -1272,8 +1273,11 @@ class Session:
                 front_now = (self.state.get("frontmost_app"), self.state.get("frontmost_bundle"))
                 # Focus can move without a visible pixel or element change.
                 # Expire the observation even if focus later moves back.
-                if _focus_target(focus_before) != _focus_target(self.state.get("ax_focus")) or front_now != (
-                    front_before or (None, None)
+                if (
+                    d.get("focus_changed") is True
+                    or role_before != self.state.get("focus_role")
+                    or _focus_target(focus_before) != _focus_target(self.state.get("ax_focus"))
+                    or front_now != (front_before or (None, None))
                 ):
                     self.observation_generation += 1
                 if front_before is not None and front_now != front_before:
