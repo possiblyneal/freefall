@@ -1367,6 +1367,30 @@ class SessionBrain(Brain):
         #3417)."""
         return None
 
+    def planner_notes(self):
+        s = self.executor.s
+        if not self.app_notes:
+            return None
+        if resolve_platform(s.platform) != "linux":
+            return super().planner_notes()
+        # A Private target string is a selector, not a verified executable.
+        # KDE reports the active executable with fresh whole-screen captures.
+        name = s.state.get("frontmost_bundle")
+        if (
+            s.capture_mode != "screen"
+            or s.target_app
+            or s.frames_held
+            or not isinstance(name, str)
+            or not name
+            or name != s.state.get("frontmost_app")
+            or "/" in name
+            or time.monotonic() - s.state_t > 2
+            or s.state_t < s.focus_moved_t + FOCUS_REPORT_LAG_S
+        ):
+            return None
+        match = self.app_notes.for_app(name)
+        return match if match and match[0] == name else None
+
     def notes_app(self):
         """The target app when the session has one (input goes only there),
         else the app the client reports in front."""

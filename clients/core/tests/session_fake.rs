@@ -2439,6 +2439,9 @@ fn screen_context_is_fresh_and_point_queries_never_fall_back_to_private_tables()
         assert_eq!(result["hit"]["role"] == "button", valid);
         assert_eq!(result["elements"], json!([]));
     }
+    c.replay("sample").unwrap();
+    assert_eq!(brain.expect("client.state")["frontmost_bundle"], "editor");
+    assert_eq!(brain.expect("input.text.append")["replay"], true);
     c.end_audio(Some(Point { x: 31., y: 42. })).unwrap();
     brain.expect("client.state");
     assert_eq!(brain.expect("input.audio.end")["pointer"], json!({"x":31.0,"y":42.0}));
