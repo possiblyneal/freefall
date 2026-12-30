@@ -85,8 +85,8 @@ def test_every_status_command(home, monkeypatch):
 
 def test_a_hanging_cli_times_out_without_holding_up_the_others(home, monkeypatch):
     monkeypatch.setattr(accounts.chatgpt, "_candidate_dirs", lambda h: [str(h / ".local/bin")])
-    fake(home, "codex", "exec sleep 30")
-    fake(home, "claude", "sleep 30 &\nwait")  # leaves a child holding the pipe
+    fake(home, "codex", "exec /bin/sleep 30")
+    fake(home, "claude", "/bin/sleep 30 &\nwait")  # leaves a child holding the pipe
     fake(home, "agy", "exit 0")
     # Each probe has its own timeout. 4 s leaves the fast CLI room to start
     # on a loaded machine (at 1 s, `exit 0` itself timed out under load),
@@ -137,3 +137,8 @@ def test_doctor_lines_come_from_detect_only():
     assert lines[0] == "ChatGPT (codex): signed in; use provider chatgpt: (no API key)"
     assert lines[1] == "Claude (claude): not found"
     assert lines[2] == "Antigravity (agy): not found"
+
+
+def test_expired_login_is_not_a_plan(home):
+    fake(home, "codex", 'echo "ChatGPT session expired. Log in again."')
+    assert detect(home, only("codex")) == {"codex": accounts.SIGNED_OUT}

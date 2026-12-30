@@ -9,8 +9,18 @@ unavailable.
 
 **Models** shows the provider, editable model, CLI accounts and key store.
 For ChatGPT, use **Sign in to ChatGPT** with a trusted Codex CLI installed.
-Freefall checks sign-in status after login. The CLI owns its credentials.
-Use **Check again** after changing accounts outside Freefall.
+If the browser stays closed, **Open sign-in page** offers the OpenAI
+HTTPS link from the running login. **Cancel** works through the status
+check. Verified sign-in selects the plan unless you changed models while
+waiting. Each CLI owns its credentials. Claude and Antigravity accounts
+still require separate Anthropic and Gemini API keys.
+
+Use **Check again** after changing accounts outside Freefall. This keeps
+your model selection and restarts an active, automatically managed
+ChatGPT brain so Codex picks up the new account. This covers the cached
+login case from [PR 2780](https://github.com/walidboulanouar/freefall/pull/2780).
+The status probe follows [PR 1916](https://github.com/walidboulanouar/freefall/pull/1916)
+with trusted executable discovery and a deadline.
 
 **Save**, **Replace** and **Remove** use Debian's `libsecret-tools` with
 the session Secret Service, including KWallet when it provides that
