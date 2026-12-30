@@ -110,3 +110,4 @@ export FREEFALL_LINUX_E2E=1
 export FREEFALL_FIXTURE_STATUS="$SCRATCH/target.json"
 export FREEFALL_OTHER_STATUS="$SCRATCH/other.json"
 cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p freefall-linux --test xvfb_e2e -- --nocapture "${test_args[@]}"
+cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p freefall-linux --lib drive_widget_text -- --ignored

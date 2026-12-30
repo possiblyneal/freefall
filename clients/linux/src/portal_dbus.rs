@@ -940,6 +940,19 @@ struct Keyboard {
 }
 
 impl Keyboard {
+    // A type command is one Unicode event. Choose its route before any
+    // key goes down, so even a mixed string has only one delivery attempt.
+    fn direct_text<'a>(&self, events: &'a [PlannedEvent], held: &Held) -> Option<&'a str> {
+        let [PlannedEvent::Unicode { text }] = events else {
+            return None;
+        };
+        (held.is_empty()
+            && !text.chars().any(char::is_control)
+            && text
+                .chars()
+                .any(|c| keysyms::char_keysym(c).is_some_and(|k| !self.codes.contains_key(&k))))
+        .then_some(text)
+    }
     fn load(layout: Vec<String>) -> Result<Self, String> {
         let mut codes = HashMap::new();
         for row in layout.chunks(3) {
@@ -1186,6 +1199,14 @@ impl Input for RemoteInput {
         }
         if self.held.is_empty() {
             self.held_since = self.guard.activity();
+        }
+        if let Some(text) = self.keyboard.direct_text(events, &self.held) {
+            if target.is_some() {
+                return Err("off_target_window".into());
+            }
+            self.verify_drive()?;
+            self.guard.type_text(text, || self.session.active())?;
+            return Ok("ax-insert");
         }
         let mut failed = false;
         let session = &self.session;
@@ -1946,6 +1967,7 @@ mod guarded_tests {
             presented: 12,
             focus: "only local".into(),
             editable: None,
+            field: None,
             app: None,
             role: "field",
             hit: None,
@@ -2090,6 +2112,7 @@ mod drive_tests {
         )
         .unwrap();
         let text = |s: &str| PlannedEvent::Unicode { text: s.into() };
+
         assert!(keyboard.prepare(&[text("a?")], &held).is_err());
         assert_eq!(keyboard.prepare(&[text("A")], &held).unwrap().len(), 3);
         let events = [
@@ -2162,6 +2185,23 @@ mod drive_tests {
         service.object_server().remove::<Grant, _>("/grant").unwrap();
         assert!(guarded_post(&mut held, &events, |_, _| s.active(), |op| notify_op(s, keyboard, op)).is_err());
         assert_eq!(*posted.lock().unwrap(), actual);
+    }
+
+    #[test]
+    fn mixed_text_uses_one_edit_and_shortcuts_stay_on_the_portal() {
+        let keyboard = Keyboard::load(["97", "30", "0"].map(String::from).to_vec()).unwrap();
+        let mut held = Held::default();
+        let text = |s: &str| PlannedEvent::Unicode { text: s.into() };
+        assert_eq!(
+            keyboard.direct_text(&[text("aé e\u{301}新🙂")], &held),
+            Some("aé e\u{301}新🙂")
+        );
+        assert_eq!(keyboard.direct_text(&[text("a")], &held), None);
+        let key = PlannedEvent::KeyDown { key: "a".into() };
+        assert_eq!(keyboard.direct_text(std::slice::from_ref(&key), &held), None);
+        held.apply(&key);
+        assert_eq!(keyboard.direct_text(&[text("a🙂")], &held), None);
+        assert!(keyboard.prepare(&[text("a🙂")], &held).is_err());
     }
 
     #[test]
