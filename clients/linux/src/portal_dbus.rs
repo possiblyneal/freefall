@@ -682,6 +682,31 @@ impl Capture for PortalCapture {
     fn user_press(&self) -> Option<u64> {
         self.guard.counters().ok().map(|a| if a[4] == 1 { a[2] } else { 0 })
     }
+    fn supports_context(&self) -> bool {
+        self.target.is_none()
+    }
+    fn desktop_context(
+        &mut self,
+        identity: &str,
+        point: Option<(f64, f64)>,
+    ) -> Option<freefall_client_core::backend::DesktopContext> {
+        if self.target.is_some() || self.hold.is_some() || self.session.active().is_err() {
+            return None;
+        }
+        let context = self.guard.context(identity, point, self.bounds()?)?;
+        self.session.active().ok()?;
+        Some(context)
+    }
+    fn editable_focus_identity(&mut self) -> Result<Option<String>, String> {
+        let Some(identity) = self.frame_focus_identity() else {
+            return Ok(None);
+        };
+        if self.desktop_context(&identity, None).is_none() {
+            return Ok(None);
+        }
+        Ok(self.guard.frame.borrow().as_ref().and_then(|e| e.editable.clone()))
+    }
+
     fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
         self.session.active().ok()?;
         self.guard.visual_context()
@@ -1093,25 +1118,34 @@ fn guarded_post(
     mut check: impl FnMut(&Op, &Held) -> Result<(), String>,
     mut notify: impl FnMut(Op) -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut attempted = false;
+    let outcome = |attempted, err: String| {
+        if attempted {
+            "action_unverified: delivery".to_owned()
+        } else {
+            err
+        }
+    };
     for event in events {
         let mut transient = None;
         for op in input::ops(std::slice::from_ref(event))? {
             if let Err(err) = check(&op, held) {
                 if let Some(up) = transient {
-                    notify(up)?;
+                    let _ = notify(up);
                 }
-                return Err(err);
+                return Err(outcome(attempted, err));
             }
             let up = match op {
                 Op::Key { keysym, .. } => Some(Op::Key { keysym, press: false }),
                 Op::Button { button, .. } => Some(Op::Button { button, press: false }),
                 _ => None,
             };
+            attempted |= matches!(op, Op::Key { .. } | Op::Button { .. } | Op::Scroll { .. });
             if let Err(err) = notify(op.clone()) {
                 if let Some(up) = up {
                     let _ = notify(up);
                 }
-                return Err(err);
+                return Err(outcome(attempted, err));
             }
             transient = if matches!(op, Op::Key { press: true, .. }) {
                 up
@@ -1177,7 +1211,10 @@ impl Input for RemoteInput {
             if failed {
                 self.session.abort();
             }
-            release?;
+            // A cleanup failure cannot turn uncertain delivery into a safe retry.
+            if !err.starts_with("action_unverified:") {
+                release?;
+            }
             return Err(err);
         }
         Ok("hid-events")
@@ -1908,6 +1945,10 @@ mod guarded_tests {
             scene: 7,
             presented: 12,
             focus: "only local".into(),
+            editable: None,
+            app: None,
+            role: "field",
+            hit: None,
             secure: true,
             fields: vec![[15., 5., 10., 10.]],
             managers: vec![[25., 5., 10., 10.]],
@@ -1939,6 +1980,8 @@ mod guarded_tests {
         assert!(mask(&mut pixels, &plan, false, &retry, &after, None, 12).is_err());
         mask(&mut pixels, &plan, false, &retry, &after, None, 15).unwrap();
         after.scene += 1;
+        assert!(after.same_target(Some(&before)));
+        assert!(!after.matches_frame(Some(&before)));
         assert_eq!(retry_baseline(before.clone(), after.clone()), after);
         assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
         after.scene = before.scene;
@@ -1950,6 +1993,7 @@ mod guarded_tests {
         let jpeg = pixels.jpeg(pixels::JPEG_QUALITY).unwrap();
         assert!(!jpeg.windows(10).any(|s| s == b"only local"));
         after.focus = "new".into();
+        assert!(!after.same_target(Some(&before)));
         assert!(mask(&mut pixels, &plan, true, &before, &after, None, 14).is_err());
         after = before.clone();
         after.presented = 15;
@@ -2147,7 +2191,7 @@ mod drive_tests {
                     }
                 },
             );
-            assert!(result.is_err());
+            assert!(result.unwrap_err().starts_with("action_unverified:"));
             assert_eq!(
                 posted,
                 [

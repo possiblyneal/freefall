@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends, TypedCheck};
+use crate::backend::{AxAction, Backends, FieldEdit, TypedCheck};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -274,7 +274,15 @@ fn unique_target<'a>(
             return None;
         }
     }
+    if before.identities.get(requested.n? as usize - 1)? != now.identities.get(current.n? as usize - 1)? {
+        return None;
+    }
     Some(current)
+}
+
+enum BackgroundField {
+    Bound(ElementRef),
+    Selected(ElementRef),
 }
 
 // One desktop session per client process. The stdin reader can stop a
@@ -331,6 +339,8 @@ pub struct Client<T: Transport> {
     /// The gate-only rows and frame size also have to match for `unchanged`.
     last_table_context: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
+    // Consumed by the next line, including a rejected line. Never posted as keys.
+    field: Option<BackgroundField>,
     arbiter: InputArbiter,
     /// Successful Background actions not yet answered with a fresh frame (public #549).
     background_actions: u8,
@@ -374,6 +384,9 @@ pub struct Client<T: Transport> {
     /// The `ax_focus` of the last `client.state` sent (None: none, as before
     /// the first report).
     reported_focus: Option<AxFocus>,
+    // Keep the window and AT-SPI identity local, even when two fields
+    // have indistinguishable pixels and the same public role.
+    reported_desktop: Option<String>,
     /// What [`Client::keep_alive`] read and did not act on, oldest first;
     /// `pump` hands it over before reading the socket again.
     unread: VecDeque<Result<Incoming, String>>,
@@ -416,6 +429,7 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             last_table_context: None,
             table_serial: 0,
+            field: None,
             arbiter: InputArbiter::new(),
             background_actions: 0,
             queue: VecDeque::new(),
@@ -439,6 +453,7 @@ impl<T: Transport> Client<T> {
             last_ran_at: None,
             focus_settled: true,
             reported_focus: None,
+            reported_desktop: None,
             unread: VecDeque::new(),
             frames_held: None,
         }
@@ -513,6 +528,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if target_app.is_none() && self.b.capture.supports_context() {
+            capabilities.push("ax.hit".into());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -617,6 +635,7 @@ impl<T: Transport> Client<T> {
         {
             return Err(hint.into());
         }
+        self.report_desktop()?;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
@@ -714,6 +733,7 @@ impl<T: Transport> Client<T> {
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
         if self.b.capture.unchanged() {
+            self.report_desktop()?;
             return Ok(false);
         }
         let display = self.cfg.scope.display();
@@ -769,7 +789,7 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
-        if self.frames_held.take().is_some() {
+        if self.frames_held.take().is_some() && !self.has_desktop_context() {
             // The clear goes out before the frame: the brain counts only
             // frames that arrive after it as fresh.
             let held = self.b.input.held();
@@ -790,6 +810,7 @@ impl<T: Transport> Client<T> {
                 self.frame_focus.pop_front();
             }
         }
+        self.report_desktop()?;
         let size = [frame.width, frame.height];
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
@@ -829,7 +850,7 @@ impl<T: Transport> Client<T> {
         // A quiet Wayland stream can reuse pixels that predate this read.
         let read_t = (buffered && self.cfg.mode == Mode::Background).then(|| self.now());
         self.report_focus(&tree, target)?;
-        let snapshot = privacy::action_table(&tree, target, size);
+        let snapshot = privacy::action_table(self.b.ax.as_ref(), &tree, target, size);
         let offscreen = privacy::gate_table(&tree, target, size, &snapshot.elements);
         if let Some((table, previous)) = self.tables.back()
             && *previous == snapshot
@@ -1126,6 +1147,42 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
+                if let Some([x, y]) = q.point {
+                    let mut result = AxResult {
+                        query_id: q.query_id.clone(),
+                        app: None,
+                        elements: vec![],
+                        frame: None,
+                        windows: None,
+                        hit: None,
+                    };
+                    if q.app.is_none()
+                        && self.has_desktop_context()
+                        && self.frames_held.is_none()
+                        && let Some(&(seq, m)) = self.frames.back()
+                        && Some(seq) == q.frame_seq
+                        && let Ok(point) = m.to_global(x, y)
+                        && let Some(ctx) = self.desktop_context(Some(point))
+                        && let Some((role, rect)) = ctx.hit
+                    {
+                        let [left, top, w, h] = m.mask_rect(rect);
+                        if (left as i64..i64::from(left + w)).contains(&x)
+                            && (top as i64..i64::from(top + h)).contains(&y)
+                        {
+                            result.frame = Some(m.frame);
+                            result.app = Some(ctx.app);
+                            result.hit = Some(AxElement {
+                                role,
+                                x: left.into(),
+                                y: top.into(),
+                                w: w.into(),
+                                h: h.into(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    return self.send(ev::AX_RESULT, &result);
+                }
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame, windows) = match (self.binding(), self.frames.back()) {
                     (Some(target), Some((_, m))) => {
@@ -1145,6 +1202,7 @@ impl<T: Transport> Client<T> {
                 self.send(
                     ev::AX_RESULT,
                     &AxResult {
+                        hit: None,
                         query_id: q.query_id.clone(),
                         app,
                         elements,
@@ -1161,11 +1219,13 @@ impl<T: Transport> Client<T> {
                     .unwrap_or_else(|| task.task_id.to_string());
                 if task.state == "active" && self.open_task.as_ref() != Some(&id) {
                     self.open_task = Some(id);
+                    self.field = None;
                     self.opened_app = None;
                 } else if matches!(task.state.as_str(), "done" | "failed" | "stopped")
                     && self.open_task.as_ref() == Some(&id)
                 {
                     self.open_task = None;
+                    self.field = None;
                     self.opened_app = None;
                 }
             }
@@ -1234,8 +1294,21 @@ impl<T: Transport> Client<T> {
             if self.previews_enabled() {
                 self.previews.push((result.ok, lines::preview(parsed)));
             }
+            let abort = !result.ok && (self.linux_background() || result.observed.is_some());
             self.finished.push(result);
             self.queue.pop_front();
+            // A failed selection must never turn the rest of a batch into an append.
+            if abort {
+                while let Some(skipped) = self.queue.pop_front() {
+                    self.finished.push(CommandResult {
+                        cmd_id: skipped.cmd_id,
+                        ok: false,
+                        at: self.now(),
+                        error: Some("bad_command: earlier action failed".into()),
+                        observed: None,
+                    });
+                }
+            }
         }
         self.send_results()
     }
@@ -1267,6 +1340,21 @@ impl<T: Transport> Client<T> {
                 error: None,
                 observed: Some(observed),
             },
+            Err(error) if error.starts_with("action_unverified:") => {
+                self.record_action();
+                self.dispatched.insert(c.cmd_id.clone());
+                let why = match error.split_once(": ").map(|(_, why)| why) {
+                    Some("delivery") => "delivery",
+                    _ => "readback",
+                };
+                CommandResult {
+                    cmd_id: c.cmd_id.clone(),
+                    ok: false,
+                    at,
+                    error: Some(error),
+                    observed: Some(json!({"verified":false,"unverified":why,"confirm":"unconfirmed"})),
+                }
+            }
             Err(error) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
                 ok: false,
@@ -1278,12 +1366,16 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+        let field = self.field.take();
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
+        }
+        if self.linux_background() && self.dispatched.contains(&c.cmd_id) {
+            return Err("bad_command: action already attempted".into());
         }
         let target = self.binding();
         // An OS launcher needs no input target. All other Background actions still do.
@@ -1322,8 +1414,19 @@ impl<T: Transport> Client<T> {
                 }
             }
         }
+        if self.linux_background() && matches!(&line,Line::Press{keys} if keys==&["ctrl","a"] || keys==&["control","a"])
+        {
+            let Some(BackgroundField::Bound(r)) = field else {
+                return Err("selection_unverified".into());
+            };
+            let (target, current) = self.resolve_element(&r, true)?;
+            self.b.ax.edit_field(target, &current, FieldEdit::SelectAll)?;
+            self.field = Some(BackgroundField::Selected(r));
+            self.record_action();
+            return Ok(json!({"via":"ax-bind-all"}));
+        }
         if line.is_element() {
-            return self.run_element(c, &line);
+            return self.run_element(c, &line, field);
         }
         if matches!(&line, Line::Release { key } if key == "all") {
             if self.cfg.mode == Mode::DryRun {
@@ -1470,6 +1573,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn release(&mut self, back: bool) -> Vec<String> {
+        self.field = None;
         if self.cfg.mode.posts_nothing() {
             return Vec::new();
         }
@@ -1571,8 +1675,27 @@ impl<T: Transport> Client<T> {
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+    fn linux_background(&self) -> bool {
+        self.cfg.mode == Mode::Background && self.cfg.platform.as_deref() == Some("linux")
+    }
+
+    fn resolve_element(&mut self, r: &ElementRef, editing: bool) -> Result<(TargetBinding, AxElement), String> {
         let target = self.binding().ok_or("no_target_app")?;
+        let n = r.n;
+        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+        let el = table.elements.iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
+        // Re-read: the element must still be there with the same role, name and frame.
+        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        let now = privacy::action_table(self.b.ax.as_ref(), &tree, target, m.frame);
+        let current = unique_target(table, &now, el).ok_or("stale_target")?;
+        if editing && (el.value != current.value || el.dialog != current.dialog) {
+            return Err("stale_target".into());
+        }
+        Ok((target, current.clone()))
+    }
+
+    fn run_element(&mut self, c: &WireCommand, line: &Line, field: Option<BackgroundField>) -> Result<Value, String> {
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
@@ -1581,13 +1704,8 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
-        let el = table.elements.iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
-        // Re-read: the element must still be there with the same role, name and frame.
-        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
-        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let now = privacy::action_table(&tree, target, m.frame);
-        let current = unique_target(table, &now, el).ok_or("stale_target")?;
+        let (target, row) = self.resolve_element(r, self.linux_background())?;
+        let current = &row;
         let action = match line {
             Line::PressElement { .. } => AxAction::Press,
             Line::FocusElement { .. } => AxAction::Focus,
@@ -1608,6 +1726,23 @@ impl<T: Transport> Client<T> {
         let secure_row = current.role == privacy::SECURE_ROLE;
         if self.cfg.mode == Mode::Background && secure_row {
             return Err(privacy::SECURE_BACKGROUND_FOCUS.into());
+        }
+        if self.linux_background() {
+            if let (Some(BackgroundField::Selected(selected)), AxAction::Insert(text)) = (field, &action) {
+                if selected != *r {
+                    return Err("stale_target".into());
+                }
+                self.b.ax.edit_field(target, current, FieldEdit::Replace(text))?;
+                self.record_action();
+                return Ok(
+                    json!({"via":"ax-value","verified":true,"element":{"role":current.role,"title":current.title,"label":current.label}}),
+                );
+            }
+            if current.role == "field" && action == AxAction::Focus {
+                self.b.ax.edit_field(target, current, FieldEdit::Bind)?;
+                self.field = Some(BackgroundField::Bound(r.clone()));
+                return Ok(json!({"via":"ax-bind"}));
+            }
         }
         if self.cfg.mode == Mode::Background
             && (matches!(action, AxAction::Focus)
@@ -1640,6 +1775,7 @@ impl<T: Transport> Client<T> {
             }
             self.b.ax.act(target, current, &AxAction::Focus)?;
             self.secure_focus = true;
+            let m = self.frames.back().ok_or("no_frame_mapping")?.1;
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
             let via = self.post(&c.cmd_id, &events, Some(target))?;
             self.record_action();
@@ -1652,7 +1788,8 @@ impl<T: Transport> Client<T> {
         }
         self.secure_focus = secure;
         self.record_action();
-        Ok(json!({ "via": via, "element": read_back }))
+        let check = (self.linux_background() && via == "ax-insert").then_some(TypedCheck::Verified);
+        Ok(typed_observed(json!({ "via": via, "element": read_back }), check))
     }
 
     /// Feed one user input event from the OS monitor. Esc twice stops the
@@ -1731,6 +1868,26 @@ impl<T: Transport> Client<T> {
         self.send_results()
     }
 
+    fn has_desktop_context(&self) -> bool {
+        self.binding().is_none() && self.b.capture.supports_context()
+    }
+    fn desktop_context(&mut self, point: Option<(f64, f64)>) -> Option<crate::backend::DesktopContext> {
+        let (seq, identity) = self.frame_focus.back()?;
+        if self.seq != *seq || self.frames_held.is_some() {
+            return None;
+        }
+        self.b.capture.desktop_context(identity, point)
+    }
+    fn report_desktop(&mut self) -> Result<(), String> {
+        if !self.has_desktop_context() {
+            return Ok(());
+        }
+        let context = self.desktop_context(None);
+        let pointer = context.as_ref().and_then(|c| c.pointer);
+        let held = self.b.input.held();
+        self.send_context(held, pointer.unwrap_or(Point { x: 0., y: 0. }), None, context)
+    }
+
     /// `client.state` with the pointer and held keys. `frontmost` is the
     /// frontmost app instance; only the target's name is ever sent.
     pub fn send_state(
@@ -1739,16 +1896,43 @@ impl<T: Transport> Client<T> {
         pointer: Point,
         frontmost: Option<TargetBinding>,
     ) -> Result<(), String> {
+        self.send_context(held, pointer, frontmost, None)
+    }
+    fn send_context(
+        &mut self,
+        held: Vec<String>,
+        pointer: Point,
+        frontmost: Option<TargetBinding>,
+        context: Option<crate::backend::DesktopContext>,
+    ) -> Result<(), String> {
+        let app = context.as_ref().map(|c| c.app.clone());
+        let identity = context
+            .as_ref()
+            .and_then(|_| self.frame_focus.back().map(|(_, id)| id.clone()));
         let state = ClientState {
+            focus_changed: (identity != self.reported_desktop).then_some(true),
+            frontmost_bundle: app.clone(),
+            // A role with no name cannot prove what Return or Delete would do.
+            focus_role: context.as_ref().map(|c| c.role.clone()),
+            pointer_role: context
+                .as_ref()
+                .and_then(|c| c.hit.as_ref())
+                .map(|(role, _)| role.clone()),
             held,
-            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
+            frontmost_app: app.or_else(|| privacy::frontmost_for_wire(frontmost, &self.cfg.scope)),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
-            ax_focus: self.reported_focus.clone(),
+            ax_focus: if self.frames_held.is_some() {
+                None
+            } else {
+                self.reported_focus.clone()
+            },
             frames_held: self.frames_held.as_ref().map(|(why, _)| why.clone()),
             frames_held_since: self.frames_held.as_ref().map(|(_, since)| *since),
         };
-        self.send(ev::CLIENT_STATE, &state)
+        self.send(ev::CLIENT_STATE, &state)?;
+        self.reported_desktop = identity;
+        Ok(())
     }
 
     /// Tell the brain what has keyboard focus in the bound target, read from

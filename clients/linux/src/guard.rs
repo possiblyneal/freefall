@@ -28,7 +28,7 @@ struct Window {
     indicator: bool,
 }
 
-fn manager(name: &str) -> bool {
+pub(crate) fn manager(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     is_password_manager(&name, "")
         || [
@@ -63,6 +63,7 @@ struct Desktop {
     stop: u64,
     front: String,
     hit: String,
+    cursor: (f64, f64),
     modifiers: u32,
     windows: Vec<Window>,
 }
@@ -82,11 +83,17 @@ impl Desktop {
             front,
             hit,
             modifiers,
+            cursor_x,
+            cursor_y,
             rows @ ..,
         ] = data
         else {
             return None;
         };
+        let cursor = (cursor_x.parse::<f64>().ok()?, cursor_y.parse::<f64>().ok()?);
+        if !cursor.0.is_finite() || !cursor.1.is_finite() {
+            return None;
+        }
         let (rows, remainder) = rows.as_chunks::<9>();
         if front.is_empty() || !remainder.is_empty() {
             return None;
@@ -141,6 +148,7 @@ impl Desktop {
             stop: stop.parse().ok()?,
             front: front.clone(),
             hit: hit.clone(),
+            cursor,
             modifiers: modifiers.parse().ok()?,
             windows,
         })
@@ -188,6 +196,10 @@ pub struct Evidence {
     pub scene: u64,
     pub presented: i64,
     pub focus: String,
+    pub editable: Option<String>,
+    pub app: Option<String>,
+    pub role: &'static str,
+    pub hit: Option<(&'static str, Rect)>,
     pub secure: bool,
     pub fields: Vec<Rect>,
     pub managers: Vec<Rect>,
@@ -195,6 +207,17 @@ pub struct Evidence {
 }
 
 impl Evidence {
+    // The approval overlay itself changes the scene. Pin the activation,
+    // client and field here. Capture and hit testing also pin the scene.
+    pub(crate) fn same_target(&self, frame: Option<&Self>) -> bool {
+        frame.is_some_and(|f| {
+            f.focus == self.focus && f.secure == self.secure && f.app == self.app && f.fields == self.fields
+        })
+    }
+    pub(crate) fn matches_frame(&self, frame: Option<&Self>) -> bool {
+        self.same_target(frame) && frame.is_some_and(|f| f.scene == self.scene)
+    }
+
     pub fn masks(&self, hide_managers: bool, see: bool) -> Vec<Rect> {
         let mut masks = self.fields.clone();
         if hide_managers {
@@ -335,7 +358,7 @@ impl Guard {
             pointer: Cell::default(),
             conn,
             parent,
-            bus: RefCell::new(DbusSource::read_only().map_err(|_| UNAVAILABLE)?),
+            bus: RefCell::new(DbusSource::without_enabling().map_err(|_| UNAVAILABLE)?),
             last: Cell::default(),
             frame: RefCell::default(),
         };
@@ -474,7 +497,7 @@ impl Guard {
         Desktop::parse(&self.read("snapshotV3", &args)?, self.parent).ok_or(UNKNOWN)
     }
 
-    fn inspect(&self, desk: &Desktop) -> Result<Evidence, &'static str> {
+    fn inspect(&self, desk: &Desktop, point: Option<(f64, f64)>) -> Result<Evidence, &'static str> {
         let front = desk.front()?;
         let started = proc::ProcProbe.start_time(front.pid).ok_or(UNKNOWN)?;
         let siblings: Vec<_> = desk
@@ -483,19 +506,46 @@ impl Guard {
             .filter(|w| w.pid == front.pid && w.id != front.id)
             .map(|w| w.rect)
             .collect();
-        let (field, secure, fields) =
-            self.bus
-                .borrow_mut()
-                .password_fields(front.pid, front.rect, desk.client, &siblings)?;
+        let info = self
+            .bus
+            .borrow_mut()
+            .inspect_window(front.pid, front.rect, desk.client, &siblings, point)?;
+        let app = std::fs::read_link(format!("/proc/{}/exe", front.pid))
+            .ok()
+            .and_then(|p| p.file_name()?.to_str().map(str::to_owned))
+            .filter(|n| {
+                !n.is_empty()
+                    && n.len() <= 255
+                    && !n.chars().any(char::is_control)
+                    && !n.ends_with(" (deleted)")
+                    && !manager(n)
+            });
+        let app = app.filter(|_| !front.own && !front.vault && !info.secure);
+        // KWin appends the activation generation to the braced internal UUID.
+        // Insert revalidates after a manual return. Drive also pins the generation.
+        let stable = front.id.split_once('}').map(|(id, _)| id);
+        let editable = stable.filter(|_| info.editable && app.is_some()).map(|id| {
+            format!(
+                "{id}:{}:{started}:{}:{:?}:{:?}",
+                front.pid, info.identity, front.rect, desk.client
+            )
+        });
         if proc::ProcProbe.start_time(front.pid) != Some(started) {
             return Err(UNKNOWN);
         }
         Ok(Evidence {
             scene: desk.scene,
             presented: desk.presented,
-            focus: format!("{}:{started}:{field}:{:?}:{:?}", front.id, front.rect, desk.client),
-            secure,
-            fields,
+            focus: format!(
+                "{}:{}:{started}:{}:{:?}:{:?}",
+                front.id, front.pid, info.identity, front.rect, desk.client
+            ),
+            editable,
+            app,
+            role: info.role,
+            hit: info.hit,
+            secure: info.secure,
+            fields: info.masks,
             managers: desk.windows.iter().filter(|w| w.vault).map(|w| w.rect).collect(),
             own: desk.windows.iter().filter(|w| w.own).map(|w| w.rect).collect(),
         })
@@ -505,7 +555,7 @@ impl Guard {
     // generation and window bounds after the walk, immediately before use.
     fn checked_probe(&self, op: Option<&Op>) -> Result<(Evidence, Desktop), &'static str> {
         let before = self.desktop(None)?;
-        let mut evidence = self.inspect(&before)?;
+        let mut evidence = self.inspect(&before, None)?;
         let after = self.desktop(op)?;
         if before.scene != after.scene
             || before.front != after.front
@@ -531,15 +581,49 @@ impl Guard {
 
     fn verified(&self, op: Option<&Op>) -> Result<(String, Desktop), &'static str> {
         let (fresh, desktop) = self.checked_probe(op)?;
-        if !self
-            .frame
-            .borrow()
-            .as_ref()
-            .is_some_and(|f| f.focus == fresh.focus && f.secure == fresh.secure)
-        {
+        if !fresh.same_target(self.frame.borrow().as_ref()) {
             return Err(OFF_TARGET);
         }
         Ok((fresh.focus, desktop))
+    }
+
+    pub fn context(
+        &self,
+        identity: &str,
+        query: Option<(f64, f64)>,
+        region: Rect,
+    ) -> Option<freefall_client_core::backend::DesktopContext> {
+        use freefall_client_core::{backend::DesktopContext, protocol::Point};
+        let [left, top, width, height] = region;
+        let inside = |(x, y)| x >= left && y >= top && x < left + width && y < top + height;
+        let op = query.map(|(x, y)| Op::Motion { x, y });
+        let before = self.desktop(op.as_ref()).ok()?;
+        let front = before.front().ok()?;
+        let [x, y, w, h] = front.rect;
+        if front.own || front.vault || x < left || y < top || x + w > left + width || y + h > top + height {
+            return None;
+        }
+        let point = query.unwrap_or(before.cursor);
+        let point = (inside(point) && before.front == before.hit).then_some(point);
+        let fresh = self.inspect(&before, point).ok()?;
+        let after = self.desktop(op.as_ref()).ok()?;
+        if before.scene != after.scene
+            || before.front != after.front
+            || before.client != after.client
+            || before.windows != after.windows
+            || !fresh.matches_frame(self.frame.borrow().as_ref())
+            || fresh.focus != identity
+            || fresh.secure
+        {
+            return None;
+        }
+        let point = point.filter(|_| after.front == after.hit && (query.is_some() || before.cursor == after.cursor));
+        Some(DesktopContext {
+            app: fresh.app?,
+            role: fresh.role.into(),
+            pointer: point.map(|(x, y)| Point { x, y }),
+            hit: point.and(fresh.hit).map(|(role, rect)| (role.into(), rect)),
+        })
     }
 
     fn selected_rect(&self) -> Result<[i32; 4], &'static str> {
@@ -626,6 +710,8 @@ mod tests {
                 "front",
                 "front",
                 "0",
+                "-1188.25",
+                "3.75",
                 "front",
                 &std::process::id().to_string(),
                 "editor",
@@ -748,12 +834,16 @@ mod tests {
     fn takeover_overlay_and_hit_are_required_even_with_the_right_focus() {
         let pid = std::process::id().to_string();
         let mut raw = [
-            "0", "0", "40", "40", "7", "12", "0", "3", "0", "front", "front", "0", "front", &pid, "editor", "editor",
-            "0", "0", "40", "40", "0",
+            "0", "0", "40", "40", "7", "12", "0", "3", "0", "front", "front", "0", "12.25", "3.75", "front", &pid,
+            "editor", "editor", "0", "0", "40", "40", "0",
         ]
         .map(str::to_owned)
         .to_vec();
         let mut desk = Desktop::parse(&raw, 0).unwrap();
+        assert_eq!(desk.cursor, (12.25, 3.75));
+        raw[12] = "NaN".into();
+        assert!(Desktop::parse(&raw, 0).is_none());
+        raw[12] = "12.25".into();
         let op = Op::Motion { x: 20., y: 20. };
         let output = [0, 0, 40, 40];
         desk.windows[0].own = false;

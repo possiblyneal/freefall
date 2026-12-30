@@ -5,7 +5,7 @@
 //! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
 //! end-to-end test exercises it against at-spi2-core and a GTK app.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -60,13 +60,83 @@ fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, Strin
 pub struct DbusSource {
     conn: Connection,
     coordinates: u32,
+    read_deadline: Option<Instant>,
+}
+
+// A toolkit may reply before it publishes the edit. Poll only its result.
+fn verify_readback(mut read: impl FnMut(Instant) -> Result<bool, String>, cancel: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    while !cancel() && std::time::Instant::now() < deadline {
+        match read(deadline) {
+            Ok(true) => return !cancel() && Instant::now() < deadline,
+            Ok(false) => {
+                std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())))
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+// Keep in sync with PROMPT_VALUE_CHARS and whitespace folding in elements.py.
+fn fully_shown(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= 60
+        && value.split_whitespace().collect::<Vec<_>>().join(" ") == value
+        && value
+            .chars()
+            .all(|c| matches!(c, '\\' | '\'' | '"') || c.escape_debug().count() == 1)
+}
+
+fn check_stop() -> Result<(), String> {
+    if freefall_client_core::session::input_interrupted() {
+        return Err("stale_target".into());
+    }
+    Ok(())
 }
 
 impl DbusSource {
+    // All reads that verify one write share the same remaining time.
+    fn reader(&self, deadline: Instant) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            coordinates: self.coordinates,
+            read_deadline: Some(deadline),
+        }
+    }
+
+    fn check_editable(&self, o: &ObjRef) -> Result<(), String> {
+        use crate::atspi::{has_state, state};
+        let (b, p) = (&o.bus, &o.path);
+        let flags: Vec<u32> = self.call(b, p, ACCESSIBLE, "GetState", &())?;
+        let role: u32 = self.call(b, p, ACCESSIBLE, "GetRole", &())?;
+        let name: String = self.call(b, p, ACCESSIBLE, "GetRoleName", &())?;
+        if role == 0
+            || role == crate::atspi::ROLE_PASSWORD_TEXT
+            || crate::atspi::role(&name) != ("field", false)
+            || ![state::EDITABLE, state::ENABLED, state::SHOWING]
+                .into_iter()
+                .all(|bit| has_state(&flags, bit))
+        {
+            return Err("stale_target".into());
+        }
+        Ok(())
+    }
+
+    fn matches_value(&self, o: &ObjRef, expected: &str) -> Result<bool, String> {
+        self.check_editable(o)?;
+        let n = self.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount")?;
+        if n < 0 || (n as usize != expected.chars().count() && n as usize != expected.encode_utf16().count()) {
+            return Ok(false);
+        }
+        Ok(self.call::<_, String>(&o.bus, &o.path, TEXT, "GetText", &(0i32, n))? == expected)
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(conn: Connection) -> Self {
         Self {
             conn,
+            read_deadline: None,
             coordinates: COORD_SCREEN,
         }
     }
@@ -83,7 +153,7 @@ impl DbusSource {
         Self::open(bus, true, CALL_TIMEOUT)
     }
 
-    pub(crate) fn read_only() -> Result<Self, String> {
+    pub(crate) fn without_enabling() -> Result<Self, String> {
         Self::open(Builder::session().map_err(e)?, false, Duration::from_millis(100))
     }
 
@@ -118,7 +188,11 @@ impl DbusSource {
             crate::display::DisplayServer::Wayland => COORD_WINDOW,
             _ => COORD_SCREEN,
         };
-        Ok(DbusSource { conn, coordinates })
+        Ok(DbusSource {
+            conn,
+            coordinates,
+            read_deadline: None,
+        })
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -126,12 +200,21 @@ impl DbusSource {
         B: Serialize + DynamicType,
         R: DeserializeOwned + Type,
     {
-        self.conn
-            .call_method(Some(dest), path, Some(iface), method, body)
-            .map_err(e)?
-            .body()
-            .deserialize::<R>()
-            .map_err(e)
+        let reply = if let Some(deadline) = self.read_deadline {
+            check_stop()?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("readback expired")?;
+            crate::bus::with_timeout(
+                remaining,
+                self.conn
+                    .inner()
+                    .call_method(Some(dest), path, Some(iface), method, body),
+            )
+        } else {
+            self.conn.call_method(Some(dest), path, Some(iface), method, body)
+        };
+        reply.map_err(e)?.body().deserialize::<R>().map_err(e)
     }
 
     fn prop<T>(&self, dest: &str, path: &str, iface: &str, name: &str) -> Result<T, String>
@@ -239,7 +322,10 @@ impl Source for DbusSource {
         // element could do anything (delete, expand, open a menu).
         let index = press_action_index(count as usize, untranslated, localized, preferred)
             .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump, open or doDefault on a control)")?;
-        let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))?;
+        check_stop()?;
+        let ok: bool = self
+            .call(&o.bus, &o.path, ACTION, "DoAction", &(index,))
+            .map_err(|_| "action_unverified: delivery")?;
         if ok {
             Ok(())
         } else {
@@ -256,15 +342,88 @@ impl Source for DbusSource {
         }
     }
 
-    fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
+    fn edit_field(
+        &mut self,
+        o: &ObjRef,
+        value: &str,
+        edit: freefall_client_core::backend::FieldEdit<'_>,
+    ) -> Result<(), String> {
+        use crate::ax::INSERT_UNAVAILABLE;
+        use freefall_client_core::backend::FieldEdit;
+        const SELECTION: &str = "selection_unverified";
+        const WRITE: &str = "action_unverified: could not confirm replacement";
+        if !fully_shown(value) {
+            return Err(INSERT_UNAVAILABLE.into());
+        }
+        let (b, p) = (o.bus.as_str(), o.path.as_str());
+        let count = || self.prop::<i32>(b, p, TEXT, "CharacterCount");
+        // A table value can be a prefix. Never select more than was shown.
+        let length = count().map_err(|_| INSERT_UNAVAILABLE)?;
+        if !(1..=crate::atspi::MAX_TEXT).contains(&length) {
+            return Err(INSERT_UNAVAILABLE.into());
+        }
+        if self.matches_value(o, value) != Ok(true) {
+            return Err("stale_target".into());
+        }
+        if matches!(edit, FieldEdit::Bind) {
+            return Ok(());
+        }
+        // SetSelection and AddSelection can take PRIMARY from the foreground
+        // app. Select the verified whole value in the client only. A partial
+        // or ambiguous native selection still rules out replacement.
+        match self.call::<_, i32>(b, p, TEXT, "GetNSelections", &()) {
+            Ok(0) => {}
+            Ok(1) if self.call::<_, (i32, i32)>(b, p, TEXT, "GetSelection", &(0i32,)) == Ok((0, length)) => {}
+            _ => return Err(SELECTION.into()),
+        }
+        check_stop()?;
+        if self.matches_value(o, value) != Ok(true) {
+            return Err("stale_target".into());
+        }
+        if let FieldEdit::Replace(text) = edit {
+            if freefall_client_core::session::input_interrupted() {
+                return Err("stale_target".into());
+            }
+            // Never delete and then insert. A lost reply may follow a successful write.
+            if self.call::<_, bool>(b, p, EDITABLE, "SetTextContents", &(text,)) != Ok(true)
+                || !verify_readback(
+                    |deadline| self.reader(deadline).matches_value(o, text),
+                    freefall_client_core::session::input_interrupted,
+                )
+            {
+                return Err(WRITE.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_text(&mut self, o: &ObjRef, value: &str, text: &str) -> Result<(), String> {
         let caret: i32 = self.prop(&o.bus, &o.path, TEXT, "CaretOffset").unwrap_or(-1);
         let count = || self.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount");
         let before = count().map_err(|_| crate::ax::INSERT_UNAVAILABLE)?;
         let position = if caret >= 0 { caret } else { before };
-        if before < 0 || position > before {
+        if !(0..crate::atspi::MAX_TEXT).contains(&before) || position > before {
             return Err(crate::ax::INSERT_UNAVAILABLE.into());
         }
         let length = insert_length(text, || self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName"))?;
+        // Ask the toolkit for the split in its own offset units (UTF-16
+        // for Qt and scalar values for GTK). Compare the entire original
+        // field before the write, then the entire result on each readback.
+        self.check_editable(o)?;
+        let part = |start, end| -> Result<String, String> {
+            if start == end {
+                return Ok(String::new());
+            }
+            self.call(&o.bus, &o.path, TEXT, "GetText", &(start, end))
+                .map_err(|_| "stale_target".into())
+        };
+        let prefix = part(0, position)?;
+        let suffix = part(position, before)?;
+        if value.strip_prefix(&prefix) != Some(suffix.as_str()) {
+            return Err("stale_target".into());
+        }
+        let expected = format!("{prefix}{text}{suffix}");
+        check_stop()?;
         // A lost reply can follow a successful edit. Never suggest retrying it.
         let result = self
             .conn
@@ -276,27 +435,12 @@ impl Source for DbusSource {
                 &(position, text, length),
             )
             .and_then(|reply| reply.body().deserialize::<bool>());
-        const UNCONFIRMED: &str = "at-spi: could not confirm insertion. Check the field before trying again.";
+        const UNCONFIRMED: &str = "action_unverified: could not confirm insertion";
         match result {
             // Firefox can acknowledge InsertText without changing the field.
-            // Check growth as well as the slice so existing text cannot pass.
             Ok(true) => {
-                let confirmed = || -> Result<bool, String> {
-                    let after = count()?;
-                    if after <= before || (after - before) as usize > text.len() {
-                        return Ok(false);
-                    }
-                    // Never read back a field that has become a password.
-                    let role: u32 = self.call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())?;
-                    let name: String = self.call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())?;
-                    if role == crate::atspi::ROLE_PASSWORD_TEXT || crate::atspi::role(&name).1 {
-                        return Ok(false);
-                    }
-                    let end = position + (after - before);
-                    let inserted: String = self.call(&o.bus, &o.path, TEXT, "GetText", &(position, end))?;
-                    Ok(inserted == text)
-                };
-                if confirmed() == Ok(true) {
+                let confirmed = |deadline| self.reader(deadline).matches_value(o, &expected);
+                if verify_readback(confirmed, freefall_client_core::session::input_interrupted) {
                     Ok(())
                 } else {
                     Err(UNCONFIRMED.into())
@@ -322,6 +466,43 @@ impl Source for DbusSource {
 mod tests {
     use super::*;
 
+    #[test]
+    fn replacement_requires_the_entire_visible_value() {
+        assert!(fully_shown(&"é".repeat(60)));
+        assert!(!fully_shown(&"a".repeat(61)));
+        for value in ["", "a  b", "a\nb", "a\u{200b}b", "a "] {
+            assert!(!fully_shown(value));
+        }
+    }
+
+    #[test]
+    fn stop_or_a_changed_target_ends_readback() {
+        let reads = std::cell::Cell::new(0);
+        assert!(!verify_readback(
+            |_| {
+                reads.set(reads.get() + 1);
+                Ok(false)
+            },
+            || reads.get() > 0
+        ));
+        assert_eq!(reads.get(), 1);
+        assert!(!verify_readback(
+            |_| {
+                reads.set(reads.get() + 1);
+                Err("stale_target".into())
+            },
+            || false
+        ));
+        assert_eq!(reads.get(), 2);
+        assert!(!verify_readback(
+            |_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(true)
+            },
+            || false
+        ));
+    }
+
     #[derive(Clone, Default)]
     struct Field(std::sync::Arc<std::sync::Mutex<String>>);
 
@@ -334,8 +515,26 @@ mod tests {
             self.0.0.lock().unwrap().len() as i32
         }
 
-        fn get_text(&self, start: i32, end: i32) -> String {
-            self.0.0.lock().unwrap()[start as usize..end as usize].to_owned()
+        #[zbus(property)]
+        fn caret_offset(&self) -> i32 {
+            let value = self.0.0.lock().unwrap();
+            if *value == "AB" { 0 } else { value.len() as i32 }
+        }
+
+        fn get_n_selections(&self) -> i32 {
+            1
+        }
+
+        fn get_selection(&self, _index: i32) -> (i32, i32) {
+            (0, 2)
+        }
+
+        async fn get_text(&self, start: i32, end: i32) -> String {
+            let slice = self.0.0.lock().unwrap()[start as usize..end as usize].to_owned();
+            if slice.ends_with("stalled") {
+                return std::future::pending().await;
+            }
+            slice
         }
     }
 
@@ -343,6 +542,10 @@ mod tests {
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl Accessible {
+        fn get_state(&self) -> Vec<u32> {
+            use crate::atspi::state;
+            vec![(1 << state::ENABLED) | (1 << state::EDITABLE) | (1 << state::SHOWING)]
+        }
         fn get_role(&self) -> u32 {
             60
         }
@@ -355,8 +558,16 @@ mod tests {
     impl Field {
         async fn insert_text(&self, _position: i32, text: &str, _length: i32) -> zbus::fdo::Result<bool> {
             match text {
-                "supported" => {
+                "supported" | "stalled" | "A" => {
                     self.0.lock().unwrap().push_str(text);
+                    Ok(true)
+                }
+                "later" => {
+                    let value = self.0.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(60));
+                        value.lock().unwrap().push_str("later");
+                    });
                     Ok(true)
                 }
                 "silent" => {
@@ -373,12 +584,40 @@ mod tests {
 
     #[test]
     #[ignore = "starts a private dbus-daemon"]
+    fn local_selection_requires_a_compatible_native_range() {
+        use freefall_client_core::backend::FieldEdit;
+        let bus = crate::test_bus::TestBus::start();
+        let app = bus.connect();
+        let widget = Field::default();
+        app.object_server().at("/field", Text(widget.clone())).unwrap();
+        app.object_server().at("/field", Accessible).unwrap();
+        let field = ObjRef {
+            bus: app.unique_name().unwrap().to_string(),
+            path: "/field".into(),
+        };
+        let mut src = DbusSource::fixture(bus.connect());
+        // Only the first two characters are selected. No selection setters.
+        *widget.0.lock().unwrap() = "ABC".into();
+        for edit in [FieldEdit::SelectAll, FieldEdit::Replace("new")] {
+            assert_eq!(src.edit_field(&field, "ABC", edit), Err("selection_unverified".into()));
+        }
+        *widget.0.lock().unwrap() = "AB".into();
+        assert_eq!(src.edit_field(&field, "AB", FieldEdit::SelectAll), Ok(()));
+        assert_eq!(
+            src.edit_field(&field, "ABC", FieldEdit::Replace("new")),
+            Err("stale_target".into())
+        );
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
     fn a_silent_insert_is_unconfirmed_and_never_repeated() {
         let bus = crate::test_bus::TestBus::start();
         let app = bus.connect();
         let widget = Field::default();
         app.object_server().at("/field", widget.clone()).unwrap();
         app.object_server().at("/field", Text(widget.clone())).unwrap();
+        app.object_server().at("/field", Accessible).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
@@ -386,7 +625,7 @@ mod tests {
         let conn = crate::bus::connect(bus.connection(), CALL_TIMEOUT).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(DbusSource::fixture(conn).insert_text(&field, "silent"));
+            let _ = tx.send(DbusSource::fixture(conn).insert_text(&field, "", "silent"));
         });
         let result = rx.recv_timeout(Duration::from_secs(6)).expect("InsertText stalled");
         assert!(result.unwrap_err().contains("could not confirm"));
@@ -400,28 +639,41 @@ mod tests {
         let app = bus.connect();
         let widget = Field::default();
         app.object_server().at("/field", widget.clone()).unwrap();
-        app.object_server().at("/field", Text(widget)).unwrap();
+        app.object_server().at("/field", Text(widget.clone())).unwrap();
         app.object_server().at("/field", Accessible).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
         };
         let mut src = DbusSource::fixture(bus.connect());
-        assert_eq!(src.insert_text(&field, "supported"), Ok(()));
+        // This widget always appends. A at offset zero must give AAB.
+        *widget.0.lock().unwrap() = "AB".into();
+        let error = src.insert_text(&field, "AB", "A").unwrap_err();
+        assert!(error.starts_with("action_unverified:"));
+        assert_eq!(*widget.0.lock().unwrap(), "ABA");
+        widget.0.lock().unwrap().clear();
+        assert_eq!(src.insert_text(&field, "", "supported"), Ok(()));
+        assert_eq!(src.insert_text(&field, "supported", "later"), Ok(()));
+        assert_eq!(*widget.0.lock().unwrap(), "supportedlater");
         assert!(
-            src.insert_text(&field, "noop")
+            src.insert_text(&field, "supportedlater", "noop")
                 .unwrap_err()
                 .contains("could not confirm")
         );
         for text in ["refused", "unsupported"] {
-            let error = src.insert_text(&field, text).unwrap_err();
+            let error = src.insert_text(&field, "supportedlater", text).unwrap_err();
             assert!(error.starts_with("atspi_insert_unavailable:"), "{error}");
         }
         assert!(
-            !src.insert_text(&field, "uncertain")
+            !src.insert_text(&field, "supportedlater", "uncertain")
                 .unwrap_err()
                 .starts_with("atspi_insert_unavailable:")
         );
+        let start = Instant::now();
+        let error = src.insert_text(&field, "supportedlater", "stalled").unwrap_err();
+        assert!(error.starts_with("action_unverified:"));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(*widget.0.lock().unwrap(), "supportedlaterstalled");
     }
 
     #[test]
@@ -475,17 +727,52 @@ mod tests {
     }
 }
 
+pub(crate) struct WindowInspection {
+    pub identity: String,
+    pub role: &'static str,
+    pub secure: bool,
+    pub editable: bool,
+    pub masks: Vec<[f64; 4]>,
+    pub hit: Option<(&'static str, [f64; 4])>,
+}
+
 impl DbusSource {
-    /// Like SecureFieldMask, inspect roles and geometry without requesting
-    /// names, descriptions, values or text. Bind the walk to one active
-    /// top-level object (upstream #2868) and one bus owner.
-    pub(crate) fn password_fields(
+    /// Accept only an immediate child visited by the ordinary privacy walk.
+    /// Never follow a reference supplied by another bus owner.
+    fn child_at(&self, parent: &ObjRef, (x, y): (f64, f64)) -> Option<String> {
+        let (bus, path): (String, OwnedObjectPath) = self
+            .call(
+                &parent.bus,
+                &parent.path,
+                COMPONENT,
+                "GetAccessibleAtPoint",
+                &(x.floor() as i32, y.floor() as i32, COORD_SCREEN),
+            )
+            .ok()?;
+        (bus.is_empty() || bus == parent.bus).then(|| path.to_string())
+    }
+
+    #[cfg(test)]
+    fn password_fields(
         &mut self,
         pid: u32,
         window: [f64; 4],
         client: [f64; 4],
         siblings: &[[f64; 4]],
-    ) -> Result<(String, bool, Vec<[f64; 4]>), &'static str> {
+    ) -> Result<WindowInspection, &'static str> {
+        self.inspect_window(pid, window, client, siblings, None)
+    }
+    /// Like SecureFieldMask, inspect roles and geometry without requesting
+    /// names, descriptions, values or text. Bind the walk to one active
+    /// top-level object (upstream #2868) and one bus owner.
+    pub(crate) fn inspect_window(
+        &mut self,
+        pid: u32,
+        window: [f64; 4],
+        client: [f64; 4],
+        siblings: &[[f64; 4]],
+        point: Option<(f64, f64)>,
+    ) -> Result<WindowInspection, &'static str> {
         use crate::atspi::{ROLE_PASSWORD_TEXT, has_state, state};
         use crate::guard::UNKNOWN;
         let deadline = std::time::Instant::now() + Duration::from_millis(300);
@@ -552,7 +839,23 @@ impl DbusSource {
         {
             return Err(UNKNOWN);
         }
-        let mut stack = vec![(root.clone(), if local { client } else { rect }, true)];
+        let mut hit = None;
+        let mut hit_path = Vec::new();
+        let mut stack = vec![(root.clone(), if local { client } else { rect }, true, point)];
+        let mapped_rect = |source: &Self, o: &ObjRef, bounds: [f64; 4]| -> Option<[f64; 4]> {
+            let rect = extents(source, o, COORD_SCREEN).ok()?;
+            let [mut x, mut y, w, h] = rect;
+            let [left, top, width, height] = bounds;
+            if local {
+                if extents(source, o, COORD_WINDOW).ok()? != rect {
+                    return None;
+                }
+                x += left;
+                y += top;
+            }
+            (w > 0. && h > 0. && x >= left && y >= top && x + w <= left + width && y + h <= top + height)
+                .then_some([x, y, w, h])
+        };
         let mut remaining = siblings.to_vec();
         for other in others {
             check()?;
@@ -562,7 +865,7 @@ impl DbusSource {
             let bounds = extents(self, &other, COORD_SCREEN)?;
             let i = remaining.iter().position(|r| *r == bounds).ok_or(UNKNOWN)?;
             remaining.swap_remove(i);
-            stack.push((other, bounds, false));
+            stack.push((other, bounds, false, None));
         }
         let role_of = |source: &Self, o: &ObjRef| -> Result<(u32, String), &'static str> {
             check()?;
@@ -581,7 +884,7 @@ impl DbusSource {
         let mut focus = None;
         // An unrepresented sibling is opaque to AT-SPI. Cover its whole frame.
         let mut masks = remaining;
-        while let Some((o, bounds, primary)) = stack.pop() {
+        while let Some((o, bounds, primary, point)) = stack.pop() {
             if o.bus != root.bus || budget == 0 {
                 return Err(UNKNOWN);
             }
@@ -596,32 +899,42 @@ impl DbusSource {
             }
             let (role, name) = role_of(self, &o)?;
             let secure = role == ROLE_PASSWORD_TEXT || name == "password text";
-            if focused
-                && (!primary
+            let kind = crate::atspi::role(&name).0;
+            let rect = if secure || focused || (point.is_some() && o != root) {
+                check()?;
+                mapped_rect(self, &o, bounds)
+            } else {
+                None
+            };
+            if focused {
+                if !primary
                     || o == root
+                    || rect.is_none()
                     || matches!(name.as_str(), "document web" | "document frame" | "web area")
-                    || focus.replace((o.clone(), role, name, secure)).is_some())
-            {
-                return Err(UNKNOWN);
+                    || focus.is_some()
+                {
+                    return Err(UNKNOWN);
+                }
+                let editable = !secure
+                    && kind == "field"
+                    && has_state(&flags, state::EDITABLE)
+                    && has_state(&flags, state::ENABLED);
+                let identity = format!("{}:{}:{}:{role}:{kind}:{editable}:{rect:?}", o.bus, root.path, o.path);
+                focus = Some((
+                    o.clone(),
+                    role,
+                    name.clone(),
+                    flags.clone(),
+                    rect,
+                    identity,
+                    kind,
+                    secure,
+                    editable,
+                ));
             }
             if secure {
-                const BOUNDS: &str = "Screen paused: a password field is focused";
-                check()?;
-                let rect = extents(self, &o, COORD_SCREEN).map_err(|_| BOUNDS)?;
-                let [mut x, mut y, w, h] = rect;
-                let [left, top, width, height] = bounds;
-                if local {
-                    if extents(self, &o, COORD_WINDOW).map_err(|_| BOUNDS)? != rect {
-                        return Err(BOUNDS);
-                    }
-                    x += left;
-                    y += top;
-                }
-                if w <= 0. || h <= 0. || x < left || y < top || x + w > left + width || y + h > top + height {
-                    return Err(BOUNDS);
-                }
-                // Client origins can be fractional on KWin. Round the
-                // client size independently and cover both possible edges.
+                let [x, y, w, h] = rect.ok_or("Screen paused: a password field is focused")?;
+                // Client origins can be fractional on KWin. Cover both possible edges.
                 masks.push(if local {
                     [x - 1., y - 1., w + 2., h + 2.]
                 } else {
@@ -629,20 +942,53 @@ impl DbusSource {
                 });
                 continue;
             }
+            if let (Some((px, py)), Some([x, y, w, h])) = (point, rect)
+                && !matches!(kind, "window" | "group" | "text" | "image")
+                && px >= x
+                && px < x + w
+                && py >= y
+                && py < y + h
+            {
+                hit = Some((o.clone(), role, name, flags, kind, [x, y, w, h]));
+            }
             check()?;
             let children = self.children(&o).map_err(|_| UNKNOWN)?;
             if children.len() + stack.len() > budget {
                 return Err(UNKNOWN);
             }
-            stack.extend(children.into_iter().map(|child| (child, bounds, primary)));
+            let at = point.filter(|_| !children.is_empty()).and_then(|(x, y)| {
+                let pos = if local { (x - client[0], y - client[1]) } else { (x, y) };
+                let path = self.child_at(&o, pos)?;
+                hit_path.push((o, pos, path.clone()));
+                Some(path)
+            });
+            stack.extend(children.into_iter().map(|child| {
+                let matched = point.filter(|_| at.as_ref() == Some(&child.path));
+                (child, bounds, primary, matched)
+            }));
         }
-        let (field, role, name, secure) = focus.ok_or(UNKNOWN)?;
+        // The focus may be stationary while another control moves or
+        // is covered. Recheck the path and the hit itself before reporting.
+        let hit_bounds = if local { client } else { window };
+        let mut hit = hit.and_then(|(node, role, name, flags, kind, rect)| {
+            for (parent, pos, path) in hit_path {
+                check().ok()?;
+                if self.child_at(&parent, pos)? != path {
+                    return None;
+                }
+            }
+            (role_of(self, &node).ok()? == (role, name)
+                && states(self, &node).ok()? == flags
+                && mapped_rect(self, &node, hit_bounds)? == rect)
+                .then_some((kind, rect))
+        });
+        let (field, number, name, flags, bounds, identity, role, secure, editable) = focus.ok_or(UNKNOWN)?;
         // Focus can move between controls without a KWin activation.
-        if !has_state(&states(self, &root)?, 1) || role_of(self, &field)? != (role, name) {
-            return Err(UNKNOWN);
-        }
-        let flags = states(self, &field)?;
-        if !has_state(&flags, state::SHOWING) || !has_state(&flags, state::FOCUSED) {
+        if !has_state(&states(self, &root)?, 1)
+            || role_of(self, &field)? != (number, name)
+            || mapped_rect(self, &field, if local { client } else { window }) != bounds
+            || states(self, &field)? != flags
+        {
             return Err(UNKNOWN);
         }
         check()?;
@@ -650,7 +996,20 @@ impl DbusSource {
             return Err(UNKNOWN);
         }
         check()?;
-        Ok((format!("{}:{}:{}", field.bus, root.path, field.path), secure, masks))
+        if masks
+            .iter()
+            .any(|&[x, y, w, h]| point.is_some_and(|(px, py)| px >= x && px < x + w && py >= y && py < y + h))
+        {
+            hit = None;
+        }
+        Ok(WindowInspection {
+            identity,
+            role,
+            secure,
+            editable,
+            masks,
+            hit,
+        })
     }
 }
 
@@ -669,8 +1028,13 @@ mod privacy_tests {
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl Node {
         fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
-            if self.child == Some("/both") {
-                return ["/top", "/other"]
+            if matches!(self.child, Some("/both" | "/controls")) {
+                let paths = if self.child == Some("/both") {
+                    ["/top", "/other"]
+                } else {
+                    ["/field", "/button"]
+                };
+                return paths
                     .into_iter()
                     .map(|path| (self.owner.clone(), OwnedObjectPath::try_from(path).unwrap()))
                     .collect();
@@ -701,18 +1065,98 @@ mod privacy_tests {
             self.role
         }
         fn get_role_name(&self) -> &str {
-            if self.role == 40 { "password text" } else { "frame" }
+            match self.role {
+                40 => "password text",
+                61 => "text",
+                43 => "button",
+                _ => "frame",
+            }
         }
     }
     struct BoxAt(i32, i32, i32, i32);
     #[zbus::interface(name = "org.a11y.atspi.Component")]
     impl BoxAt {
+        fn get_accessible_at_point(&self, x: i32, y: i32, coord: u32) -> (String, OwnedObjectPath) {
+            assert_eq!(coord, COORD_SCREEN);
+            let path = if self.0 == 10 && x == 15 && y == 52 {
+                "/button"
+            } else if (self.0 == 10 && (12..62).contains(&x) && (25..35).contains(&y))
+                || (self.0 == 0 && x == 12 && y == 228)
+            {
+                "/field"
+            } else {
+                "/org/a11y/atspi/null"
+            };
+            (String::new(), OwnedObjectPath::try_from(path).unwrap())
+        }
         fn get_extents(&self, coord: u32) -> (i32, i32, i32, i32) {
             assert!(matches!(coord, COORD_SCREEN | COORD_WINDOW));
             (self.0, self.1, self.2, self.3)
         }
     }
 
+    struct MovingButton(bool);
+    #[zbus::interface(name = "org.a11y.atspi.Component")]
+    impl MovingButton {
+        fn get_extents(&mut self, _coord: u32) -> (i32, i32, i32, i32) {
+            let y = if self.0 { 65 } else { 50 };
+            self.0 = true;
+            (12, y, 40, 10)
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn role_only_hit_and_editable_identity_follow_the_field() {
+        use crate::atspi::state;
+        let bus = crate::test_bus::TestBus::start();
+        let service = bus.connect();
+        service.request_name(REGISTRY).unwrap();
+        let node = |child, state, role| Node {
+            owner: service.unique_name().unwrap().to_string(),
+            child,
+            state,
+            role,
+        };
+        let server = service.object_server();
+        server.at(ROOT, node(Some("/app"), 0, 1)).unwrap();
+        server.at("/app", node(Some("/top"), 0, 1)).unwrap();
+        server.at("/top", node(Some("/controls"), 2, 23)).unwrap();
+        server.at("/button", node(None, 1 << state::SHOWING, 43)).unwrap();
+        server.at("/button", MovingButton(false)).unwrap();
+        server.at("/top", BoxAt(10, 20, 80, 60)).unwrap();
+        server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
+        let mut source = DbusSource::fixture(bus.connect());
+        let pid = std::process::id();
+        let window = [10., 20., 80., 60.];
+        let flags = (1 << state::FOCUSED) | (1 << state::SHOWING) | (1 << state::ENABLED);
+        server.at("/field", node(None, flags, 61)).unwrap();
+        let info = source
+            .inspect_window(pid, window, window, &[], Some((15., 52.)))
+            .unwrap();
+        assert!(info.hit.is_none(), "the button moved during the walk");
+        server.remove::<BoxAt, _>("/field").unwrap();
+        assert!(source.inspect_window(pid, window, window, &[], None).is_err());
+        server.remove::<Node, _>("/field").unwrap();
+        server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
+        for (role, extra, editable) in [(61, 1 << 7, true), (61, 0, false), (40, 1 << 7, false)] {
+            server.at("/field", node(None, flags | extra, role)).unwrap();
+            let info = source
+                .inspect_window(pid, window, window, &[], Some((12.5, 25.25)))
+                .unwrap();
+            assert_eq!(info.editable, editable);
+            assert_eq!(info.hit.is_some(), role != 40);
+            assert!(
+                source
+                    .inspect_window(pid, window, window, &[], Some((62., 25.)))
+                    .unwrap()
+                    .hit
+                    .is_none()
+            );
+            server.remove::<Node, _>("/field").unwrap();
+            assert!(source.inspect_window(pid, window, window, &[], None).is_err());
+        }
+    }
     #[test]
     #[ignore = "starts a private dbus-daemon"]
     fn qt_wayland_uses_the_single_decorated_windows_client_origin() {
@@ -737,16 +1181,33 @@ mod privacy_tests {
         server.at("/field", BoxAt(11, 227, 468, 22)).unwrap();
         let mut source = DbusSource {
             conn: bus.connect(),
+            read_deadline: None,
             coordinates: COORD_WINDOW,
         };
         let pid = std::process::id();
         let frame = [765., 110., 492., 289.];
         let client = [766., 138., 490., 260.];
-        let (_, secure, masks) = source.password_fields(pid, frame, client, &[]).unwrap();
+        let WindowInspection { secure, masks, .. } = source.password_fields(pid, frame, client, &[]).unwrap();
         assert!(secure);
         assert_eq!(masks, [[776., 364., 470., 24.]]);
         assert!(source.password_fields(pid, frame, frame, &[]).is_err());
         assert!(source.password_fields(pid, frame, client, &[frame]).is_err());
+        server.remove::<Node, _>("/field").unwrap();
+        server
+            .at(
+                "/field",
+                node(
+                    None,
+                    (1 << state::SHOWING) | (1 << state::FOCUSED) | (1 << state::EDITABLE) | (1 << state::ENABLED),
+                    61,
+                ),
+            )
+            .unwrap();
+        let info = source
+            .inspect_window(pid, frame, client, &[], Some((778.5, 366.75)))
+            .unwrap();
+        assert_eq!(info.hit, Some(("field", [777., 365., 468., 22.])));
+        assert!(info.editable);
         server.remove::<Node, _>("/field").unwrap();
         server.at("/field", node(None, 98, 40)).unwrap();
         assert!(
@@ -778,20 +1239,23 @@ mod privacy_tests {
             .unwrap();
         let mut source = DbusSource {
             conn: bus.connect(),
+            read_deadline: None,
             coordinates: COORD_WINDOW,
         };
         let pid = std::process::id();
         let window = [10., 20., 80., 60.];
         assert!(source.password_fields(pid, window, window, &[]).is_err());
         server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
-        let (_, secure, rects) = source.password_fields(pid, window, window, &[]).unwrap();
+        let WindowInspection {
+            secure, masks: rects, ..
+        } = source.password_fields(pid, window, window, &[]).unwrap();
         assert!(secure);
         let other = [100., 20., 40., 20.];
         assert!(
             source
                 .password_fields(pid, window, window, &[other])
                 .unwrap()
-                .2
+                .masks
                 .contains(&other)
         );
         assert_eq!(rects, [[12., 25., 50., 10.]]);
@@ -808,7 +1272,7 @@ mod privacy_tests {
         server.at("/other", BoxAt(100, 20, 40, 20)).unwrap();
         server.at("/second", node(None, 1 << state::SHOWING, 40)).unwrap();
         server.at("/second", BoxAt(101, 21, 10, 10)).unwrap();
-        let (_, _, masks) = source.password_fields(pid, window, window, &[other]).unwrap();
+        let WindowInspection { masks, .. } = source.password_fields(pid, window, window, &[other]).unwrap();
         assert!(masks.contains(&[101., 21., 10., 10.]));
         assert!(masks.contains(&rects[0]));
         assert!(source.password_fields(pid, window, window, &[]).is_err());

@@ -49,7 +49,7 @@ bus. A process name alone cannot establish identity.
 
 ## Sharing and interruption
 
-For Guide and Background, choose one full monitor in the KDE picker.
+For Guide and full-screen Background, choose one full monitor in the KDE picker.
 If Plasma reuses a previous choice, see [Choosing a display](../DESKTOP.md#choosing-a-display).
 For Drive with several monitors, choose the display in Freefall before
 granting remote control. KDE grants desktop-wide control and provides
@@ -68,7 +68,9 @@ and reads presentation time from the shared monitor on every snapshot.
 Frame coordinates use the encoded image size. The client maps pixel centers
 through the capture region into global logical points, then subtracts the
 output origin for portal input. Changing a crop, visible Private regions or
-frame dimensions invalidates retained coordinates. A Private request stops before the picker
+frame dimensions invalidates retained coordinates. Private Background uses
+[accessible controls](../../README.md#background-controls) without screen
+pixels. Other Private requests stop before the picker
 because the KDE window stream lacks owner evidence. It never falls back
 to a monitor. Other compositors cannot supply the required KWin checks.
 
@@ -140,7 +142,10 @@ Run the Rust session fixtures, private D-Bus tests and offscreen Qt tests
 first. Use only an isolated Plasma Wayland VM for the following checks.
 
 - **Consent** — cancel sharing, then start again and grant keyboard,
-  pointer and monitor access. Confirm that Private stops before the picker.
+  pointer and monitor access. With Private Background, select a single
+  visible editor. Check for a blank frame and accessible controls without
+  a screen picker or input grant. Other Private modes must stop before
+  the picker.
 - **Privacy** — use the default privacy settings and a mock manager with
   the app ID `org.keepassxc.KeePassXC`. Compare a synthetic editor with
   the captured JPEG. Check that the ordinary field stays visible
@@ -169,3 +174,29 @@ KWin supplies the evidence that X11, wlroots and COSMIC integrations cannot
 supply on Plasma. No raw device access or shell dialog is used.
 [#3564](https://github.com/walidboulanouar/freefall/pull/3564) was a capture
 reference only.
+
+## Verify the current app and field
+
+Use the matching plugin and client together. The snapshot now includes
+both logical pointer coordinates. An older snapshot pauses sharing.
+On each full-screen capture cycle and before a request, Freefall checks
+the current window, executable, AT-SPI owner, field and shared output
+against the frame. The planner can see the executable basename and
+normalized roles. A pointer role requires a matching KWin surface and
+an accessible control inside that window. A point query uses frame pixels.
+Its role-only answer cannot make an unnamed click safe.
+
+A missing owner, ambiguous focus, changed layout or secure focus clears
+the report. Private Background never sends another app's identity or a
+desktop pointer hit. The Insert interface supplies a local editable-field
+identity for comparison after the user returns. Drive also checks the activation
+generation, so returning to an app cannot restore a previous approval.
+The client reports a focus change without sending the local identity.
+This expires MCP observations even when two fields share a role and
+their pixels look the same.
+
+This adapts the state reporting in Rawson08’s
+[#1295](https://github.com/walidboulanouar/freefall/pull/1295)
+and the focus and role checks in Theskr142’s
+[#2832](https://github.com/walidboulanouar/freefall/pull/2832)
+and [#2818](https://github.com/walidboulanouar/freefall/pull/2818).

@@ -815,7 +815,7 @@ def _cmd_serial(cmd_id) -> int:
 LINUX_BACKGROUND_REFUSAL = "bad_command: background mode on Linux acts on elements only"
 LINUX_BACKGROUND_RECOVERY = (
     "background mode on Linux acts on elements only. Use press #N or type #N from this "
-    "turn's element list; clicks, coordinates, focus and key presses (including press return) are refused "
+    "turn's element list. Only focus #N then press ctrl+a then type #N can replace a field. Other keys and clicks are refused "
     "here and need Drive mode. If the page needs a key no element can send, say so with say."
 )
 
@@ -849,6 +849,8 @@ def refusal_reason(cmd, error, denied=None) -> str:
             why = f"the safety check refused it ({core}). Nothing was sent"
         return redact(f"{line} did not run: {why}")[:280]
     why = " ".join(str(error).split()) if isinstance(error, str) and error.strip() else "denied"
+    if error_code(why) == "action_unverified":
+        return f"{cmd.verb} may have taken effect. Check the result before continuing. Freefall stopped to avoid repeating it."
     if secret:
         why = why.split(":")[0].strip() or "denied"
     # The client sent the keys but the field does not show the text (public
@@ -1000,7 +1002,7 @@ def recoverable(error, mode, platform=None):
             return DRIVE_HINTS.get(code)
         return RECOVERY_HINTS.get(code) if code in DRIVE_RETRYABLE else None
     if mode == "background" and resolve_platform(platform) == "linux":
-        if code == "atspi_insert_unavailable":
+        if code in ("atspi_insert_unavailable", "selection_unverified"):
             return (
                 "The field cannot accept text through AT-SPI. Do not retry or send keys. "
                 "Use say to ask the user to enter it manually. Drive requires a client with a consent flow."
@@ -1355,6 +1357,27 @@ class SessionBrain(Brain):
         state = self.executor.s.state
         out = []
         shown = {k: v for k, v in state.items() if k not in ("ax_focus", "drive_consent")}
+        if getattr(self.executor.s, "platform", None) == "linux":
+            # Only normalized roles reach the planner. Keep app text in the gate.
+            controls = (
+                "field",
+                "button",
+                "checkbox",
+                "combobox",
+                "terminal",
+                "link",
+                "radio",
+                "slider",
+                "menuitem",
+                "row",
+                "cell",
+                "tab",
+            )
+            for key in ("focus_role", "pointer_role"):
+                if shown.get(key) not in controls:
+                    shown.pop(key, None)
+            if "pointer_role" not in shown:
+                shown.pop("pointer", None)  # (0, 0) is also the unknown wire default
         if shown:
             out.append("Client state (untrusted): " + json.dumps(shown)[:1024])
         if state.get("page_unreadable") is True:

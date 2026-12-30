@@ -64,6 +64,7 @@ fn is_dialog_name(role_name: &str) -> bool {
 
 /// AtspiStateType bits used here.
 pub mod state {
+    pub const EDITABLE: u32 = 7;
     pub const ENABLED: u32 = 8;
     pub const FOCUSED: u32 = 12;
     pub const SENSITIVE: u32 = 24;
@@ -185,8 +186,16 @@ pub trait Source {
     /// with none of them is refused: action 0 could be anything.
     fn do_action(&mut self, obj: &ObjRef, preferred: &[&str]) -> Result<(), String>;
     fn grab_focus(&mut self, obj: &ObjRef) -> Result<(), String>;
+    fn edit_field(
+        &mut self,
+        _obj: &ObjRef,
+        _value: &str,
+        _edit: freefall_client_core::backend::FieldEdit<'_>,
+    ) -> Result<(), String> {
+        Err(crate::ax::INSERT_UNAVAILABLE.into())
+    }
     /// EditableText.InsertText at the caret (the end when there is none).
-    fn insert_text(&mut self, obj: &ObjRef, text: &str) -> Result<(), String>;
+    fn insert_text(&mut self, obj: &ObjRef, value: &str, text: &str) -> Result<(), String>;
 }
 
 pub const MAX_NODES: usize = 3000;
@@ -245,6 +254,7 @@ pub struct Listed {
     pub label: Option<String>,
     pub rect: [i64; 4],
     pub obj: ObjRef,
+    pub focused: bool,
 }
 
 /// Screen extents to pixels of a frame that shows `region` at `frame` size.
@@ -276,6 +286,7 @@ pub fn target_apps(
 }
 
 struct Walk<'a> {
+    pinned: Option<&'a ObjRef>,
     src: &'a mut dyn Source,
     target: TargetBinding,
     probe: &'a dyn ProcessProbe,
@@ -321,6 +332,10 @@ impl Walk<'_> {
             return None;
         }
         if depth == 1 && self.src.window_relative() {
+            if self.pinned.is_some_and(|root| root != obj) {
+                self.incomplete_windows = true;
+                return None;
+            }
             // The portal may report physical pixels or omit its size.
             // Scale from the logical top-level allocation instead.
             self.windows += 1;
@@ -377,6 +392,7 @@ impl Walk<'_> {
                 label: None,
                 rect,
                 obj: obj.clone(),
+                focused: a.focused,
             });
             return Some(a);
         }
@@ -386,6 +402,7 @@ impl Walk<'_> {
             label: some(&a.description),
             rect,
             obj: obj.clone(),
+            focused: a.focused,
         });
         let children = self.src.children(obj).unwrap_or_else(|_| {
             self.incomplete_windows |= depth == 0;
@@ -413,7 +430,7 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
-    read_apps(src, target, probe, region, frame, &apps)
+    read_apps(src, target, probe, region, frame, &apps, None)
 }
 
 pub(crate) fn read_apps(
@@ -423,9 +440,11 @@ pub(crate) fn read_apps(
     region: [f64; 4],
     frame: [u32; 2],
     apps: &[ObjRef],
+    pinned: Option<&ObjRef>,
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
+        pinned,
         src,
         target,
         probe,
@@ -720,7 +739,11 @@ pub mod tests {
                 states: if role_name == "application" {
                     vec![0, 0]
                 } else {
-                    showing()
+                    let mut flags = showing();
+                    if text.is_some() {
+                        flags[0] |= 1 << state::EDITABLE;
+                    }
+                    flags
                 },
                 interfaces,
                 extents: Some(ext),
@@ -873,9 +896,13 @@ pub mod tests {
         fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
             self.nodes.get(o).map(|n| n.1.clone()).ok_or("gone".into())
         }
-        fn text(&mut self, o: &ObjRef, _max: i32) -> Option<String> {
+        fn text(&mut self, o: &ObjRef, max: i32) -> Option<String> {
             self.text_reads.push(o.clone());
-            self.nodes.get(o).and_then(|n| n.2.clone())
+            self.nodes
+                .get(o)?
+                .2
+                .as_ref()
+                .map(|s| s.chars().take(max as usize).collect())
         }
         fn do_action(&mut self, o: &ObjRef, _preferred: &[&str]) -> Result<(), String> {
             self.acted.push(("press".into(), o.clone()));
@@ -885,7 +912,7 @@ pub mod tests {
             self.acted.push(("focus".into(), o.clone()));
             Ok(())
         }
-        fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
+        fn insert_text(&mut self, o: &ObjRef, _value: &str, text: &str) -> Result<(), String> {
             self.acted.push((format!("insert {text}"), o.clone()));
             Ok(())
         }

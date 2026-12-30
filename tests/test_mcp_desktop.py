@@ -287,7 +287,15 @@ def test_switched_dry_run_simulates_private_controls(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("change", [{"frontmost_app": "Other"}, {"ax_focus": {"role": "field", "title": "Address"}}])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"frontmost_app": "Other"},
+        {"ax_focus": {"role": "field", "title": "Address"}},
+        {"focus_changed": True},
+        {"focus_role": "button"},
+    ],
+)
 def test_reported_target_change_expires_observation_even_after_return(monkeypatch, change):
     async def run():
         async with running(monkeypatch) as (bridge, url), desktop(url, mode="drive") as ws:

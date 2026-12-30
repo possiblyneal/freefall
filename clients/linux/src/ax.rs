@@ -2,7 +2,7 @@
 //! act on its elements without the pointer (Action, Component.GrabFocus,
 //! EditableText). Generic over the D-Bus seam so it is tested on any OS.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, FieldEdit};
 use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
@@ -18,9 +18,21 @@ pub struct AtspiAx<S: Source> {
     listed: Vec<Listed>,
     last_target: Option<TargetBinding>,
     registered: bool,
+    pub(crate) window: Option<crate::window::Window>,
 }
 
 impl<S: Source> AtspiAx<S> {
+    fn lookup(&self, element: &AxElement) -> Option<&Listed> {
+        let rect = [element.x, element.y, element.w, element.h];
+        atspi::find(
+            &self.listed,
+            &element.role,
+            element.title.as_ref(),
+            element.label.as_ref(),
+            rect,
+        )
+    }
+
     pub fn new(src: S, probe: Box<dyn ProcessProbe>) -> Self {
         AtspiAx {
             src,
@@ -28,6 +40,7 @@ impl<S: Source> AtspiAx<S> {
             listed: Vec::new(),
             last_target: None,
             registered: false,
+            window: None,
         }
     }
 }
@@ -35,12 +48,59 @@ impl<S: Source> AtspiAx<S> {
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.last_target = None;
+        if let Some(window) = &self.window {
+            window.check(&mut self.src, self.probe.as_ref())?;
+        }
         let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
         self.registered = !apps.is_empty();
-        let (roots, listed) = atspi::read_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps)?;
+        let (roots, listed) = atspi::read_apps(
+            &mut self.src,
+            target,
+            self.probe.as_ref(),
+            region,
+            frame,
+            &apps,
+            self.window.as_ref().map(|w| &w.root),
+        )?;
+        if let Some(window) = &self.window {
+            window.check(&mut self.src, self.probe.as_ref())?;
+        }
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)
+    }
+
+    fn identity(&self, element: &AxElement) -> Option<String> {
+        let row = self.lookup(element)?;
+        Some(format!("{}:{}:{}", row.obj.bus, row.obj.path, row.focused))
+    }
+
+    fn edit_field(&mut self, target: TargetBinding, element: &AxElement, edit: FieldEdit<'_>) -> Result<(), String> {
+        let row = self.lookup(element).ok_or("stale_target")?;
+        let o = row.obj.clone();
+        let focused = row.focused;
+        if self.last_target != Some(target)
+            || self.probe.start_time(target.pid) != Some(target.start_time)
+            || self.src.pid(&o.bus) != Some(target.pid)
+        {
+            return Err("stale_target".into());
+        }
+        let info = self.src.info(&o).map_err(|_| "stale_target")?;
+        if element.role != "field"
+            || info.secure()
+            || atspi::role(&info.role_name).0 != "field"
+            || !atspi::has_state(&info.states, atspi::state::EDITABLE)
+            || !atspi::has_state(&info.states, atspi::state::ENABLED)
+            || !info.has("Text")
+            || !info.has("EditableText")
+            || element.enabled == Some(false)
+            || !atspi::has_state(&info.states, atspi::state::SHOWING)
+            || atspi::has_state(&info.states, atspi::state::FOCUSED) != focused
+        {
+            return Err(INSERT_UNAVAILABLE.into());
+        }
+        self.src
+            .edit_field(&o, element.value.as_deref().ok_or(INSERT_UNAVAILABLE)?, edit)
     }
 
     fn empty_table_hint(&self) -> Option<&'static str> {
@@ -55,15 +115,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         if self.last_target != Some(target) || self.probe.start_time(target.pid) != Some(target.start_time) {
             return Err("stale_target".into());
         }
-        let rect = [element.x, element.y, element.w, element.h];
-        let found = atspi::find(
-            &self.listed,
-            &element.role,
-            element.title.as_ref(),
-            element.label.as_ref(),
-            rect,
-        )
-        .ok_or("stale_target")?;
+        let found = self.lookup(element).ok_or("stale_target")?;
         let preferred = atspi::press_actions(&found.role);
         let found = found.obj.clone();
         if element.role == SECURE_ROLE {
@@ -84,7 +136,22 @@ impl<S: Source> Accessibility for AtspiAx<S> {
             // EditableText gets the call.
             AxAction::Insert(text) => match self.src.info(&found) {
                 Ok(info) if info.secure() => Err("stale_target".into()),
-                Ok(info) if info.has("EditableText") => self.src.insert_text(&found, text).map(|_| "ax-insert"),
+                Ok(info)
+                    if info.has("EditableText")
+                        && atspi::has_state(&info.states, atspi::state::EDITABLE)
+                        && atspi::has_state(&info.states, atspi::state::ENABLED) =>
+                {
+                    let value = element.value.as_deref().ok_or("stale_target")?;
+                    if self.src.pid(&found.bus) != Some(target.pid)
+                        // The table may end mid-field at the read limit.
+                        // Qt counts UTF-16 units, GTK counts Unicode scalars.
+                        || value.encode_utf16().count() >= atspi::MAX_TEXT as usize
+                        || self.src.text(&found, atspi::MAX_TEXT) != element.value
+                    {
+                        return Err("stale_target".into());
+                    }
+                    self.src.insert_text(&found, value, text).map(|_| "ax-insert")
+                }
                 Ok(_) => Err(INSERT_UNAVAILABLE.into()),
                 Err(_) => Err("stale_target".into()),
             },
@@ -184,6 +251,24 @@ mod tests {
         assert!(ax.tree(target, region, [400, 300]).is_err());
         ax.src.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1 = vec![obj(":1.5", "/go"); 3000];
         assert!(ax.tree(target, region, [400, 300]).is_err());
+    }
+
+    #[test]
+    fn a_capped_field_is_not_enough_to_authorize_insertion() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut ax = AtspiAx::new(FakeBus::fixture(), Box::new(Alive(HashMap::from([(10, 7)]))));
+        let field = obj(":1.5", "/name");
+        let prefix = "x".repeat(atspi::MAX_TEXT as usize);
+        ax.src.nodes.get_mut(&field).unwrap().2 = Some(prefix.clone() + "old");
+        let roots = ax.tree(target, [100., 100., 400., 300.], [400, 300]).unwrap();
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        let name = table.iter().find(|e| e.title.as_deref() == Some("Name")).unwrap();
+        ax.src.nodes.get_mut(&field).unwrap().2 = Some(prefix + "new");
+        assert_eq!(
+            ax.act(target, name, &AxAction::Insert("!".into())),
+            Err("stale_target".into())
+        );
+        assert!(ax.src.acted.is_empty());
     }
 
     #[test]

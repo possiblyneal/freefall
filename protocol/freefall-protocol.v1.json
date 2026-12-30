@@ -24,8 +24,8 @@
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
   "x-capabilities": ["ax.query", "ax.elements", "ax.hit", "live", "voice.out", "draw", "draw.visible", "routines", "say.stream", "drive.ask", "target.switch", "activity.log", "ax.focus"],
-  "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "system_prompt_in_front", "read_only_field", "not_selected", "file_window_unreachable", "covered_by_window", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
-  "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "ax-select", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
+  "x-client-errors": ["stale_target", "selection_unverified", "action_unverified", "atspi_insert_unavailable", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "system_prompt_in_front", "read_only_field", "not_selected", "file_window_unreachable", "covered_by_window", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
+  "x-observed-via": ["ax-press", "ax-focus", "ax-bind", "ax-bind-all", "ax-insert", "ax-value", "ax-confirm", "ax-select", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
     "description": "Drawing on the user's screen: shapes, ink and the written answer card, sent as ordinary computer.commands lines (acknowledged with observed.via overlay, never posting input) in every mode, Guide included. The brain sends the lines below only to clients whose session.create capabilities include draw; without it only point and the four v1 lines (circle X Y R, arrow X1 Y1 X2 Y2, highlight X Y W H, clear) go out. draw.visible: the client lets its drawing layer into the frames it sends, so the model sees its own marks. Coordinates are frame pixels; #N is an element of the named table (WireCommand.element) and the drawing follows that element. The macOS client implements all of it.",
     "lines": [
@@ -299,7 +299,10 @@
       "properties": {
         "held": {"type": "array", "items": {"type": "string"}},
         "frontmost_app": {"type": ["string", "null"]},
-        "frontmost_bundle": {"type": ["string", "null"], "maxLength": 255, "description": "The macOS bundle id of the app frontmost_app names, under the same rule (with a target app, only the target's), and only while key lines go to that app (in Background mode keys go to the app last acted on, which may be behind). The safety gate lets Return in a text area run without asking only in a short list of document and editor apps it names. Absent: unknown."},
+        "focus_changed": {"type": "boolean", "description": "The local desktop target changed since the last report. Expires observations even when the new role matches. Never authorizes an action."},
+        "focus_role": {"type": "string", "description": "Advisory normalized focus role with no app text. Never substitutes for ax_focus for approval."},
+        "pointer_role": {"type": "string", "description": "Normalized role under the verified pointer in the shared foreground window. Absent on uncertainty. A hint only."},
+        "frontmost_bundle": {"type": ["string", "null"], "maxLength": 255, "description": "The macOS bundle id or Linux executable basename of the app frontmost_app names, under the same rule (with a target app, only the target's), and only while key lines go to that app (in Background mode keys go to the app last acted on, which may be behind). The safety gate lets Return in a text area run without asking only in a short list of document and editor apps it names. Absent: unknown."},
         "pointer": {"type": "object", "required": ["x", "y"], "additionalProperties": false,
                     "properties": {"x": {"type": "number"}, "y": {"type": "number"}}},
         "drive_consent": {"type": "boolean"},

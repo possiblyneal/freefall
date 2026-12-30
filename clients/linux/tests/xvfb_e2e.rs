@@ -27,6 +27,102 @@ use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, X11Capture, XTestInput, start_monitor};
 use serde_json::Value;
 
+fn background_replace(target: TargetBinding, status_file: &str) {
+    use freefall_client_core::{
+        Client, ClientConfig, fakes,
+        transport::{Incoming, Transport, mem_pair},
+    };
+    use serde_json::json;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask, InputFocus};
+    // Give the unrelated fixture keyboard focus. Watch for transient loss
+    // too, since grabbing focus and returning it would disrupt typing.
+    let x = X11::connect().unwrap();
+    let (conn, _) = x11rb::connect(None).unwrap();
+    let other = binding("FREEFALL_OTHER_STATUS");
+    let foreground = x
+        .list()
+        .into_iter()
+        .find(|w| w.pid == Some(other.pid) && w.viewable)
+        .unwrap()
+        .id;
+    conn.set_input_focus(InputFocus::PARENT, foreground, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.change_window_attributes(
+        foreground,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::FOCUS_CHANGE),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    let stack = || {
+        x.list()
+            .into_iter()
+            .filter(|w| w.viewable)
+            .map(|w| w.id)
+            .collect::<Vec<_>>()
+    };
+    // A toolkit selection can take PRIMARY even without a FocusOut.
+    let primary = || {
+        conn.get_selection_owner(x11rb::protocol::xproto::AtomEnum::PRIMARY.into())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .owner
+    };
+    wait_for("foreground selection", || primary() != x11rb::NONE);
+    let before = (stack(), x.pointer().unwrap(), primary());
+    let (mut b, h) = fakes::backends(Some(target));
+    h.windows.borrow_mut()[0].rect = [0., 0., 1280., 800.];
+    b.ax = Box::new(AtspiAx::new(DbusSource::connect().unwrap(), Box::new(ProcProbe)));
+    let mut cfg = ClientConfig::new(freefall_linux::CLIENT_NAME);
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "Fixture".into(),
+    };
+    let (client, mut brain) = mem_pair();
+    let mut c = Client::new(cfg, client, b);
+    c.capture_once().unwrap();
+    let mut number = None;
+    while let Some(message) = brain.recv(Duration::ZERO).unwrap() {
+        if let Incoming::Text(line) = message {
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if let Some(rows) = event["data"]["elements"].as_array() {
+                number = rows
+                    .iter()
+                    .find(|e| e["title"] == "Name")
+                    .map(|e| e["n"].as_u64().unwrap());
+            }
+        }
+    }
+    let n = number.unwrap();
+    let element = json!({"table":"t1","n":n});
+    let cmds = json!([
+        {"cmd_id":"a","line":format!("focus #{n}"),"element":element,"mode":"background","frame_seq":1},
+        {"cmd_id":"b","line":"press ctrl+a","mode":"background","frame_seq":1},
+        {"cmd_id":"c","line":format!(r#"type #{n} "新月🙂""#),"element":element,"mode":"background","frame_seq":1}
+    ]);
+    brain
+        .send_text(
+            json!({"type":"computer.commands","id":"e","session":"s_1","ts":1.0,"data":{"cmds":cmds}}).to_string(),
+        )
+        .unwrap();
+    c.pump(Duration::from_millis(200)).unwrap();
+    assert_eq!(c.results.len(), 3, "{:?}", c.results);
+    assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
+    assert!(h.posted.borrow().is_empty());
+    wait_for("replacement", || status(status_file)["name"] == "新月🙂");
+    assert_eq!(conn.get_input_focus().unwrap().reply().unwrap().focus, foreground);
+    while let Some(event) = conn.poll_for_event().unwrap() {
+        assert!(!matches!(event, x11rb::protocol::Event::FocusOut(_)), "lost focus");
+    }
+    assert_eq!((stack(), x.pointer().unwrap(), primary()), before);
+}
+
 fn enabled() -> bool {
     if std::env::var("FREEFALL_LINUX_E2E").as_deref() == Ok("1") {
         return true;
@@ -87,7 +183,16 @@ fn qt_insert_text() {
     // One more insert checks the caret after the surrogate pair.
     let mut expected = String::new();
     for text in ["café", " 🙂!", " 李明"] {
-        assert_eq!(ax.act(target, &entry, &AxAction::Insert(text.into())), Ok("ax-insert"));
+        if !expected.is_empty() {
+            assert_eq!(
+                ax.act(target, &entry, &AxAction::Insert(text.into())),
+                Err("stale_target".into())
+            );
+        }
+        let tree = ax.tree(target, [0.0, 0.0, 1280.0, 800.0], [1280, 800]).unwrap();
+        let (current, _) = element_table(&tree, target, [1280, 800]);
+        let field = current.iter().find(|e| e.title.as_deref() == Some("Name")).unwrap();
+        assert_eq!(ax.act(target, field, &AxAction::Insert(text.into())), Ok("ax-insert"));
         let actual = wait_for_value("Qt text change", || {
             let status = status("FREEFALL_QT_STATUS");
             let name = status["name"].as_str().unwrap();
@@ -96,6 +201,7 @@ fn qt_insert_text() {
         expected.push_str(text);
         assert_eq!(actual, expected, "QLineEdit after inserting {text:?}");
     }
+    background_replace(target, "FREEFALL_QT_STATUS");
 }
 
 #[test]
@@ -204,16 +310,23 @@ fn xvfb_end_to_end() {
     // Read back the entire field, including a further insert after the emoji.
     let mut name = String::new();
     for text in ["Ada", " 李明🙂", " é!"] {
-        assert_eq!(
-            ax.act(target, &el("Name"), &AxAction::Insert(text.into())),
-            Ok("ax-insert")
-        );
+        if !name.is_empty() {
+            assert_eq!(
+                ax.act(target, &el("Name"), &AxAction::Insert(text.into())),
+                Err("stale_target".into())
+            );
+        }
+        let tree = ax.tree(target, plan.region, size).unwrap();
+        let (current, _) = element_table(&tree, target, size);
+        let field = current.iter().find(|e| e.title.as_deref() == Some("Name")).unwrap();
+        assert_eq!(ax.act(target, field, &AxAction::Insert(text.into())), Ok("ax-insert"));
         name.push_str(text);
         wait_for(&format!("Name to contain exactly {name:?}"), || {
             status("FREEFALL_FIXTURE_STATUS")["name"] == name.as_str()
         });
     }
-    assert_eq!(status("FREEFALL_OTHER_STATUS")["name"], "");
+    background_replace(target, "FREEFALL_FIXTURE_STATUS");
+    assert_eq!(status("FREEFALL_OTHER_STATUS")["name"], "Working in another app");
     assert_eq!(
         status("FREEFALL_OTHER_STATUS")["pressed"],
         0,

@@ -9,7 +9,7 @@
 //!   closed: a window shows only after the Damage extension reports the app
 //!   drew into it. Drive-mode input with XTest. Esc twice from XInput2 raw events.
 //! - Wayland ([`portal_dbus`]): the ScreenCast portal (monitor source for full
-//!   screen, Private refused without owner evidence) with frames from PipeWire
+//!   screen, Private Background uses AT-SPI without pixels) with frames from PipeWire
 //!   (`pipewire` feature); the user's choice is remembered with a restore
 //!   token ([`restore`]); drive-mode input through the RemoteDesktop portal;
 //!   the GlobalShortcuts portal binds a stop shortcut that stops everything.
@@ -19,7 +19,7 @@
 //! - Accessibility on both ([`atspi`], [`ax`], [`atspi_dbus`]): AT-SPI over
 //!   D-Bus, only the target's own connections (pid plus start time), checked
 //!   again for every bus name met while walking. Background mode acts through
-//!   Action, EditableText and Component.GrabFocus, never the pointer. Password
+//!   Action and EditableText, never GrabFocus or desktop input. Password
 //!   text is never read: the field is listed by role and frame only, and only
 //!   focused by element. Wayland masking checks only roles, state and geometry.
 //!
@@ -48,6 +48,7 @@ pub mod proc;
 pub mod restore;
 pub mod stopfile;
 pub mod target;
+mod window;
 pub mod windows;
 
 #[cfg(target_os = "linux")]
@@ -88,6 +89,14 @@ pub const CLIENT_NAME: &str = concat!(
 /// (the methods that are active in this run).
 pub fn disclosure(a: &Args, stops: &StopMethods) -> String {
     let what = match &a.private {
+        Some(name)
+            if a.mode == Mode::Background
+                && display::detect(&|k| std::env::var(k).ok()) == display::DisplayServer::Wayland =>
+        {
+            format!(
+                "only the accessible controls of {name}, including covered text, with no screen pixels (Private mode)"
+            )
+        }
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
@@ -365,11 +374,15 @@ mod linux {
         let mut monitors = Vec::new();
         // KDE window streams carry no process identity. Never substitute a
         // monitor for a Private request or switch accessibility on for it.
-        if matches!(server, DisplayServer::Wayland) && private.is_some() {
+        if matches!(server, DisplayServer::Wayland) && private.is_some() && mode != Mode::Background {
             return Err("Private mode needs a verified window owner. This portal does not identify the selected process. Continue without sharing.".into());
         }
         // The separate Wayland masking probe never enables accessibility.
         let mut atspi = match private {
+            Some(_) if matches!(server, DisplayServer::Wayland) => Some(
+                atspi_dbus::DbusSource::without_enabling()
+                    .map_err(|_| "Private Background needs AT-SPI. Enable accessibility and reconnect.")?,
+            ),
             Some(_) => Some(
                 atspi_dbus::DbusSource::connect()
                     .map_err(|err| format!("Private mode needs the AT-SPI bus (at-spi2-core): {err}"))?,
@@ -417,18 +430,53 @@ mod linux {
                 })
             }
             DisplayServer::Wayland => {
-                let target = None;
-                let guard = std::rc::Rc::new(guard::Guard::connect()?);
-                let mut session = portal_dbus::Portal::connect()?.start(None, mode == Mode::Drive)?;
-                let frames = frame_source(&mut session, drive_output)?;
-                guard.bind(&mut session.stream, frames.output())?;
-                let initial = guard.probe().ok();
-                let session = std::rc::Rc::new(session);
-                let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target, guard.clone(), initial)?;
-                let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(portal_dbus::RemoteInput::new(session, guard)?)
+                let (target, backends) = if let (Some(name), Some(mut src)) = (private, atspi) {
+                    let candidates = atspi_candidates(&mut src, &probe);
+                    let owner = target::resolve(name, &candidates)?;
+                    if crate::proc::names(owner.pid).is_empty()
+                        || candidates
+                            .iter()
+                            .filter(|c| c.binding == owner)
+                            .flat_map(|c| &c.names)
+                            .any(|n| guard::manager(n))
+                    {
+                        return Err("Private Background cannot control a password manager".into());
+                    }
+                    let window = crate::window::Window::resolve(&mut src, owner, &probe)?;
+                    let mut ax = ax::AtspiAx::new(src, Box::new(probe));
+                    ax.window = Some(window.clone());
+                    (
+                        Some(owner),
+                        Backends {
+                            capture: Box::new(crate::window::Controls::new(window)?),
+                            ax: Box::new(ax),
+                            input: Box::new(crate::window::NoDesktopInput),
+                            probe: Box::new(ProcProbe),
+                        },
+                    )
                 } else {
-                    Box::new(input::ElementsOnly)
+                    let guard = std::rc::Rc::new(guard::Guard::connect()?);
+                    let mut session = portal_dbus::Portal::connect()?.start(None, mode == Mode::Drive)?;
+                    let frames = frame_source(&mut session, drive_output)?;
+                    guard.bind(&mut session.stream, frames.output())?;
+                    let initial = guard.probe().ok();
+                    let session = std::rc::Rc::new(session);
+                    let capture =
+                        portal_dbus::PortalCapture::new(session.clone(), frames, None, guard.clone(), initial)?;
+                    let input: Box<dyn Input> = if mode == Mode::Drive {
+                        Box::new(portal_dbus::RemoteInput::new(session, guard)?)
+                    } else {
+                        Box::new(input::ElementsOnly)
+                    };
+                    (
+                        None,
+                        Backends {
+                            capture: Box::new(capture),
+                            ax: ax_backend(None),
+                            input,
+                            probe: Box::new(ProcProbe),
+                        },
+                    )
                 };
                 // The stop shortcut where the compositor binds one; the stop
                 // file and SIGUSR1 everywhere (GNOME without an app id or
@@ -445,12 +493,7 @@ mod linux {
                 add_stop_file(stopfile::default_path(), true, &mut stops, &mut monitors);
                 let (monitor, monitor_error) = joined(monitors, &stops);
                 Ok(Real {
-                    backends: Backends {
-                        capture: Box::new(capture),
-                        ax: ax_backend(atspi),
-                        input,
-                        probe: Box::new(ProcProbe),
-                    },
+                    backends,
                     target,
                     monitor,
                     monitor_error,

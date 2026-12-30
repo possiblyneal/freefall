@@ -18,7 +18,28 @@ pub struct Frame {
     pub owner: Option<TargetBinding>,
 }
 
+/// Role-only desktop evidence. Geometry is in global logical points.
+#[derive(Clone, Debug)]
+pub struct DesktopContext {
+    pub app: String,
+    pub role: String,
+    pub pointer: Option<crate::protocol::Point>,
+    pub hit: Option<(String, [f64; 4])>,
+}
 pub trait Capture {
+    /// Local comparison only. Re-read before insertion, including after returning from the panel.
+    fn editable_focus_identity(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn supports_context(&self) -> bool {
+        false
+    }
+    /// Verify the supplied frame identity against live focus and the front window.
+    /// None as the point requests the compositor's current pointer.
+    fn desktop_context(&mut self, _identity: &str, _point: Option<(f64, f64)>) -> Option<DesktopContext> {
+        None
+    }
+
     fn set_see_freefall(&mut self, _see: bool) {}
     /// A capture privacy check failed. Send no frame, table or input until recovery.
     fn privacy_hold(&self) -> Option<&'static str> {
@@ -87,7 +108,24 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// Local Background editing. Binding a field never requests keyboard focus.
+pub enum FieldEdit<'a> {
+    Bind,
+    /// Validate the entire range for local replacement. Leave PRIMARY untouched.
+    SelectAll,
+    Replace(&'a str),
+}
+
 pub trait Accessibility {
+    /// Local only. Distinguish identical-looking controls recreated between reads.
+    fn identity(&self, _element: &AxElement) -> Option<String> {
+        None
+    }
+
+    fn edit_field(&mut self, _target: TargetBinding, _element: &AxElement, _edit: FieldEdit<'_>) -> Result<(), String> {
+        Err("background_focus: no local field binding".into())
+    }
+
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.

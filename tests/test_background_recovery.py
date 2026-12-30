@@ -161,6 +161,10 @@ def test_linux_background_hint_and_elements_only_refusal_recovers(monkeypatch):
     asyncio.run(run())
     context = seen[0][1]
     assert LINUX_BACKGROUND_HINT in context and BACKGROUND_HINT not in context
+    system = seen[0][0]
+    assert "focus #N, press ctrl+a, then type #N" in system
+    assert 'then type "new value"' not in system and "press return" not in system.lower()
+    assert "press return" in system_prompt(platform="linux", elements=True)
     feedback = seen[1][1]
     assert "click 10 10 did not run (bad_command)" in feedback
     assert LINUX_BACKGROUND_RECOVERY in feedback and "press #N" in feedback
@@ -181,7 +185,10 @@ def test_linux_background_hint_and_elements_only_refusal_recovers(monkeypatch):
     assert recoverable(focus, "background") == linux_focus
     assert "type #N" in linux_focus and "Click it by its position" not in linux_focus
     assert recoverable(focus, "background", "windows") == RECOVERY_HINTS["background_focus"]
-    assert "focus #N" not in LINUX_BACKGROUND_HINT
+    assert "focus #N" in LINUX_BACKGROUND_HINT and "press ctrl+a" in LINUX_BACKGROUND_HINT
+    assert "type #N" in LINUX_BACKGROUND_HINT
+    assert "manual" in recoverable("selection_unverified", "background", "linux")
+    assert recoverable("replacement_unverified", "background", "linux") is None
     # No element table this turn: coordinates are refused here too, so the
     # rejection must not suggest them; it tells the planner to say so.
     rejected = parse_line('type #1 "test"', elements=None, elements_only=True)
@@ -530,3 +537,39 @@ def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(m
     opened = [r for r in results if r.command.verb == "open"]
     assert len(opened) == 1 and opened[0].error is None
     assert opened[0].opened_app == ("Other" if mode == "drive" else None)
+
+
+def test_uncertain_delivery_stops_without_repeating_or_exposing_text(monkeypatch):
+    from freefall.server.dispatch import refusal_reason
+
+    as_brain_host(monkeypatch, "linux")
+    message = refusal_reason(parse_line('type "private edit"'), "action_unverified: readback")
+    assert "private edit" not in message and "did not run" not in message
+    assert "may have" in message and "Check" in message
+    seen = []
+    planner(monkeypatch, [["press ctrl+l", "press ctrl+l"], ["press ctrl+l"]], seen)
+
+    async def run():
+        async with client("background", platform="linux") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="open the location bar and search for kites")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await refuse(ws, c, "action_unverified: delivery")
+            await until(ws, "task.updated", state="stopped")
+
+    asyncio.run(run())
+    assert len(seen) == 1
+
+
+def test_uncertain_instant_does_not_claim_the_command_never_ran(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client("background", platform="linux") as (ws, s):
+            await send(ws, "input.text.append", text="open the location bar")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await refuse(ws, c, "action_unverified: delivery")
+            message = (await until(ws, "error", code="instant"))["message"]
+            assert "may have" in message and "did not run" not in message
+
+    asyncio.run(run())

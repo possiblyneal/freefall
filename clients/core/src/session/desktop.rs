@@ -53,6 +53,7 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode != Mode::DryRun {
             return Err("Replay requires Dry-run".into());
         }
+        self.report_desktop()?;
         self.send(ev::INPUT_TEXT_APPEND, &json!({"text":text,"replay":true}))
     }
 
@@ -69,6 +70,9 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn end_audio(&mut self, pointer: Option<Point>) -> Result<(), String> {
+        // Refresh context, but never replace the point sampled on release
+        // with a later position after the recording queue has drained.
+        self.report_desktop()?;
         self.send(
             ev::INPUT_AUDIO_END,
             &pointer.map_or_else(|| json!({}), |p| json!({"pointer":p})),

@@ -185,6 +185,12 @@ pub struct ClientState {
     /// `focus.bundle` capability, the Mac app).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys_bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_role: Option<String>,
     pub pointer: Point,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,

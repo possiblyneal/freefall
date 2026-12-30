@@ -494,11 +494,17 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
 /// beyond its limit. Those can rule out a match but never receive an action.
 #[derive(PartialEq)]
 pub(crate) struct ActionTable {
+    pub identities: Vec<Option<String>>,
     pub elements: Vec<AxElement>,
     pub omitted: Vec<(String, [i64; 4])>,
 }
 
-pub(crate) fn action_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> ActionTable {
+pub(crate) fn action_table(
+    ax: &dyn crate::backend::Accessibility,
+    roots: &[AxNode],
+    binding: TargetBinding,
+    frame: [u32; 2],
+) -> ActionTable {
     let found = rows(roots, binding, frame, &|n| !n.offscreen);
     let omitted = found
         .iter()
@@ -508,8 +514,10 @@ pub(crate) fn action_table(roots: &[AxNode], binding: TargetBinding, frame: [u32
             (role.to_owned(), node.rect)
         })
         .collect();
+    let elements = number(found);
     ActionTable {
-        elements: number(found),
+        identities: elements.iter().map(|e| ax.identity(e)).collect(),
+        elements,
         omitted,
     }
 }
@@ -666,24 +674,32 @@ pub fn focused_element(roots: &[AxNode], binding: TargetBinding) -> Option<(Stri
     fn any_focused(n: &AxNode) -> bool {
         n.focused || n.children.iter().any(any_focused)
     }
-    fn walk(n: &AxNode, binding: TargetBinding, named: Option<&str>) -> Option<(String, String)> {
-        if n.owner != Some(binding) {
-            return None;
+    fn walk(nodes: &[AxNode], binding: TargetBinding, named: Option<&str>) -> Result<Option<(String, String)>, ()> {
+        let mut found = None;
+        for n in nodes.iter().filter(|n| n.owner == Some(binding)) {
+            let current = if n.secure {
+                any_focused(n).then(|| (SECURE_ROLE.to_string(), String::new()))
+            } else {
+                let own = own_name(n);
+                let named = own.as_deref().or(named);
+                walk(&n.children, binding, named)?.or_else(|| {
+                    n.focused.then(|| {
+                        let name = named.unwrap_or_default().chars().take(FOCUS_NAME_LIMIT).collect();
+                        (n.role.clone(), name)
+                    })
+                })
+            };
+            // A pane and its focused descendant are one branch. Two
+            // independently focused branches cannot identify the recipient.
+            if let Some(current) = current
+                && found.replace(current).is_some()
+            {
+                return Err(());
+            }
         }
-        if n.secure {
-            return any_focused(n).then(|| (SECURE_ROLE.to_string(), String::new()));
-        }
-        let own = own_name(n);
-        let named = own.as_deref().or(named);
-        if let Some(inner) = n.children.iter().find_map(|c| walk(c, binding, named)) {
-            return Some(inner);
-        }
-        n.focused.then(|| {
-            let name = named.unwrap_or_default().chars().take(FOCUS_NAME_LIMIT).collect();
-            (n.role.clone(), name)
-        })
+        Ok(found)
     }
-    roots.iter().find_map(|r| walk(r, binding, None))
+    walk(roots, binding, None).ok().flatten()
 }
 
 /// `client.state.frontmost_app`: the target's name when it is frontmost, else
@@ -998,6 +1014,7 @@ mod tests {
         foreign.focused = true;
         window.children = vec![foreign, editor];
         let roots = [window];
+        assert_eq!(focused_element(&[roots[0].clone(), roots[0].clone()], APP), None);
         // No name of its own: the nearest named ancestor's. Never the value.
         assert_eq!(
             focused_element(&roots, APP),

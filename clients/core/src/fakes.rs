@@ -23,6 +23,7 @@ type BufferedFrame = Rc<RefCell<Option<(Instant, Vec<u8>)>>>;
 
 pub struct FakeCapture {
     pub display: DisplayInfo,
+    pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
     pub press: Rc<std::cell::Cell<u64>>,
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
@@ -58,6 +59,7 @@ impl FakeCapture {
                 scale: 1.0,
                 origin: [0.0, 0.0],
             },
+            context: Rc::default(),
             focus: Rc::default(),
             press: Rc::default(),
             windows: Rc::default(),
@@ -82,6 +84,20 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn supports_context(&self) -> bool {
+        self.context.borrow().is_some()
+    }
+    fn desktop_context(
+        &mut self,
+        identity: &str,
+        _point: Option<(f64, f64)>,
+    ) -> Option<crate::backend::DesktopContext> {
+        if self.focus.borrow().as_deref() != Some(identity) {
+            return None;
+        }
+        self.context.borrow().clone()
+    }
+
     fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
         Some((self.frame_focus_identity()?, Vec::new()))
     }
@@ -151,6 +167,7 @@ impl Capture for FakeCapture {
 #[derive(Default)]
 pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
+    pub action_error: Rc<RefCell<Option<String>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
     /// Every tree read fails with this error while it is set (a timeout, a
@@ -169,6 +186,9 @@ impl Accessibility for FakeAccessibility {
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let name = element.title.clone().or(element.label.clone()).unwrap_or_default();
         self.acted.borrow_mut().push((name, action.clone()));
+        if let Some(e) = self.action_error.borrow().clone() {
+            return Err(e);
+        }
         Ok(match action {
             AxAction::Press => "ax-press",
             AxAction::Focus => "ax-focus",
@@ -255,11 +275,13 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
     pub press: Rc<std::cell::Cell<u64>>,
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
+    pub action_error: Rc<RefCell<Option<String>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub ax_fail: Rc<RefCell<Option<String>>>,
@@ -295,11 +317,13 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let input = FakeInput::default();
     capture.posted = Some(input.posted.clone());
     let handles = FakeHandles {
+        context: capture.context.clone(),
         focus: capture.focus.clone(),
         press: capture.press.clone(),
         windows: capture.windows.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
+        action_error: ax.action_error.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
         ax_fail: ax.fail.clone(),
