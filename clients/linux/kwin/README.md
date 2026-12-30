@@ -42,6 +42,11 @@ the exact class `ai.freefall.app` and title `Freefall Controls`. Remove
 the rule from Window Rules to undo it. Without the rule, an obscured Stop
 control blocks input and a change of focus cancels approval.
 
+Debian can deny access to `/proc/PID/exe` for KWin because it has
+`CAP_SYS_NICE`. In that case the client verifies the system KWin wrapper,
+its ownership of the Wayland socket and its direct child on the session
+bus. A process name alone cannot establish identity.
+
 ## Sharing and interruption
 
 Only a monitor whose logical geometry matches the single enabled output
@@ -51,7 +56,11 @@ because the KDE window stream lacks owner evidence. It never falls back
 to a monitor. Other compositors cannot supply the required KWin checks.
 
 When a frame cannot be distinguished from a queued image, Freefall
-withholds it and requests a repaint from KWin on the next capture.
+withholds it and requests a repaint from KWin. PipeWire must provide
+a presentation timestamp. For Qt windows that report local coordinates,
+the active window must be the process’s only visible window. Its accessible
+size must match KWin’s client area and the reported coordinate systems
+must agree. The mask covers the rounding margin at fractional origins.
 If sharing pauses, check accessibility and focus a supported field in the
 intended app. Close sensitive windows or continue without screen sharing
 if the app cannot report its focused control. The client checks the active

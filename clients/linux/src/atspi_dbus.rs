@@ -483,6 +483,7 @@ impl DbusSource {
         &mut self,
         pid: u32,
         window: [f64; 4],
+        client: [f64; 4],
         siblings: &[[f64; 4]],
     ) -> Result<(String, bool, Vec<[f64; 4]>), &'static str> {
         use crate::atspi::{ROLE_PASSWORD_TEXT, has_state, state};
@@ -531,29 +532,52 @@ impl DbusSource {
         }
         let root = active.ok_or(UNKNOWN)?;
         check()?;
-        // Some Wayland bridges silently give window-relative points.
-        // Trust global coordinates only with a matching top level.
-        let rect: (i32, i32, i32, i32) = self
-            .call(&root.bus, &root.path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-            .map_err(|_| UNKNOWN)?;
-        if [rect.0, rect.1, rect.2, rect.3].map(f64::from) != window {
+        // On Qt Wayland SCREEN can be window-relative. Require an
+        // unambiguous sole window, matching KWin client size (without
+        // decorations) and agreement with WINDOW on both root and fields.
+        let extents = |source: &Self, o: &ObjRef, coord| -> Result<[f64; 4], &'static str> {
+            check()?;
+            let (x, y, w, h): (i32, i32, i32, i32) = source
+                .call(&o.bus, &o.path, COMPONENT, "GetExtents", &(coord,))
+                .map_err(|_| UNKNOWN)?;
+            Ok([x, y, w, h].map(f64::from))
+        };
+        let rect = extents(self, &root, COORD_SCREEN)?;
+        let local = rect != window;
+        if local
+            && (!siblings.is_empty()
+                || !others.is_empty()
+                || rect != [0., 0., client[2], client[3]]
+                || extents(self, &root, COORD_WINDOW)? != rect)
+        {
             return Err(UNKNOWN);
         }
-        let mut stack = vec![(root.clone(), window, true)];
+        let mut stack = vec![(root.clone(), if local { client } else { rect }, true)];
         let mut remaining = siblings.to_vec();
         for other in others {
             check()?;
             if other.bus != root.bus {
                 return Err(UNKNOWN);
             }
-            let rect: (i32, i32, i32, i32) = self
-                .call(&other.bus, &other.path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                .map_err(|_| UNKNOWN)?;
-            let bounds = [rect.0, rect.1, rect.2, rect.3].map(f64::from);
+            let bounds = extents(self, &other, COORD_SCREEN)?;
             let i = remaining.iter().position(|r| *r == bounds).ok_or(UNKNOWN)?;
             remaining.swap_remove(i);
             stack.push((other, bounds, false));
         }
+        let role_of = |source: &Self, o: &ObjRef| -> Result<(u32, String), &'static str> {
+            check()?;
+            let role: u32 = source
+                .call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())
+                .map_err(|_| UNKNOWN)?;
+            check()?;
+            let name: String = source
+                .call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())
+                .map_err(|_| UNKNOWN)?;
+            if role == 0 || matches!(name.as_str(), "" | "unknown" | "invalid") {
+                return Err(UNKNOWN);
+            }
+            Ok((role, name))
+        };
         let mut focus = None;
         // An unrepresented sibling is opaque to AT-SPI. Cover its whole frame.
         let mut masks = remaining;
@@ -570,40 +594,39 @@ impl DbusSource {
                 }
                 continue;
             }
-            check()?;
-            let role: u32 = self
-                .call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())
-                .map_err(|_| UNKNOWN)?;
-            check()?;
-            let name: String = self
-                .call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())
-                .map_err(|_| UNKNOWN)?;
-            if role == 0 || matches!(name.as_str(), "" | "unknown" | "invalid") {
-                return Err(UNKNOWN);
-            }
+            let (role, name) = role_of(self, &o)?;
             let secure = role == ROLE_PASSWORD_TEXT || name == "password text";
             if focused
                 && (!primary
                     || o == root
                     || matches!(name.as_str(), "document web" | "document frame" | "web area")
-                    || focus
-                        .replace((format!("{}:{}:{}", o.bus, root.path, o.path), secure))
-                        .is_some())
+                    || focus.replace((o.clone(), role, name, secure)).is_some())
             {
                 return Err(UNKNOWN);
             }
             if secure {
                 const BOUNDS: &str = "Screen paused: a password field is focused";
                 check()?;
-                let (x, y, w, h): (i32, i32, i32, i32) = self
-                    .call(&o.bus, &o.path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                    .map_err(|_| BOUNDS)?;
-                let [x, y, w, h] = [x, y, w, h].map(f64::from);
+                let rect = extents(self, &o, COORD_SCREEN).map_err(|_| BOUNDS)?;
+                let [mut x, mut y, w, h] = rect;
                 let [left, top, width, height] = bounds;
+                if local {
+                    if extents(self, &o, COORD_WINDOW).map_err(|_| BOUNDS)? != rect {
+                        return Err(BOUNDS);
+                    }
+                    x += left;
+                    y += top;
+                }
                 if w <= 0. || h <= 0. || x < left || y < top || x + w > left + width || y + h > top + height {
                     return Err(BOUNDS);
                 }
-                masks.push([x, y, w, h]);
+                // Client origins can be fractional on KWin. Round the
+                // client size independently and cover both possible edges.
+                masks.push(if local {
+                    [x - 1., y - 1., w + 2., h + 2.]
+                } else {
+                    [x, y, w, h]
+                });
                 continue;
             }
             check()?;
@@ -613,13 +636,21 @@ impl DbusSource {
             }
             stack.extend(children.into_iter().map(|child| (child, bounds, primary)));
         }
-        let (field, secure) = focus.ok_or(UNKNOWN)?;
+        let (field, role, name, secure) = focus.ok_or(UNKNOWN)?;
+        // Focus can move between controls without a KWin activation.
+        if !has_state(&states(self, &root)?, 1) || role_of(self, &field)? != (role, name) {
+            return Err(UNKNOWN);
+        }
+        let flags = states(self, &field)?;
+        if !has_state(&flags, state::SHOWING) || !has_state(&flags, state::FOCUSED) {
+            return Err(UNKNOWN);
+        }
         check()?;
         if self.pid(&root.bus) != Some(pid) {
             return Err(UNKNOWN);
         }
         check()?;
-        Ok((field, secure, masks))
+        Ok((format!("{}:{}:{}", field.bus, root.path, field.path), secure, masks))
     }
 }
 
@@ -652,7 +683,14 @@ mod privacy_tests {
                 .map(|p| (self.owner.clone(), OwnedObjectPath::try_from(*p).unwrap()))
                 .collect()
         }
-        fn get_state(&self) -> Vec<u32> {
+        fn get_state(&mut self) -> Vec<u32> {
+            if self.state == 98 {
+                self.state = 0;
+                return vec![
+                    (1 << crate::atspi::state::FOCUSED) | (1 << crate::atspi::state::SHOWING),
+                    0,
+                ];
+            }
             if self.state == 99 {
                 std::thread::sleep(Duration::from_millis(45));
                 return vec![0, 0];
@@ -670,9 +708,48 @@ mod privacy_tests {
     #[zbus::interface(name = "org.a11y.atspi.Component")]
     impl BoxAt {
         fn get_extents(&self, coord: u32) -> (i32, i32, i32, i32) {
-            assert_eq!(coord, COORD_SCREEN);
+            assert!(matches!(coord, COORD_SCREEN | COORD_WINDOW));
             (self.0, self.1, self.2, self.3)
         }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn qt_wayland_uses_the_single_decorated_windows_client_origin() {
+        use crate::atspi::state;
+        let bus = crate::test_bus::TestBus::start();
+        let service = bus.connect();
+        service.request_name(REGISTRY).unwrap();
+        let node = |child, state, role| Node {
+            owner: service.unique_name().unwrap().to_string(),
+            child,
+            state,
+            role,
+        };
+        let server = service.object_server();
+        server.at(ROOT, node(Some("/app"), 0, 1)).unwrap();
+        server.at("/app", node(Some("/top"), 0, 1)).unwrap();
+        server.at("/top", node(Some("/field"), 2, 20)).unwrap();
+        server.at("/top", BoxAt(0, 0, 490, 260)).unwrap();
+        server
+            .at("/field", node(None, (1 << state::SHOWING) | (1 << state::FOCUSED), 40))
+            .unwrap();
+        server.at("/field", BoxAt(11, 227, 468, 22)).unwrap();
+        let mut source = DbusSource { conn: bus.connect() };
+        let pid = std::process::id();
+        let frame = [765., 110., 492., 289.];
+        let client = [766., 138., 490., 260.];
+        let (_, secure, masks) = source.password_fields(pid, frame, client, &[]).unwrap();
+        assert!(secure);
+        assert_eq!(masks, [[776., 364., 470., 24.]]);
+        assert!(source.password_fields(pid, frame, frame, &[]).is_err());
+        assert!(source.password_fields(pid, frame, client, &[frame]).is_err());
+        server.remove::<Node, _>("/field").unwrap();
+        server.at("/field", node(None, 98, 40)).unwrap();
+        assert!(
+            source.password_fields(pid, frame, client, &[]).is_err(),
+            "focus moved during traversal"
+        );
     }
 
     #[test]
@@ -702,20 +779,24 @@ mod privacy_tests {
         };
         let pid = std::process::id();
         let window = [10., 20., 80., 60.];
-        assert!(source.password_fields(pid, window, &[]).is_err());
+        assert!(source.password_fields(pid, window, window, &[]).is_err());
         server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
-        let (_, secure, rects) = source.password_fields(pid, window, &[]).unwrap();
+        let (_, secure, rects) = source.password_fields(pid, window, window, &[]).unwrap();
         assert!(secure);
         let other = [100., 20., 40., 20.];
         assert!(
             source
-                .password_fields(pid, window, &[other])
+                .password_fields(pid, window, window, &[other])
                 .unwrap()
                 .2
                 .contains(&other)
         );
         assert_eq!(rects, [[12., 25., 50., 10.]]);
-        assert!(source.password_fields(pid, [0., 0., 80., 60.], &[]).is_err());
+        assert!(
+            source
+                .password_fields(pid, [0., 0., 80., 60.], [0., 0., 80., 60.], &[])
+                .is_err()
+        );
         server.remove::<Node, _>("/app").unwrap();
         server.at("/app", node(Some("/both"), 0, 1)).unwrap();
         server
@@ -724,17 +805,17 @@ mod privacy_tests {
         server.at("/other", BoxAt(100, 20, 40, 20)).unwrap();
         server.at("/second", node(None, 1 << state::SHOWING, 40)).unwrap();
         server.at("/second", BoxAt(101, 21, 10, 10)).unwrap();
-        let (_, _, masks) = source.password_fields(pid, window, &[other]).unwrap();
+        let (_, _, masks) = source.password_fields(pid, window, window, &[other]).unwrap();
         assert!(masks.contains(&[101., 21., 10., 10.]));
         assert!(masks.contains(&rects[0]));
-        assert!(source.password_fields(pid, window, &[]).is_err());
+        assert!(source.password_fields(pid, window, window, &[]).is_err());
         server.remove::<Node, _>("/field").unwrap();
-        assert!(source.password_fields(pid, window, &[]).is_err());
+        assert!(source.password_fields(pid, window, window, &[]).is_err());
         server.remove::<Node, _>("/app").unwrap();
         server.at("/app", node(Some("/slow"), 0, 1)).unwrap();
         server.at("/slow", node(None, 99, 23)).unwrap();
         let start = std::time::Instant::now();
-        assert!(source.password_fields(pid, window, &[]).is_err());
+        assert!(source.password_fields(pid, window, window, &[]).is_err());
         assert!(
             start.elapsed() < Duration::from_millis(650),
             "slow top levels exhausted the stop budget"

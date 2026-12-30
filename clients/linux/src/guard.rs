@@ -55,6 +55,7 @@ fn manager(name: &str) -> bool {
 
 #[derive(Debug, PartialEq)]
 struct Desktop {
+    client: Rect,
     scene: u64,
     presented: i64,
     buttons: u32,
@@ -69,6 +70,10 @@ struct Desktop {
 impl Desktop {
     fn parse(data: &[String], parent: u32) -> Option<Self> {
         let [
+            cx,
+            cy,
+            cw,
+            ch,
             scene,
             presented,
             buttons,
@@ -115,7 +120,20 @@ impl Desktop {
                 vault: manager(class) || manager(app) || names.iter().any(|s| manager(s)),
             });
         }
+        let client = [
+            cx.parse::<i32>().ok()?,
+            cy.parse().ok()?,
+            cw.parse().ok()?,
+            ch.parse().ok()?,
+        ]
+        .map(f64::from);
+        let [x, y, w, h] = windows.iter().find(|win| win.id == *front)?.rect;
+        let [left, top, width, height] = client;
+        if width <= 0. || height <= 0. || left < x || top < y || left + width > x + w || top + height > y + h {
+            return None;
+        }
         Some(Self {
+            client,
             scene: scene.parse().ok()?,
             presented: presented.parse().ok()?,
             buttons: buttons.parse().ok()?,
@@ -206,6 +224,27 @@ pub struct Guard {
     pub frame: RefCell<Option<Evidence>>,
 }
 
+// Debian's kwin_wayland has CAP_SYS_NICE. The kernel denies even
+// same-user readlink on its executable. Require the system wrapper
+// on the session bus, its direct child and the kernel capability.
+fn wayland_peer() -> Option<(u32, u32)> {
+    let display = std::env::var_os("WAYLAND_DISPLAY")?;
+    let socket = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(display);
+    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    let peer = rustix::net::sockopt::socket_peercred(stream).ok()?;
+    Some((peer.pid.as_raw_pid() as u32, peer.uid.as_raw()))
+}
+
+fn debian_kwin(status: &str, wrapper: u32, executable: &std::path::Path, uid: u32, peer: Option<(u32, u32)>) -> bool {
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name).map(str::trim));
+    wrapper != 0
+        && peer == Some((wrapper, uid))
+        && executable == std::path::Path::new("/usr/bin/kwin_wayland_wrapper")
+        && field("PPid:").and_then(|s| s.parse().ok()) == Some(wrapper)
+        && field("Name:") == Some("kwin_wayland")
+        && field("CapEff:").and_then(|s| u64::from_str_radix(s, 16).ok()) == Some(1 << 23)
+}
+
 impl Guard {
     #[cfg(test)]
     pub(crate) fn fixture(conn: Connection, owner: String) -> Self {
@@ -239,9 +278,25 @@ impl Guard {
         let pid = dbus
             .get_connection_unix_process_id(owner.clone().into())
             .map_err(|_| UNAVAILABLE)?;
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| UNAVAILABLE)?;
-        if exe != std::path::Path::new("/usr/bin/kwin_wayland") {
-            return Err(UNAVAILABLE.into());
+        match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(exe) if exe == std::path::Path::new("/usr/bin/kwin_wayland") => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let wrapper = dbus
+                    .get_name_owner("org.kde.KWinWrapper".try_into().map_err(|_| UNAVAILABLE)?)
+                    .map_err(|_| UNAVAILABLE)?;
+                let parent = dbus
+                    .get_connection_unix_process_id(wrapper.into())
+                    .map_err(|_| UNAVAILABLE)?;
+                let executable = std::fs::read_link(format!("/proc/{parent}/exe")).map_err(|_| UNAVAILABLE)?;
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status")).map_err(|_| UNAVAILABLE)?;
+                let uid = dbus
+                    .get_connection_unix_user(owner.clone().into())
+                    .map_err(|_| UNAVAILABLE)?;
+                if !debian_kwin(&status, parent, &executable, uid, wayland_peer()) {
+                    return Err(UNAVAILABLE.into());
+                }
+            }
+            _ => return Err(UNAVAILABLE.into()),
         }
         let mut guard = Self {
             owner: owner.to_string(),
@@ -371,7 +426,7 @@ impl Guard {
             }
             _ => (0., 0., 0),
         };
-        Desktop::parse(&self.read("snapshot", &point)?, self.parent).ok_or(UNKNOWN)
+        Desktop::parse(&self.read("snapshotV2", &point)?, self.parent).ok_or(UNKNOWN)
     }
 
     fn inspect(&self, desk: &Desktop) -> Result<Evidence, &'static str> {
@@ -383,17 +438,17 @@ impl Guard {
             .filter(|w| w.pid == front.pid && w.id != front.id)
             .map(|w| w.rect)
             .collect();
-        let (field, secure, fields) = self
-            .bus
-            .borrow_mut()
-            .password_fields(front.pid, front.rect, &siblings)?;
+        let (field, secure, fields) =
+            self.bus
+                .borrow_mut()
+                .password_fields(front.pid, front.rect, desk.client, &siblings)?;
         if proc::ProcProbe.start_time(front.pid) != Some(started) {
             return Err(UNKNOWN);
         }
         Ok(Evidence {
             scene: desk.scene,
             presented: desk.presented,
-            focus: format!("{}:{started}:{field}:{:?}", front.id, front.rect),
+            focus: format!("{}:{started}:{field}:{:?}:{:?}", front.id, front.rect, desk.client),
             secure,
             fields,
             managers: desk.windows.iter().filter(|w| w.vault).map(|w| w.rect).collect(),
@@ -407,7 +462,11 @@ impl Guard {
         let before = self.desktop(None)?;
         let mut evidence = self.inspect(&before)?;
         let after = self.desktop(op)?;
-        if before.scene != after.scene || before.front != after.front || before.windows != after.windows {
+        if before.scene != after.scene
+            || before.front != after.front
+            || before.client != after.client
+            || before.windows != after.windows
+        {
             return Err(UNKNOWN);
         }
         evidence.presented = after.presented;
@@ -477,6 +536,39 @@ impl Guard {
 mod tests {
     use super::*;
     #[test]
+    fn protected_kwin_must_belong_to_the_displays_wrapper() {
+        let status = "Name:\tkwin_wayland\nPPid:\t848\nCapEff:\t0000000000800000\n";
+        let trusted = std::path::Path::new("/usr/bin/kwin_wayland_wrapper");
+        let peer = Some((848, 1000));
+        assert!(debian_kwin(status, 848, trusted, 1000, peer));
+        assert!(!debian_kwin(status, 848, trusted, 1000, None));
+        assert!(!debian_kwin(status, 848, trusted, 1001, peer));
+        assert!(!debian_kwin(status, 848, trusted, 1000, Some((849, 1000))));
+        assert!(!debian_kwin(status, 849, trusted, 1000, Some((849, 1000))));
+        assert!(!debian_kwin(
+            status,
+            848,
+            std::path::Path::new("/home/kwin_wayland_wrapper"),
+            1000,
+            peer
+        ));
+        assert!(!debian_kwin(
+            &status.replace("800000", "000000"),
+            848,
+            trusted,
+            1000,
+            peer
+        ));
+        assert!(!debian_kwin(
+            &status.replace("kwin_wayland", "other"),
+            848,
+            trusted,
+            1000,
+            peer
+        ));
+    }
+
+    #[test]
     fn missing_position_needs_one_matching_output_and_never_widens_private() {
         let mut s = Stream {
             source_type: Some(SOURCE_MONITOR),
@@ -497,8 +589,8 @@ mod tests {
     fn takeover_overlay_and_hit_are_required_even_with_the_right_focus() {
         let pid = std::process::id().to_string();
         let mut raw = [
-            "7", "12", "0", "3", "0", "front", "front", "0", "front", &pid, "editor", "editor", "0", "0", "40", "40",
-            "0",
+            "0", "0", "40", "40", "7", "12", "0", "3", "0", "front", "front", "0", "front", &pid, "editor", "editor",
+            "0", "0", "40", "40", "0",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -514,6 +606,9 @@ mod tests {
         assert_eq!(desk.check([2, 0, 0, 0, 0], &op, 0), Err(INTERRUPT));
         desk.hit = "overlay".into();
         assert!(desk.check([3, 0, 0, 0, 0], &op, 0).is_err());
+        raw[2] = "41".into();
+        assert!(Desktop::parse(&raw, 0).is_none());
+        raw[2] = "40".into();
         raw.pop();
         assert!(Desktop::parse(&raw, 0).is_none());
         assert!(manager("org.keepassxc.KeePassXC"));
