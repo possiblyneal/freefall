@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, QSettings, QThread, Signal
 from time import monotonic
 
 from freefall import accounts, first_model
+from .memory import Memory
 
 PROVIDERS = dict(
     openrouter="OpenRouter",
@@ -34,6 +35,7 @@ DEFAULTS = dict(
     mode="background",
     drive_consent=False,
     chosen=False,
+    remember=True,
     drive_step=False,
     private=False,
     app="",
@@ -178,6 +180,9 @@ class Preferences(QObject):
     def __init__(self, store=None):
         super().__init__()
         self.store = store or QSettings("Freefall", "Freefall")
+        self.custom_store = store is not None
+        self.directory = Path(store.fileName()).parent if store is not None else Path.home() / ".freefall"
+        self.memory = Memory(self.directory)
         self.saved = set()
         self.accounts = {}
         self.devices = {}
@@ -281,6 +286,8 @@ class Preferences(QObject):
             else "A brain you started manages the model and keys."
         )
         summary += "\nFreefall will confirm the recipients before sharing."
+        if self["remember"]:
+            summary += "\nMemory is on. Recent requests, results and stated preferences may reach the selected model. Change this in Settings > Memory."
         if not self["hide_password_managers"]:
             summary += "\nPassword manager windows are visible."
         if self["see_freefall"]:

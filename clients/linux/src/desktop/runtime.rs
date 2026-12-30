@@ -254,9 +254,25 @@ impl Runtime {
                 if c.poll_user()? == Decision::KillAll {
                     return Err("Screen sharing stopped".into());
                 }
+                // A stopped worker cannot refresh a held capture. End it
+                // just as for the on-screen Stop during a hold.
+                if self.hold.is_some() {
+                    return Ok(());
+                }
             }
             for _ in 0..32 {
                 let Ok((when, cmd)) = self.rx.try_recv() else { break };
+                // GlobalShortcuts queues the panel event before waking
+                // the stop monitor. If that monitor already cancelled
+                // this action, balance the queued stop without echoing it.
+                if matches!(cmd, Command::Key(Shortcut::Stop))
+                    && self.halted
+                    && c.stopped()
+                    && self.since.is_some_and(|since| when < since)
+                {
+                    self.stopping.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
                 if self.since.is_some_and(|since| when < since)
                     && !matches!(
                         cmd,
@@ -279,8 +295,12 @@ impl Runtime {
                     }
                     continue;
                 }
+                let deciding = matches!(cmd, Command::Confirm { .. }) && self.confirmation.is_some();
                 if !self.command(c, &created, cmd, when)? {
                     return Ok(());
+                }
+                if deciding {
+                    frame = Instant::now();
                 }
                 self.voice.gate.check()?;
             }
@@ -304,7 +324,14 @@ impl Runtime {
             let mut raw = Value::Null;
             let event = c.pump_observing(POLL, |s| raw = serde_json::from_str(s).unwrap_or_default())?;
             if let Some(event) = event {
+                let asking = matches!(event, BrainEvent::ConfirmRequest(_));
                 self.brain(c, event, raw)?;
+                // The overlay resizes asynchronously. Schedule the next
+                // focus check one normal capture tick after showing or
+                // hiding it. Stop polling and pre-input checks stay live.
+                if asking && self.confirmation.is_some() {
+                    frame = Instant::now();
+                }
             }
             if let Some(id) = &self.insert
                 && let Some(result) = c.results.iter().find(|r| r.cmd_id == *id)
@@ -314,6 +341,9 @@ impl Runtime {
             }
             if self.confirmation.as_deref() != c.pending_confirmation_id() {
                 self.close_confirmation();
+            }
+            for result in &c.results {
+                emit(json!({"type":"step_result","cmd_id":result.cmd_id,"ok":result.ok}));
             }
             c.clear_history();
         }
@@ -386,6 +416,7 @@ impl Runtime {
                 self.stopping.fetch_sub(1, Ordering::AcqRel);
             }
             Command::Key(Shortcut::Changed) => self.voice.binding_changed(c)?,
+            Command::Memory { text } => c.set_memory(&text)?,
             Command::Key(Shortcut::Open) => emit(json!({"type":"open"})),
             _ if self.stopping.load(Ordering::Acquire) > 0 || self.hold.is_some() => {}
             Command::Confirm { id, allow } if c.pending_confirmation_id() == Some(id.as_str()) => {
@@ -398,6 +429,15 @@ impl Runtime {
                 Session::reset_input_interrupt();
                 c.resume_input();
                 c.send_text(&text)?;
+            }
+            Command::Replay { text } if !text.trim().is_empty() => {
+                if c.cfg.mode != Mode::DryRun {
+                    error("Replay requires Dry-run");
+                } else {
+                    Session::reset_input_interrupt();
+                    c.resume_input();
+                    c.replay(&text)?;
+                }
             }
             Command::Insert { text } => {
                 let text = insert_text(&text);
@@ -468,21 +508,23 @@ impl Runtime {
                     .cmds
                     .iter()
                     .filter_map(|cmd| {
-                        let verb = cmd.line.split_whitespace().next()?;
-                        matches!(
-                            verb,
-                            "click"
-                                | "double"
-                                | "move"
-                                | "drag"
-                                | "scroll"
-                                | "type"
-                                | "press"
-                                | "hold"
-                                | "release"
-                                | "open"
-                        )
-                        .then(|| json!({"line":verb}))
+                        use freefall_client_core::lines::{Line, parse};
+                        let verb = match parse(&cmd.line).ok()? {
+                            Line::Click { .. } => "click",
+                            Line::Double { .. } => "double",
+                            Line::Move { .. } => "move",
+                            Line::Drag { .. } => "drag",
+                            Line::Scroll { .. } => "scroll",
+                            Line::Type { .. } | Line::TypeElement { .. } => "type",
+                            Line::Press { .. } | Line::PressElement { .. } => "press",
+                            Line::Hold { .. } => "hold",
+                            Line::Release { .. } => "release",
+                            Line::Open { .. } => "open",
+                            Line::FocusElement { .. } => "focus",
+                            Line::Wait { .. } => "wait",
+                            Line::NoInput { .. } => return None,
+                        };
+                        Some(json!({"line":verb,"cmd_id":cmd.cmd_id}))
                     })
                     .collect();
                 if !steps.is_empty() {

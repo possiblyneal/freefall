@@ -82,3 +82,52 @@ would lose the persistent session. Run `pytest tests/desktop tests/test_whisper_
 with the desktop extra. The suite uses simulated wallet responses and
 temporary preferences. Verify actual wallet unlock prompts, browser login,
 model downloads and shortcut assignment in a Plasma session.
+
+## Memory
+
+**Memory** starts on, as on Mac. The sharing disclosure names this setting
+before the first session. Freefall keeps up to 12 active user requests
+and 12 stated preferences, newest first, at most 200 characters each.
+The planner can receive up to 1,500 characters after disclosure. Model
+tasks, History replay and requests that appear to contain credentials or
+typing instructions are excluded from this file. Filtering cannot identify
+every secret. While Memory is active the brain can also send recent requests
+and results from the current session to the planner for follow-ups.
+These can include details omitted from the file.
+
+Turning Memory off retains the file but stops recording and sharing.
+**Clear memory** removes `~/.freefall/memory.json`. Both reset the session.
+History is independent. If Freefall cannot read the file, it pauses
+recording and preserves it. Back it up before repairing or moving it.
+
+The live list and retryable clear warning adapt
+[PR 1615](https://github.com/walidboulanouar/freefall/pull/1615).
+Preserving unreadable or newer files follows
+[PR 2087](https://github.com/walidboulanouar/freefall/pull/2087).
+
+## App Notes
+
+Choose a running executable or enter its exact name. **Add** saves one
+line. Select a row to edit or remove it. **Remove all** asks before
+deleting every note, including notes added by the CLI. **Refresh**
+reloads changes made with `freefall notes`.
+
+Settings uses the local configuration’s `app-notes.json` and the CLI’s
+locked, atomic writer. A separately started brain can use a different
+store. Edits and **Remove all** affect only the local file.
+
+The planner checks the current app on each turn. Applying notes on KDE
+requires a Linux client that reports the verified active executable
+during whole-screen sharing. Until that support lands, you can manage
+notes here but the planner omits them. A missing or stale report, a
+capture hold or Private mode also suppresses notes. The executable name
+grants no input permission.
+
+The single-suffix regression adapts
+[PR 1987](https://github.com/walidboulanouar/freefall/pull/1987).
+The Windows path fallback from
+[PR 459](https://github.com/walidboulanouar/freefall/pull/459)
+stays Windows-only. The separate journal in
+[PR 476](https://github.com/walidboulanouar/freefall/pull/476)
+would duplicate the CLI store. Its bounds and corrupt-file cases informed
+the Memory tests.

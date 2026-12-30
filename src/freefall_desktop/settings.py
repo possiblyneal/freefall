@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QFormLayout,
     QLineEdit,
+    QPlainTextEdit,
     QListWidget,
     QListWidgetItem,
     QScrollArea,
@@ -28,6 +29,8 @@ from PySide6.QtWidgets import (
 )
 
 from freefall import __version__, accounts, first_model
+from freefall.app_notes import AppNotes
+from freefall.config import load_config
 from freefall.audio.languages import LANGUAGES
 from freefall.providers import chatgpt
 from .config import PROVIDERS, KEYS, MODES, applications, microphones, secret, clean_env
@@ -124,6 +127,8 @@ class Settings(QWidget):
         "Safety": "security-high",
         "Shortcuts": "preferences-desktop-keyboard",
         "Privacy": "object-locked",
+        "Memory": "view-history",
+        "App Notes": "document-edit",
         "About": "help-about",
     }
 
@@ -152,6 +157,7 @@ class Settings(QWidget):
         self.wallet_failed = False
         self.sidebar.setCurrentRow(0)
         self.p.selection_changed.connect(self.refresh_selection)
+        self.p.memory.changed.connect(self.refresh_memory)
 
     def open_page(self, page="General"):
         self.sidebar.setCurrentRow(list(self.pages).index(page))
@@ -167,7 +173,7 @@ class Settings(QWidget):
         body = QWidget()
         self.column = QVBoxLayout(body)
         self.column.addWidget(label(page))
-        getattr(self, page.lower())()
+        getattr(self, page.lower().replace(" ", "_"))()
         self.column.addStretch()
         self.scroll.setWidget(body)
 
@@ -374,6 +380,62 @@ class Settings(QWidget):
         if self.speech and event.key() == Qt.Key_Escape:
             self.speech.stop()
         super().keyPressEvent(event)
+
+    def app_notes(self):
+        directory = self.p.directory
+        if not self.p.custom_store:
+            try:
+                cfg = load_config()
+            except (ValueError, OSError) as exc:
+                self.column.addWidget(label(str(exc)))
+                return
+            directory = cfg.data_dir
+            if not cfg.app_notes:
+                self.column.addWidget(label("Application instructions are disabled in your brain configuration."))
+        if not self.p["auto"]:
+            self.column.addWidget(label("A separately started brain may use different notes."))
+        self.notes = NotesEditor(AppNotes.in_data_dir(directory), applications())
+        self.column.addWidget(self.notes, 1)
+
+    def memory(self):
+        self.remember = QCheckBox("Remember my recent tasks and preferences")
+        self.remember.setChecked(self.p["remember"])
+        self.column.addWidget(self.remember)
+        self.column.addWidget(
+            label(
+                "Freefall keeps memory in ~/.freefall/memory.json. When enabled, the selected model can receive a short summary and recent requests and results for follow-ups. Turning memory off keeps saved entries. Clearing it leaves History intact. Both stop the current session."
+            )
+        )
+        self.memory_list = QPlainTextEdit(readOnly=True)
+        self.memory_list.setAccessibleName("Stated preferences and recent tasks")
+        self.column.addWidget(self.memory_list, 1)
+        self.clear_memory = button("Clear memory", self.forget)
+        self.column.addWidget(self.clear_memory)
+        self.remember.clicked.connect(self.toggle_memory)
+        self.refresh_memory()
+
+    def refresh_memory(self):
+        if self.sidebar.currentItem().text() != "Memory":
+            return
+        store = self.p.memory
+        lines = [store.warning] if store.warning else []
+        if store.filtered and not store.warning:
+            lines.append("Privacy filters omitted some saved entries. Clear memory to remove them.")
+        for title, rows in (("Stated preferences", store.preferences), ("Recent tasks", store.tasks)):
+            if rows:
+                lines.extend([title, *rows, ""])
+        self.memory_list.setPlainText("\n".join(lines) or "Nothing remembered yet.")
+        self.clear_memory.setEnabled(bool(lines) and not store.unreadable)
+
+    def toggle_memory(self, enabled):
+        self.p.set("remember", enabled)
+        if not enabled:
+            self.p.memory.changed.emit()
+        self.changed()
+
+    def forget(self):
+        self.p.memory.clear()
+        self.changed()
 
     def privacy(self):
         f = self.group("What leaves your computer")
@@ -759,3 +821,108 @@ class Settings(QWidget):
         proc.errorOccurred.connect(done)
         self.render()
         proc.start(sys.executable, ["-I", "-m", "freefall.cli", "speech-model", action, spec])
+
+
+class NotesEditor(QWidget):
+    """Use the CLI store. A stale selection can never edit another line."""
+
+    def __init__(self, store, choices):
+        super().__init__()
+        self.store = store
+        self.store.blocking = False  # Never stall Stop while the CLI holds the lock.
+        self.choices = choices
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(
+            label(
+                "A matching instruction may go to the selected model when Freefall verifies the active executable during whole-screen sharing. Private mode omits these notes. Avoid secrets."
+            )
+        )
+        self.rows = QListWidget()
+        self.rows.setAccessibleName("Saved application instructions")
+        self.rows.setWordWrap(True)
+        layout.addWidget(self.rows)
+        self.app = QComboBox(editable=True)
+        self.app.setAccessibleName("Exact executable name")
+        self.app.setInsertPolicy(QComboBox.NoInsert)
+        self.app.setCompleter(None)  # Tab must preserve case and exact names.
+        self.app.lineEdit().setPlaceholderText("Executable name, for example kate")
+        layout.addWidget(self.app)
+        self.line = QLineEdit(placeholderText="One instruction")
+        self.line.setAccessibleName("Application instruction")
+        layout.addWidget(self.line)
+        self.add = button("Add", self.append)
+        self.edit = button("Save edit", lambda: self.replace(self.line.text()))
+        self.remove = button("Remove", lambda: self.replace(None))
+        self.clear = button("Remove all…", self.remove_all)
+        layout.addWidget(row(self.add, self.edit, self.remove))
+        layout.addWidget(row(button("Refresh", self.refresh), None, self.clear))
+        self.message = label()
+        layout.addWidget(self.message)
+        self.rows.currentItemChanged.connect(self.select)
+        self.app.currentTextChanged.connect(self.enable_edit)
+        self.refresh()
+
+    def refresh(self):
+        self.message.clear()
+        self.rows.clear()
+        self.app.clear()
+        self.line.clear()
+        self.clear.setEnabled(False)
+        self.enable_edit()
+        try:
+            apps = self.store.all()
+        except (OSError, ValueError) as exc:
+            self.message.setText(str(exc))
+            return
+        self.app.addItems(sorted(set(self.choices).union(apps), key=str.casefold))
+        self.app.setCurrentIndex(-1)
+        for name, lines in sorted(apps.items()):
+            for line in lines:
+                item = QListWidgetItem(f"{name} — {line}")
+                item.setData(Qt.UserRole, (name, line))
+                self.rows.addItem(item)
+        self.clear.setEnabled(bool(apps))
+        if not apps:
+            self.message.setText("No application instructions yet.")
+
+    def select(self, item):
+        if item:
+            name, line = item.data(Qt.UserRole)
+            self.app.setCurrentText(name)
+            self.line.setText(line)
+        self.enable_edit()
+
+    def enable_edit(self):
+        item = self.rows.currentItem()
+        enabled = bool(item and item.data(Qt.UserRole)[0] == self.app.currentText())
+        self.edit.setEnabled(enabled)
+        self.remove.setEnabled(enabled)
+
+    def change(self, operation):
+        try:
+            operation()
+        except (OSError, ValueError) as exc:
+            self.message.setText(str(exc))
+            return
+        self.refresh()
+
+    def append(self):
+        self.change(lambda: self.store.add(self.app.currentText(), self.line.text(), exact=True))
+
+    def replace(self, replacement):
+        name, old = self.rows.currentItem().data(Qt.UserRole)
+        self.change(lambda: self.store.edit(name, old, replacement))
+
+    def remove_all(self):
+        if (
+            QMessageBox.question(
+                self,
+                "Remove all application instructions?",
+                "This removes every saved note from Freefall and the CLI.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            == QMessageBox.Yes
+        ):
+            self.change(self.store.clear)
