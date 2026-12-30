@@ -100,9 +100,14 @@ enable accessibility and restart the app. If it registered but the control
 list is empty, open the view you want and retry. In both cases Freefall
 stops before submitting the task.
 
+On Wayland, keep one window visible in the shared app. Freefall maps
+window-relative AT-SPI positions to the shared frame.
+
 **Pressing a button** uses its listed action. For Chromium controls,
 Freefall tries `doDefault` only when no more specific press action is
-available.
+available. Linux waits at least 300 ms between accessibility
+presses on the same listed button so GTK can finish the previous
+activation. You can still stop the run during that wait.
 
 **Typing** with `type #8 "hello"` runs the offline safety check and
 writes to field 8 only while the same list still applies. Check the number
@@ -120,12 +125,6 @@ before dispatch. Scroll or change tabs manually. Drive requires a consent
 flow that the headless client does not provide.
 
 ### Stopping a run
-
-On Wayland, keep one window visible in the shared app. Freefall maps
-window-relative AT-SPI positions to the shared frame.
-Linux waits at least 300 ms between accessibility
-presses on the same listed button so GTK can finish the previous
-activation. You can still stop the run during that wait.
 
 If the Wayland stop shortcut is removed or loses its keys, the shortcut
 session closes, or the portal restarts, the monitor stops the run. Rebinding
