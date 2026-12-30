@@ -7,6 +7,7 @@
 
 use std::time::{Duration, Instant};
 
+use freefall_client_core::backend::RangeEdit;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
@@ -55,6 +56,26 @@ fn insert_length(text: &str, toolkit_name: impl FnOnce() -> Result<String, Strin
         }
     };
     i32::try_from(count).map_err(|_| "bad_command: text too long".into())
+}
+
+fn range_target((min, max, old, step): (f64, f64, f64, Option<f64>), edit: RangeEdit) -> Result<f64, String> {
+    if !(max - min).is_finite() || min >= max || !(min..=max).contains(&old) {
+        return Err("stale_target".into());
+    }
+    let next = match edit {
+        RangeEdit::Scroll(d) => old + d as f64,
+        RangeEdit::Position(0.) => min,
+        RangeEdit::Position(1.) => max,
+        RangeEdit::Position(f) => {
+            let offset = (max - min) * f;
+            min + step.map_or(offset, |s| (offset / s).round() * s)
+        }
+    }
+    .clamp(min, max);
+    if !next.is_finite() || next == old {
+        return Err("bad_command: no range change".into());
+    }
+    Ok(next)
 }
 
 pub struct DbusSource {
@@ -335,7 +356,7 @@ impl Source for DbusSource {
 
     fn adjust(&mut self, o: &ObjRef, edit: freefall_client_core::backend::RangeEdit) -> Result<(), String> {
         use crate::atspi::{has_state, state};
-        use freefall_client_core::backend::RangeEdit;
+
         const VALUE: &str = "org.a11y.atspi.Value";
         let info = self.info(o)?;
         if !matches!(info.role_name.as_str(), "slider" | "scroll bar")
@@ -347,25 +368,19 @@ impl Source for DbusSource {
             return Err("bad_command: requires an enabled scrollbar or slider".into());
         }
         let get = |this: &Self, name: &str| this.prop::<f64>(&o.bus, &o.path, VALUE, name);
-        let min = get(self, "MinimumValue")?;
-        let max = get(self, "MaximumValue")?;
-        let old = get(self, "CurrentValue")?;
-        if !(max - min).is_finite() || min >= max || !(min..=max).contains(&old) {
-            return Err("stale_target".into());
-        }
-        let next = match edit {
-            RangeEdit::Scroll(delta) => (old + delta as f64).clamp(min, max),
-            RangeEdit::Position(0.) => min,
-            RangeEdit::Position(1.) => max,
-            RangeEdit::Position(f) if min.fract() != 0. || max.fract() != 0. || max - min <= 1. => {
-                min + (max - min) * f
-            }
-            RangeEdit::Position(f) => (min + (max - min) * f).round().clamp(min, max),
+        let read = |this: &Self| -> Result<_, String> {
+            Ok((
+                get(this, "MinimumValue")?,
+                get(this, "MaximumValue")?,
+                get(this, "CurrentValue")?,
+                get(this, "MinimumIncrement")
+                    .ok()
+                    .filter(|step| step.is_finite() && *step > 0.),
+            ))
         };
-        if !next.is_finite() || next == old {
-            return Err("bad_command: no range change".into());
-        }
-        if self.info(o)? != info || get(self, "CurrentValue")? != old {
+        let range = read(self)?;
+        let next = range_target(range, edit)?;
+        if self.info(o)? != info || read(self)? != range {
             return Err("stale_target".into());
         }
         check_stop()?;
@@ -515,6 +530,14 @@ impl Source for DbusSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_drag_uses_the_increment_instead_of_integer_endpoints() {
+        let drag = RangeEdit::Position(0.125);
+        assert_eq!(range_target((0., 2., 0., Some(0.25)), drag), Ok(0.25));
+        assert_eq!(range_target((0., 2., 0., None), drag), Ok(0.25));
+        assert_eq!(range_target((0., 100., 0., Some(1.)), drag), Ok(13.));
+    }
 
     #[test]
     fn replacement_requires_the_entire_visible_value() {

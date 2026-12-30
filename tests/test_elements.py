@@ -848,3 +848,12 @@ def test_planner_history_keeps_the_last_twelve_with_their_names():
     Brain._note_element(b, parse_line("press #2", elements=table(SEARCH)), "ok")
     out = Brain._planner_history(b)
     assert len(out) == 12 and out[0] == "click 3 3 (ok)" and out[-1] == '#2 button "Search" was pressed (ok)'
+
+
+def test_background_slider_bounds():
+    t = table(dict(n=1, role="slider", x=4, y=10, w=81, h=5), dict(n=2, role="slider", x=90, y=10, w=5, h=61))
+    horizontal, vertical = t.lines(range_bounds=True)
+    assert "4,10 to 84,14" in horizontal
+    assert "90,10 to 94,70" in vertical
+    assert "31,104 to 656,146" in t.lines("norm1000", range_bounds=True)[0]
+    assert " to " not in t.lines()[0]

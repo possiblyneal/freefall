@@ -8406,7 +8406,13 @@ class Brain:
             hints=[*self.hints, *(live_hints := self.state_hints())],
             dry_run=self.cfg.dry_run,
             space=self.space,
-            elements=table.lines(self.space, focused=self._focus_row(table)) if table else None,
+            elements=table.lines(
+                self.space,
+                focused=self._focus_row(table),
+                range_bounds=self.cfg.background and resolve_platform(self.cfg.platform) == "linux",
+            )
+            if table
+            else None,
             elements_truncated=bool(table and table.truncated),
             elements_app=table.app if table else None,
             guide=self.cfg.guide,

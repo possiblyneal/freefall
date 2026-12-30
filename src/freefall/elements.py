@@ -151,7 +151,14 @@ class ElementTable:
     def fits(self, width: int, height: int) -> bool:
         return (self.width, self.height) == (width, height)
 
-    def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS, focused: int | None = None) -> list[str]:
+    def lines(
+        self,
+        space: str = "pixels",
+        limit: int = MAX_ELEMENTS,
+        focused: int | None = None,
+        *,
+        range_bounds: bool = False,
+    ) -> list[str]:
         """Compact prompt lines: `#2 button "Search" @734,144`.
 
         The point is the element's centre in the coordinate space the model
@@ -182,6 +189,13 @@ class ElementTable:
                 line += " (behind another window: press it by number, a click there misses)"
             if n == focused and el.get("role") not in SECURE_ROLES:
                 line += " (keyboard focus)"
+            if range_bounds and el["role"] == "slider":
+                x, y = el["x"], el["y"]
+                right, bottom = x + el["w"] - 1, y + el["h"] - 1
+                if space == "norm1000":
+                    x, right = (round(v * 1000 / max(1, self.width)) for v in (x, right))
+                    y, bottom = (round(v * 1000 / max(1, self.height)) for v in (y, bottom))
+                line += f" (bounds {x},{y} to {right},{bottom})"
             out.append(f"{line} @{cx},{cy}")
         return out
 
