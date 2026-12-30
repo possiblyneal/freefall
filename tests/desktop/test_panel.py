@@ -600,3 +600,24 @@ def test_hosted_voice_stream_is_private_and_interruptible(panel, monkeypatch, tm
     assert output.read_bytes() == bytes(4800)
     view.stop()
     assert stream.aborted and not player.busy
+
+
+def test_stop_blocks_late_hosted_replies_until_next_request(panel, monkeypatch):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    lookups = []
+    monkeypatch.setattr(speech.Job, "start", lambda job: lookups.append(job))
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.receive(dict(type="ready"))
+    view.stop()
+    view.receive(dict(type="say", id="before", data=dict(text="late")))
+    view.receive(dict(type="cancelled"))
+    view.receive(dict(type="say", id="after", data=dict(text="later")))
+    assert view.text.text() == "later"
+    assert not lookups
+    view.ask.setText("new request")
+    view.submit()
+    view.receive(dict(type="say", id="fresh", data=dict(text="new answer")))
+    assert len(lookups) == 1

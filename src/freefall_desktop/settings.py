@@ -240,12 +240,11 @@ class Settings(QWidget):
         f.addRow(label("Drive uses your real mouse and keyboard. Use Stop or the Plasma stop shortcut to stop."))
 
     def refresh_inputs(self):
-        previous = self.p["microphone"] if self.p["microphone"] in self.p.devices else None
-
         def finished(devices):
             self.scanning = False
-            self.p.devices = devices or {}
             current = self.p["microphone"]
+            previous = current if current in self.p.devices else None
+            self.p.devices = devices or {}
             if previous != (current if current in self.p.devices else None):
                 self.changed()
             if self.sidebar.currentItem().text() == "Voice":
@@ -662,7 +661,7 @@ class Settings(QWidget):
         reset()
         f.addRow(
             label(
-                "Keys stay in Secret Service. Freefall hands the selected model’s key and voice keys only to the brain it starts on this computer, as that process’s environment. Saving a key or changing the model restarts that brain."
+                "Keys are stored in Secret Service. Freefall passes model and recognition keys to the brain it starts. If you select OpenAI for spoken replies, the panel also uses your OpenAI key directly, even with a separate brain. Saving a key or changing the model restarts that brain."
             )
         )
 

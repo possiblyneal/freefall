@@ -533,3 +533,21 @@ def test_spoken_replies_disclose_hosted_audio_before_switching(prefs, monkeypatc
     toggle.click()
     assert not prefs["speak"] and not test.isEnabled()
     view.close()
+
+
+def test_refresh_uses_the_input_selected_during_the_scan(prefs, monkeypatch):
+    from freefall_desktop import settings
+
+    app = QApplication.instance() or QApplication([])
+    scans = []
+    monkeypatch.setattr(settings.Job, "start", lambda job: scans.append(job))
+    prefs.devices = {"a": "A", "b": "B"}
+    changes = []
+    view = Settings(prefs, lambda: changes.append(prefs.start()["microphone"]), lambda: None)
+    view.open_page("Voice")
+    view.refresh_inputs()
+    view.set("microphone", "b")
+    scans[0].result.emit({"a": "A"})
+    app.processEvents()
+    assert changes == ["b", None]
+    view.close()

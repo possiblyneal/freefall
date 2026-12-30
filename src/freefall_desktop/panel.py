@@ -102,6 +102,7 @@ class Panel(QWidget):
         self.activity = Activity(self.stop, runtime.send)
         self.connected = False
         self.local_voice = False
+        self.speech_stopped = False
         self.last_status = 0
         self.held = False
         self.pending = []
@@ -360,6 +361,7 @@ class Panel(QWidget):
         if self.p.mode == "drive":
             self.hide()
         if self.connected and self.runtime.send("text", text=text):
+            self.speech_stopped = False
             self.ask.clear()
             self.state("Thinking")
         else:
@@ -373,6 +375,7 @@ class Panel(QWidget):
         self.runtime.send("cancel")
 
     def reset_task(self):
+        self.speech_stopped = True
         self.runtime.speech.stop()
         self.runtime.speech.microphone(False)
         self.activity.cancel()
@@ -493,6 +496,7 @@ class Panel(QWidget):
         elif kind in ("ready", "reconnected"):
             if not self.connected:
                 self.connection += 1
+                self.speech_stopped = False
             self.connected = True
             self.reconnecting = False
             self.local_voice = data.get("voice_local", self.local_voice)
@@ -584,7 +588,13 @@ class Panel(QWidget):
             if kind == "error":
                 self.activity.cancel()
                 self.state("Error")
-            elif kind == "say" and self.connected and not self.held and not self.live.isChecked():
+            elif (
+                kind == "say"
+                and self.connected
+                and not self.held
+                and not self.live.isChecked()
+                and not self.speech_stopped
+            ):
                 self.runtime.speech.answer(event)
         elif kind == "inserted":
             self.copy_note.setText(
@@ -600,6 +610,8 @@ class Panel(QWidget):
         elif kind == "live.activity":
             self.detail.setText("Speaking" if data["who"] == "agent" and data["active"] else "Listening and watching")
         elif kind == "microphone":
+            if data["on"] and not data.get("live"):
+                self.speech_stopped = False
             self.runtime.speech.microphone(data["on"])
             self.microphone(data["on"], data.get("live"), data.get("level", 0))
             if not data.get("live") and not self.current:
