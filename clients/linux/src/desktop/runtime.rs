@@ -256,9 +256,25 @@ impl Runtime {
                 if c.poll_user()? == Decision::KillAll {
                     return Err("Screen sharing stopped".into());
                 }
+                // A stopped worker cannot refresh a held capture. End it
+                // just as for the on-screen Stop during a hold.
+                if self.hold.is_some() {
+                    return Ok(());
+                }
             }
             for _ in 0..32 {
                 let Ok((when, cmd)) = self.rx.try_recv() else { break };
+                // GlobalShortcuts queues the panel event before waking
+                // the stop monitor. If that monitor already cancelled
+                // this action, balance the queued stop without echoing it.
+                if matches!(cmd, Command::Key(Shortcut::Stop))
+                    && self.halted
+                    && c.stopped()
+                    && self.since.is_some_and(|since| when < since)
+                {
+                    self.stopping.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
                 if self.since.is_some_and(|since| when < since)
                     && !matches!(
                         cmd,
@@ -281,8 +297,12 @@ impl Runtime {
                     }
                     continue;
                 }
+                let deciding = matches!(cmd, Command::Confirm { .. }) && self.confirmation.is_some();
                 if !self.command(c, &created, cmd, when)? {
                     return Ok(());
+                }
+                if deciding {
+                    frame = Instant::now();
                 }
                 self.voice.gate.check()?;
             }
@@ -310,7 +330,14 @@ impl Runtime {
             let mut raw = Value::Null;
             let event = c.pump_observing(POLL, |s| raw = serde_json::from_str(s).unwrap_or_default())?;
             if let Some(event) = event {
+                let asking = matches!(event, BrainEvent::ConfirmRequest(_));
                 self.brain(c, event, raw)?;
+                // The overlay resizes asynchronously. Schedule the next
+                // focus check one normal capture tick after showing or
+                // hiding it. Stop polling and pre-input checks stay live.
+                if asking && self.confirmation.is_some() {
+                    frame = Instant::now();
+                }
             }
             if let Some(id) = &self.insert
                 && let Some(result) = c.results.iter().find(|r| r.cmd_id == *id)

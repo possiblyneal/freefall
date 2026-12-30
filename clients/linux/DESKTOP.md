@@ -25,10 +25,12 @@ Stop visible and leaves keyboard focus with the target. It applies only
 to the Freefall app ID and the exact title **Freefall Controls**.
 Freefall never enables the rule automatically.
 
-On Debian 13, a privileged KWin process can prevent identity verification.
-Some Qt apps also report local coordinates where the guard needs screen
-coordinates. Sharing can remain paused or unavailable in these cases.
-Keep the checks enabled.
+On Debian 13, if KWin’s privileges prevent the usual executable check,
+Freefall verifies the system wrapper, Wayland socket and compositor
+process together. For Qt apps reporting local coordinates, Freefall
+requires one visible window and matching client bounds. Sharing stays
+paused when Freefall cannot verify the compositor or locate password
+fields safely.
 
 Use the Rust and PipeWire build dependencies in the
 [client guide](../README.md), Python with venv, `python3-gi`,

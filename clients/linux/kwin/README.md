@@ -42,6 +42,11 @@ the exact class `ai.freefall.app` and title `Freefall Controls`. Remove
 the rule from Window Rules to undo it. Without the rule, an obscured Stop
 control blocks input and a change of focus cancels approval.
 
+Debian can deny access to `/proc/PID/exe` for KWin because it has
+`CAP_SYS_NICE`. In that case the client verifies the system KWin wrapper,
+its ownership of the Wayland socket and its direct child on the session
+bus. A process name alone cannot establish identity.
+
 ## Sharing and interruption
 
 For Guide and Background, choose one full monitor in the KDE picker.
@@ -66,37 +71,58 @@ frame dimensions invalidates retained coordinates. A Private request stops befor
 because the KDE window stream lacks owner evidence. It never falls back
 to a monitor. Other compositors cannot supply the required KWin checks.
 
+### Frame freshness and password fields
+
 When a frame cannot be distinguished from a queued image, Freefall
-withholds it and requests a repaint from KWin on the next capture.
+withholds it and requests a repaint from KWin. PipeWire must provide
+a presentation timestamp. For Qt windows that report local coordinates,
+the active window must be the process’s only visible window. Its accessible
+size must match KWin’s client area and the reported coordinate systems
+must agree. The mask covers the rounding margin at fractional origins.
+
+### Privacy checks
+
 If sharing pauses, check accessibility and focus a supported field in the
 intended app. Close sensitive windows or continue without screen sharing
 if the app cannot report its focused control. The client checks the active
 tree by process and AT-SPI bus owner, without reading names, field values
 or text. It masks password fields independently of the setting for password
-manager windows. KWin supplies window bounds, class and process IDs, a
+manager windows.
+
+KWin supplies window bounds, class and process IDs, a
 focus generation and activity counters over the local session bus. These
 stay local. The authorized client receives the keyboard layout and its
 key codes. The plugin never exports individual keystrokes.
 
+### Stop and physical takeover
+
 The Qt launcher must start the client directly. Its nonactivating Stop
 surface must have the title “Freefall Controls”. It must remain visible
-while planning or executing in Drive. Keep the permission prompt separate
-from individual decisions. The runner enables interactive confirmations,
-displays only the matching pending request and cancels it on dismissal.
+while planning or executing in Drive.
 Interrupt input on Stop, shortcut loss, cancellation or EOF before waiting
 for the session loop. Reset the interrupt only for an explicit restart.
 The command-line runner still refuses Drive.
 
-Drive uses a fresh RemoteDesktop grant and the shortcut reported by
-GlobalShortcuts. Esc twice, the stop file and SIGUSR1 remain available.
+Drive uses a fresh `RemoteDesktop` grant and the shortcut reported by
+`GlobalShortcuts`. Esc twice, the stop file and `SIGUSR1` remain available.
+
 The plugin allows one expected virtual event at a time. It compares the
 event type and coordinates, button, scroll or key code with the client's
 request. Unknown or unexpected input interrupts Drive. KDE can multiplex
 remote sessions on one device. An identical simultaneous event cannot
 be attributed to a particular remote session. Any extra event interrupts.
-Approval needs a physical click on the controls and the same focused
-target. If verification fails, Freefall releases held input and refuses
-the operation. A failed release or ambiguous delivery ends the grant.
+
+### Action approvals
+
+Keep the permission prompt separate from individual decisions. The runner
+displays only the matching pending request and cancels it on dismissal.
+Drive checks focus while the prompt is open. Before sending approval, it
+shares a fresh masked frame so the brain can check for a changed target.
+Approval requires a physical click and the same focused target through
+delivery, within the original 60-second limit.
+
+If verification fails, Freefall releases held input and refuses the
+operation. A failed release or ambiguous delivery ends the grant.
 Checks and portal delivery are separate calls, so there is still a race
 with a compositor change during delivery.
 
@@ -109,10 +135,23 @@ The topmost Private target check from
 was already present in the shared runner. It does not identify the
 owner of a portal stream.
 
-The Rust session fixtures, private D-Bus tests and offscreen Qt tests cover
-these paths without using a real desktop. Actual KWin loading, shortcut
-registration, portal delivery, device classification, field coordinates
-and screen reader behavior still need isolated Plasma testing.
+Run the Rust session fixtures, private D-Bus tests and offscreen Qt tests
+first. Use only an isolated Plasma Wayland VM for the following checks.
+
+- **Consent** — cancel sharing, then start again and grant keyboard,
+  pointer and monitor access. Confirm that Private stops before the picker.
+- **Privacy** — use the default privacy settings and a mock manager with
+  the app ID `org.keepassxc.KeePassXC`. Compare a synthetic editor with
+  the captured JPEG. Check that the ordinary field stays visible
+  and password fields, the manager window
+  and the controls are masked. Check again after moving the window.
+- **Approval** — keep the editor focused while the controls resize. Check
+  the countdown, Cancel, Escape, a deliberate click on Now and a focus
+  change before approval.
+- **Takeover** — move the VM pointer during a held key and a held button.
+  Check releases in the editor. Exercise Stop, double Escape and the
+  shortcut reported by GlobalShortcuts. Cover just the right edge of the
+  controls with another keep-above window. Drive must refuse input.
 
 The design adapts upstream Freefall PRs
 [#2850](https://github.com/walidboulanouar/freefall/pull/2850) for window-bound
