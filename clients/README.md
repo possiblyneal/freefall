@@ -118,9 +118,11 @@ writes to field 8 only while the same list still applies. Check the number
 again if the list changes. Freefall refuses ambiguous controls.
 
 **Replacing text** takes three consecutive commands. Use `focus #8` to bind
-an editable field locally, `press ctrl+a` to select its contents through
-AT-SPI, then `type #8 "new value"`. The client checks the complete value
-and selection before writing once. The window stays in the background.
+an editable field, `press ctrl+a` to mark the entire value for replacement,
+then `type #8 "new value"`. Select All stays local to Freefall so the
+foreground app keeps its text selection. Freefall rechecks the complete
+value through AT-SPI before writing once. A partial selection in the
+target field blocks replacement. The window stays in the background.
 Replacement requires a nonempty value shown in full to the planner
 (up to 60 characters). Secure fields, hidden characters and whitespace
 that would be collapsed in the list prevent replacement.

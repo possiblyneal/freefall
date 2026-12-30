@@ -1423,7 +1423,7 @@ impl<T: Transport> Client<T> {
             self.b.ax.edit_field(target, &current, FieldEdit::SelectAll)?;
             self.field = Some(BackgroundField::Selected(r));
             self.record_action();
-            return Ok(json!({"via":"ax-select-all"}));
+            return Ok(json!({"via":"ax-bind-all"}));
         }
         if line.is_element() {
             return self.run_element(c, &line, field);
