@@ -278,6 +278,7 @@ class Preferences(QObject):
             if self["auto"]
             else "A brain you started manages the model and keys."
         )
+        summary += "\nLocal MCP clients with access to the brain can see shared frames and request actions."
         summary += "\nFreefall will confirm the recipients before sharing."
         if self["remember"]:
             summary += "\nMemory is on. Recent requests, results and stated preferences may reach the selected model. Change this in Settings > Memory."

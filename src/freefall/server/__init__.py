@@ -249,7 +249,23 @@ class Hub:
                 elif len(self.sessions) > 1:
                     raise ValueError("connect only one app for MCP control")
                 else:
-                    result = {"value": await next(iter(self.sessions)).call(**req)}
+                    session = next(iter(self.sessions))
+                    if req.get("op") == "act":
+                        # One request per connection. Losing the MCP caller
+                        # must withdraw an action still awaiting approval.
+                        call = asyncio.create_task(session.call(**req))
+                        disconnected = asyncio.create_task(reader.read(1))
+                        try:
+                            await asyncio.wait((call, disconnected), return_when=asyncio.FIRST_COMPLETED)
+                            if disconnected.done():
+                                return
+                            result = {"value": call.result()}
+                        finally:
+                            disconnected.cancel()
+                            call.cancel()
+                            await asyncio.gather(call, disconnected, return_exceptions=True)
+                    else:
+                        result = {"value": await session.call(**req)}
             except ValueError as exc:
                 result = {"error": str(exc)}
             except Exception:

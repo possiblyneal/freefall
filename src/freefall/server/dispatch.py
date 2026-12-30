@@ -373,6 +373,7 @@ class WireSink(Executor):
         # The brain's stop check (SessionBrain sets it): asked again after the
         # last await before a line is posted.
         self.stopping = lambda: False
+        self.observation_current = lambda: True
         self.releasing = lambda: False
         # (task_id, request_id) while a Drive ask's yes holds for the running
         # task (SessionBrain.ask_drive): its lines go out as Drive lines.
@@ -522,6 +523,10 @@ class WireSink(Executor):
             # A hold can arrive during the gate, confirmation or label. Even
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
+        if cmd.verb != "release" and not self.releasing() and not self.observation_current():
+            # Approval or a slow safety decision may have outlived the
+            # selected desktop observation. No input has gone out yet.
+            return ExecResult(cmd, error="stale_target")
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if reply is None:
