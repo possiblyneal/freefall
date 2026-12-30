@@ -223,8 +223,11 @@ class Panel(QWidget):
         talk = display(p["talk_shortcut"]) if self.bound_talk is None else self.bound_talk
         self.hint.setText(f"Hold {talk} to talk from any app" if talk else "Talk shortcut unavailable")
         enabled = self.connected and not self.held
-        self.live.setEnabled(enabled and not (p.voice_local or self.local_voice))
-        self.mic.setEnabled(enabled)
+        # A pending Stop resets both checkboxes before the worker can
+        # confirm a new recording. Keep the toggles in sync with it.
+        can_record = enabled and not self.pending_stops
+        self.live.setEnabled(can_record and not (p.voice_local or self.local_voice))
+        self.mic.setEnabled(can_record)
         self.insert_button.setEnabled(enabled)
         self.ask.setEnabled(not self.pending and not self.held)
         for mode, b in zip(MODES, self.mode_box.group.buttons()):
@@ -379,6 +382,7 @@ class Panel(QWidget):
         self.reset_task()
         if self.runtime.send("cancel") and self.connected:
             self.pending_stops += 1
+            self.refresh()
 
     def reset_task(self):
         self.text_after_stop = False

@@ -727,3 +727,25 @@ def test_stalled_player_releases_next_reply(panel, monkeypatch, tmp_path):
             break
     assert not view.runtime.speech.busy
     assert log.read_text() == "onetwo"
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_live_waits_for_stop_before_starting(panel, local):
+    view, sent = panel
+    view.receive(dict(type="ready", voice_local=local))
+    view.stop()
+    view.stop()
+    for _ in range(2):
+        assert not view.live.isEnabled() and not view.mic.isEnabled()
+        view.mic.click()
+        view.live.click()
+        assert sent[-1] == {"type": "cancel"}
+        view.receive(dict(type="cancelled"))
+    assert view.mic.isEnabled()
+    assert view.live.isEnabled() is not local
+    if not local:
+        view.live.click()
+        assert sent[-1] == {"type": "live", "on": True}
+        view.receive(dict(type="microphone", on=True, live=True))
+        view.live.click()
+        assert sent[-1] == {"type": "live", "on": False}
