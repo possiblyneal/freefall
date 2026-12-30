@@ -812,6 +812,7 @@ impl DbusSource {
             return Err(UNKNOWN);
         }
         let mut hit = None;
+        let mut hit_path = Vec::new();
         let mut stack = vec![(root.clone(), if local { client } else { rect }, true, point)];
         let mapped_rect = |source: &Self, o: &ObjRef, bounds: [f64; 4]| -> Option<[f64; 4]> {
             let rect = extents(source, o, COORD_SCREEN).ok()?;
@@ -891,7 +892,17 @@ impl DbusSource {
                     && has_state(&flags, state::EDITABLE)
                     && has_state(&flags, state::ENABLED);
                 let identity = format!("{}:{}:{}:{role}:{kind}:{editable}:{rect:?}", o.bus, root.path, o.path);
-                focus = Some((o.clone(), role, name, flags, rect, identity, kind, secure, editable));
+                focus = Some((
+                    o.clone(),
+                    role,
+                    name.clone(),
+                    flags.clone(),
+                    rect,
+                    identity,
+                    kind,
+                    secure,
+                    editable,
+                ));
             }
             if secure {
                 let [x, y, w, h] = rect.ok_or("Screen paused: a password field is focused")?;
@@ -910,21 +921,39 @@ impl DbusSource {
                 && py >= y
                 && py < y + h
             {
-                hit = Some((kind, [x, y, w, h]));
+                hit = Some((o.clone(), role, name, flags, kind, [x, y, w, h]));
             }
             check()?;
             let children = self.children(&o).map_err(|_| UNKNOWN)?;
             if children.len() + stack.len() > budget {
                 return Err(UNKNOWN);
             }
-            let at = point
-                .filter(|_| !children.is_empty())
-                .and_then(|(x, y)| self.child_at(&o, if local { (x - client[0], y - client[1]) } else { (x, y) }));
+            let at = point.filter(|_| !children.is_empty()).and_then(|(x, y)| {
+                let pos = if local { (x - client[0], y - client[1]) } else { (x, y) };
+                let path = self.child_at(&o, pos)?;
+                hit_path.push((o, pos, path.clone()));
+                Some(path)
+            });
             stack.extend(children.into_iter().map(|child| {
                 let matched = point.filter(|_| at.as_ref() == Some(&child.path));
                 (child, bounds, primary, matched)
             }));
         }
+        // The focus may be stationary while another control moves or
+        // is covered. Recheck the path and the hit itself before reporting.
+        let hit_bounds = if local { client } else { window };
+        let mut hit = hit.and_then(|(node, role, name, flags, kind, rect)| {
+            for (parent, pos, path) in hit_path {
+                check().ok()?;
+                if self.child_at(&parent, pos)? != path {
+                    return None;
+                }
+            }
+            (role_of(self, &node).ok()? == (role, name)
+                && states(self, &node).ok()? == flags
+                && mapped_rect(self, &node, hit_bounds)? == rect)
+                .then_some((kind, rect))
+        });
         let (field, number, name, flags, bounds, identity, role, secure, editable) = focus.ok_or(UNKNOWN)?;
         // Focus can move between controls without a KWin activation.
         if !has_state(&states(self, &root)?, 1)
@@ -971,8 +1000,13 @@ mod privacy_tests {
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl Node {
         fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
-            if self.child == Some("/both") {
-                return ["/top", "/other"]
+            if matches!(self.child, Some("/both" | "/controls")) {
+                let paths = if self.child == Some("/both") {
+                    ["/top", "/other"]
+                } else {
+                    ["/field", "/button"]
+                };
+                return paths
                     .into_iter()
                     .map(|path| (self.owner.clone(), OwnedObjectPath::try_from(path).unwrap()))
                     .collect();
@@ -1006,6 +1040,7 @@ mod privacy_tests {
             match self.role {
                 40 => "password text",
                 61 => "text",
+                43 => "button",
                 _ => "frame",
             }
         }
@@ -1015,7 +1050,9 @@ mod privacy_tests {
     impl BoxAt {
         fn get_accessible_at_point(&self, x: i32, y: i32, coord: u32) -> (String, OwnedObjectPath) {
             assert_eq!(coord, COORD_SCREEN);
-            let path = if (self.0 == 10 && (12..62).contains(&x) && (25..35).contains(&y))
+            let path = if self.0 == 10 && x == 15 && y == 52 {
+                "/button"
+            } else if (self.0 == 10 && (12..62).contains(&x) && (25..35).contains(&y))
                 || (self.0 == 0 && x == 12 && y == 228)
             {
                 "/field"
@@ -1027,6 +1064,16 @@ mod privacy_tests {
         fn get_extents(&self, coord: u32) -> (i32, i32, i32, i32) {
             assert!(matches!(coord, COORD_SCREEN | COORD_WINDOW));
             (self.0, self.1, self.2, self.3)
+        }
+    }
+
+    struct MovingButton(bool);
+    #[zbus::interface(name = "org.a11y.atspi.Component")]
+    impl MovingButton {
+        fn get_extents(&mut self, _coord: u32) -> (i32, i32, i32, i32) {
+            let y = if self.0 { 65 } else { 50 };
+            self.0 = true;
+            (12, y, 40, 10)
         }
     }
 
@@ -1046,7 +1093,9 @@ mod privacy_tests {
         let server = service.object_server();
         server.at(ROOT, node(Some("/app"), 0, 1)).unwrap();
         server.at("/app", node(Some("/top"), 0, 1)).unwrap();
-        server.at("/top", node(Some("/field"), 2, 23)).unwrap();
+        server.at("/top", node(Some("/controls"), 2, 23)).unwrap();
+        server.at("/button", node(None, 1 << state::SHOWING, 43)).unwrap();
+        server.at("/button", MovingButton(false)).unwrap();
         server.at("/top", BoxAt(10, 20, 80, 60)).unwrap();
         server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
         let mut source = DbusSource::fixture(bus.connect());
@@ -1054,6 +1103,10 @@ mod privacy_tests {
         let window = [10., 20., 80., 60.];
         let flags = (1 << state::FOCUSED) | (1 << state::SHOWING) | (1 << state::ENABLED);
         server.at("/field", node(None, flags, 61)).unwrap();
+        let info = source
+            .inspect_window(pid, window, window, &[], Some((15., 52.)))
+            .unwrap();
+        assert!(info.hit.is_none(), "the button moved during the walk");
         server.remove::<BoxAt, _>("/field").unwrap();
         assert!(source.inspect_window(pid, window, window, &[], None).is_err());
         server.remove::<Node, _>("/field").unwrap();
