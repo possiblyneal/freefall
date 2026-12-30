@@ -306,6 +306,8 @@ class Settings(QWidget):
             return
         store = self.p.memory
         lines = [store.warning] if store.warning else []
+        if store.filtered and not store.warning:
+            lines.append("Privacy filters omitted some saved entries. Clear memory to remove them.")
         for title, rows in (("Stated preferences", store.preferences), ("Recent tasks", store.tasks)):
             if rows:
                 lines.extend([title, *rows, ""])

@@ -67,3 +67,22 @@ def test_memory_never_reloads_a_typing_request_or_invalidates_previous_entries(t
     fresh = Memory(tmp_path)
     assert not fresh.warning and "Open Calendar" in fresh.tasks
     assert fresh.context == store.context
+
+
+def test_paste_payload_before_verb_is_not_recorded(tmp_path):
+    store = Memory(tmp_path)
+    store.record("Copy 'tulips' and paste")
+    store.record("Sort files by type")
+    assert list(Memory(tmp_path).tasks) == ["Sort files by type"]
+
+
+def test_newly_excluded_entry_does_not_hide_safe_memory(tmp_path):
+    store = Memory(tmp_path)
+    store.record("Open Calendar")
+    data = json.loads(store.path.read_text())
+    data["tasks"].append(dict(data["tasks"][0], text="Resume typing practice"))
+    store.path.write_text(json.dumps(data))
+    fresh = Memory(tmp_path)
+    assert fresh.filtered and not fresh.warning and list(fresh.tasks) == ["Open Calendar"]
+    fresh.record("Open Mail")
+    assert not fresh.filtered and "typing" not in fresh.path.read_text()

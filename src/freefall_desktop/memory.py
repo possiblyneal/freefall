@@ -11,8 +11,10 @@ from . import storage
 
 
 def sensitive_request(text):
-    # A typing verb needs a payload. "Sort files by type" has none.
-    return re.search(r"password|passcode|api[ _-]?key|secret|token|\b(type|write|typing|paste)\b\s*\S", text, re.I)
+    # A payload may precede a verb ("copy ... and paste"). Preserve
+    # unambiguous noun phrases without weakening the other checks.
+    text = re.sub(r"\b(?:by|file)\s+type\s*$", "", text, flags=re.I)
+    return re.search(r"password|passcode|api[ _-]?key|secret|token|\b(type|write|typing|paste)\b", text, re.I)
 
 
 def clean(text):
@@ -25,7 +27,8 @@ def clean(text):
         if len(core) >= 20 and any(c.isdigit() for c in core) and any(c.isalpha() for c in core):
             continue
         words.append(word)
-    return " ".join(words)[:200].rstrip()
+    clipped = " ".join(words)[:200].rstrip()
+    return "" if sensitive_request(clipped) or redact(clipped) != clipped else clipped
 
 
 def preference(task):
@@ -49,6 +52,7 @@ class Memory(QObject):
         self.tasks, self.preferences = {}, {}
         self.warning = ""
         self.unreadable = False
+        self.filtered = False
         try:
             self.snapshot = storage.read(self.path, None)
             data = self.snapshot if self.snapshot is not None else dict(version=1, tasks=[], preferences=[])
@@ -62,8 +66,12 @@ class Memory(QObject):
                 for entry in data[key]:
                     text = entry["text"]
                     datetime.fromisoformat(entry["at"])
-                    if not isinstance(text, str) or not text or clean(text) != text:
+                    if not isinstance(text, str) or not text.strip() or len(text) > 200:
                         raise ValueError
+                    if clean(text) != text:
+                        # Earlier versions can contain now-excluded requests.
+                        self.filtered = True
+                        continue
                     entries[text] = entry["at"]
         except (OSError, KeyError, TypeError, ValueError, RecursionError):
             self.tasks.clear()
@@ -95,6 +103,7 @@ class Memory(QObject):
                 self.path.unlink(missing_ok=True)
             else:
                 storage.write(self.path, data)
+            self.filtered = False
             self.snapshot = data
             return True
         finally:
