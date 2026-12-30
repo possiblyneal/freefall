@@ -428,3 +428,73 @@ def test_no_brain_and_unresponsive_worker_shutdown(prefs, monkeypatch):
     assert "did not answer" in events[-1]["message"]
     assert client.worker is None
     proc.kill.assert_called_once()
+
+
+def test_recognition_never_accepts_a_hosted_model_as_local(prefs):
+    prefs.set("speech_model", "openai:unexpected")
+    with pytest.raises(ValueError, match="speech model"):
+        prefs.start()
+
+
+def test_missing_model_remains_local_and_recoverable(prefs, monkeypatch):
+    from PySide6.QtWidgets import QLabel
+    from freefall.audio import local_speech
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(local_speech, "installed", lambda _: False)
+    prefs.set("speech_model", "whisper:small")
+    settings = Settings(prefs, lambda: None, lambda: None)
+    settings.open_page("Voice")
+    app.processEvents()
+    assert any("whisper:small is missing" in w.text() for w in settings.findChildren(QLabel))
+    assert prefs.start()["voice_local"]
+    settings.close()
+
+
+def test_remove_selected_model_keeps_audio_local(prefs, monkeypatch, tmp_path):
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
+    prefs.set("speech_model", "whisper:small")
+    loop = QEventLoop()
+    settings = Settings(prefs, loop.quit, lambda: None)
+    settings.open_page("Voice")
+    settings.manage_model("whisper:small", "remove")
+    QTimer.singleShot(5000, loop.quit)
+    loop.exec()
+    app.processEvents()
+    assert not prefs["speech_model"]
+    assert prefs.start()["voice_local"]
+    settings.close()
+
+
+def test_refresh_recovers_saved_input_and_applies_whisper_language(prefs, monkeypatch):
+    from PySide6.QtCore import QEventLoop, QTimer
+    from freefall_desktop import settings
+    from freefall_desktop.runtime import Runtime
+    from freefall.cli import build_parser
+
+    app = QApplication.instance() or QApplication([])
+    prefs.set("microphone", "fixture.usb")
+    prefs.set("speech_model", "whisper:small")
+    prefs.set("language", "es")
+    monkeypatch.setattr(settings, "microphones", lambda: {"fixture.usb": "Test microphone"})
+    loop = QEventLoop()
+    view = Settings(prefs, loop.quit, lambda: None)
+    view.open_page("Voice")
+    view.refresh_inputs()
+    QTimer.singleShot(5000, loop.quit)
+    loop.exec()
+    app.processEvents()
+    assert prefs.start()["microphone"] == "fixture.usb"
+    runtime = Runtime(app, prefs)
+    runtime.port = 8765
+    runtime.owner = {}
+    launched = []
+    monkeypatch.setattr(settings.QProcess, "start", lambda self, program, args: launched.append(args))
+    runtime.run_brain({})
+    runtime.shutdown()
+    args = build_parser().parse_args(launched[0][3:])
+    assert (args.stt, args.stt_language) == ("whisper:small", "es")
+    view.close()

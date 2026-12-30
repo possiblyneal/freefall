@@ -24,9 +24,28 @@ checks recipients announced by the brain.
 **Voice** lists PipeWire sources through `pactl`. Freefall uses the system
 default if the selected microphone is missing at startup. Unplugging it
 during a recording does not switch that recording to another microphone.
-Local model downloads use the existing
-speech-model installer with file verification. They require the
-`local-stt` extra on Python 3.12 or 3.13. Voice output and speed
+Use **Refresh microphones** after connecting a device. A change of
+active input restarts the session.
+
+## Offline recognition
+
+Choose a language and download **whisper:small** or **whisper:turbo**
+in Voice. The installer checks file hashes before selecting the model.
+It requires the `local-stt` extra on Python 3.12 or 3.13.
+The selected model overrides the local server switch. Removing it
+keeps recognition local using a loopback Whisper server (default
+`http://127.0.0.1:8178/v1`). Choose the brain default explicitly to
+allow hosted transcription. A separately managed brain controls its
+model and language and must confirm local audio when requested.
+Live needs hosted microphone audio and stays unavailable with local
+recognition. Request text still goes to the planner.
+
+Long Whisper recordings use pause-based splitting adapted from
+[Theskr142’s PR 2762](https://github.com/walidboulanouar/freefall/pull/2762).
+The existing loopback client supports a compatible whisper.cpp server
+without the extra CLI fallback in [PR 186](https://github.com/walidboulanouar/freefall/pull/186).
+
+Voice output and speed
 adjustment are unavailable. Plasma makes the final decision on global
 shortcut assignments.
 

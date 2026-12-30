@@ -236,6 +236,10 @@ class Preferences(QObject):
         return bool(self["speech_model"]) or self["voice_local"]
 
     def start(self):
+        from freefall.audio.local_speech import MODELS
+
+        if self["speech_model"] and self["speech_model"] not in MODELS:
+            raise ValueError("Unknown speech model. Choose a model in Settings > Voice.")
         private = self["app"].strip() if self["private"] else None
         if private == "":
             raise ValueError("Pick an app to share in Private mode.")

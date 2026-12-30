@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from freefall import __version__, accounts, first_model
 from freefall.audio.languages import LANGUAGES
 from freefall.providers import chatgpt
-from .config import PROVIDERS, KEYS, MODES, applications, secret, clean_env
+from .config import PROVIDERS, KEYS, MODES, applications, microphones, secret, clean_env
 from .runtime import Job, environment, endpoint
 
 
@@ -145,6 +145,7 @@ class Settings(QWidget):
         self.login = None
         self.download = None
         self.model_error = ""
+        self.scanning = False
         self.wallet_busy = False
         self.wallet_failed = False
         self.sidebar.setCurrentRow(0)
@@ -236,11 +237,32 @@ class Settings(QWidget):
         self.toggle(f, "Allow Drive mode", "drive_consent", True)
         f.addRow(label("Drive uses your real mouse and keyboard. Use Stop or the Plasma stop shortcut to stop."))
 
+    def refresh_inputs(self):
+        previous = self.p["microphone"] if self.p["microphone"] in self.p.devices else None
+
+        def finished(devices):
+            self.scanning = False
+            self.p.devices = devices or {}
+            current = self.p["microphone"]
+            if previous != (current if current in self.p.devices else None):
+                self.changed()
+            if self.sidebar.currentItem().text() == "Voice":
+                self.render()
+
+        self.scanning = True
+        self.render()
+        Job(self, microphones, finished).start()
+
     def voice(self):
         f = self.group("Voice")
         devices = {"": "System default", **self.p.devices}
         devices.setdefault(self.p["microphone"], "Not connected (system default)")
-        f.addRow("Microphone", picker(devices, self.p["microphone"], lambda v: self.set("microphone", v)))
+        f.addRow("Microphone", picker(devices, self.p["microphone"], lambda v: self.set("microphone", v, True)))
+        refresh = button("Refresh microphones", self.refresh_inputs, "view-refresh")
+        refresh.setEnabled(not self.scanning)
+        f.addRow(refresh)
+        if self.p["microphone"] and self.p["microphone"] not in self.p.devices:
+            f.addRow(label("Selected microphone unavailable. Using the system default. Check Plasma Sound settings."))
         f.addRow("Format", label("24 kHz mono, 40 ms chunks"))
         f.addRow(
             label(
@@ -253,13 +275,19 @@ class Settings(QWidget):
         self.toggle(f, "Voice stays on this computer", "voice_local", True)
         f.addRow(
             label(
-                "Requires a local Whisper server. The text of your request still goes to the model you picked. Live mode stays off while this is on."
+                "Use a local Whisper server (default 127.0.0.1:8178) or select a downloaded model below. Live streams microphone audio to its provider, so it stays off with local recognition. Your text still goes to the selected model."
             )
         )
         f.addRow(
-            "Language", picker({"": "Automatic", **LANGUAGES}, self.p["language"], lambda v: self.set("language", v))
+            "Language",
+            picker({"": "Automatic", **LANGUAGES}, self.p["language"], lambda v: self.set("language", v, True)),
         )
 
+        f.addRow(
+            label(
+                "Language and model apply to the brain Freefall starts. A separately started brain controls its own recognition."
+            )
+        )
         self.speech_models()
 
     def privacy(self):
@@ -565,7 +593,12 @@ class Settings(QWidget):
         f = self.group("Speech recognition")
         ready = {k for k in local_speech.MODELS if local_speech.installed(k)}
         selected = self.p["speech_model"]
-        choices = {"": "Cloud", **{k: k for k in local_speech.MODELS if k in ready or k == selected}}
+        choices = {
+            "": "Local Whisper server" if self.p["voice_local"] else "Brain default (may use cloud)",
+            **{k: k for k in local_speech.MODELS if k in ready or k == selected},
+        }
+        if selected and selected not in local_speech.MODELS:
+            choices[selected] = "Unknown model"
         f.addRow("Understand speech with", picker(choices, selected, lambda v: self.set("speech_model", v, True)))
         f.addRow(
             label(
@@ -576,6 +609,19 @@ class Settings(QWidget):
         )
         f = self.group("Models on this computer")
         available = local_speech.python_supported() and local_speech.runtime_available()
+        if selected:
+            if selected not in local_speech.MODELS:
+                f.addRow(label("Unknown speech model. Choose a supported model."))
+            elif selected not in ready:
+                f.addRow(label(f"{selected} is missing or incomplete. Download it again. Live stays off."))
+            elif available:
+                f.addRow(
+                    label(
+                        f"{selected} is installed and ready for local recognition. It takes precedence over the server switch."
+                    )
+                )
+                if local_speech.language_fallback(selected, self.p["language"]) is not None:
+                    f.addRow(label("This model uses its default language. Choose Whisper for automatic detection."))
         if not available:
             f.addRow(label("On-device speech needs Python 3.12 or 3.13 with the local-stt extra."))
         for spec, model in local_speech.MODELS.items():
@@ -617,6 +663,8 @@ class Settings(QWidget):
             elif action == "install":
                 self.set("speech_model", spec)
             elif self.p["speech_model"] == spec:
+                # Removing weights is not consent to upload the next recording.
+                self.p.set("voice_local", True)
                 self.set("speech_model", "")
             proc.deleteLater()
             self.render()
