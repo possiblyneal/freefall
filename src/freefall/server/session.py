@@ -1880,7 +1880,8 @@ class Session:
                     self.tasks.done(tid)
                     self.stopped.add(tid)
                     log(f"task {tid} refused at start: {message}")
-                    await self.emit("error", code="task", message=message)
+                    async with asyncio.timeout(self.cfg.max_seconds):
+                        await self.emit("error", code="task", message=message)
                     return "failed"
             job = self.job
             if job is not None:

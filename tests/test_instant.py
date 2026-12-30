@@ -1106,3 +1106,41 @@ def test_unhandled_job_error_stops_the_list_before_any_more_commands(monkeypatch
             assert [session.describe(t)["state"] for t in session.tasks.list()] == ["stopped", "stopped"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stall", [True, False])
+def test_refused_repeat_needs_a_delivered_error_to_keep_going(monkeypatch, stall):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client(platform="linux") as (ws, session):
+            session.cfg.max_seconds = 0.2
+            emit = session.emit
+            refused = asyncio.Event()
+            commands = []
+
+            async def send_report(kind, **data):
+                if kind == "computer.commands":
+                    commands.extend(data["cmds"])
+                if kind == "error" and data.get("code") == "task":
+                    refused.set()
+                    if stall:
+                        await asyncio.Event().wait()
+                await emit(kind, **data)
+
+            monkeypatch.setattr(session, "emit", send_report)
+            text = "1. scroll down\n2. again\n3. scroll up\nkeep going if one fails"
+            await send(ws, "input.text.append", text=text)
+            command = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, command, ok=False, error="rejected")
+            await asyncio.wait_for(refused.wait(), 2)
+            if not stall:
+                final = (await until(ws, "computer.commands"))["cmds"][0]
+                assert final["line"] == "scroll 64 48 0 -360"
+                await ack(ws, final)
+            await asyncio.wait_for(session.list_job, 2)
+            assert len(commands) == (1 if stall else 2)
+            states = [session.describe(t)["state"] for t in session.tasks.list()]
+            assert states == ["stopped", "stopped", "stopped" if stall else "done"]
+
+    asyncio.run(run())
