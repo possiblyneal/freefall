@@ -2062,6 +2062,26 @@ fn interactive_decisions_are_single_use_and_pending_input_cannot_act() {
 }
 
 #[test]
+fn background_resumes_capture_after_answer_without_waiting_for_a_drive_command() {
+    let (mut c, mut brain, h) = session(Mode::Background, false);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id":"bg","cmd_id":"one","summary":"Send","countdown_s":10}),
+    );
+    c.pump(T).unwrap();
+    assert!(!c.capture_once().unwrap());
+    h.press.set(1);
+    std::thread::sleep(Duration::from_secs(1));
+    c.answer_confirmation("bg", true).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], true);
+    assert!(c.capture_once().unwrap());
+}
+
+#[test]
 fn drive_approval_needs_the_same_focus_and_a_fresh_physical_decision() {
     let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
     c.enable_interactive_confirmations();
@@ -2069,6 +2089,7 @@ fn drive_approval_needs_the_same_focus_and_a_fresh_physical_decision() {
     assert!(c.capture_once().unwrap());
     while !brain.idle() {}
     for (id, focus, press, approved) in [
+        ("changed", "B", 1, false),
         ("lost", "B", 1, false),
         ("injected", "A", 1, false),
         ("ok", "A", 2, true),
@@ -2080,19 +2101,39 @@ fn drive_approval_needs_the_same_focus_and_a_fresh_physical_decision() {
         );
         c.pump(T).unwrap();
         assert!(brain.idle());
+        assert!(!c.capture_once().unwrap());
+        assert_eq!(c.pending_confirmation_id(), Some(id));
+        assert!(brain.idle());
         *h.focus.borrow_mut() = Some(focus.into());
+        if id == "changed" {
+            assert!(!c.capture_once().unwrap());
+            assert_eq!(c.pending_confirmation_id(), None);
+        }
         h.press.set(press);
         std::thread::sleep(Duration::from_secs(1));
         c.answer_confirmation(id, true).unwrap();
         assert_eq!(brain.expect("confirm.reply")["approved"], approved);
+        if focus == "B" {
+            *h.focus.borrow_mut() = Some("A".into());
+            let seq = if id == "changed" { 1 } else { 2 };
+            let stale = json!([{"cmd_id":format!("old-{id}"),"line":"click 15 15","mode":"drive","frame_seq":seq}]);
+            assert_eq!(command(&mut brain, &mut c, stale)[0]["ok"], false);
+            assert!(h.posted.borrow().is_empty());
+            assert!(c.capture_once().unwrap());
+            while !brain.idle() {}
+        }
     }
-    let item = json!([{"cmd_id":"ok","line":"click 15 15","mode":"drive","frame_seq":1,"confirmed":true}]);
+    // The controls shrink after Now. A capture tick can run before
+    // the brain sends the approved command.
+    assert!(!c.capture_once().unwrap());
+    assert!(brain.idle());
+    let item = json!([{"cmd_id":"ok","line":"click 15 15","mode":"drive","frame_seq":3,"confirmed":true}]);
     assert_eq!(command(&mut brain, &mut c, item.clone())[0]["ok"], true);
     let n = h.posted.borrow().len();
     assert!(n > 0);
     assert_eq!(command(&mut brain, &mut c, item)[0]["ok"], false);
     *h.focus.borrow_mut() = Some("B".into());
-    let stale = json!([{"cmd_id":"other","line":"click 15 15","mode":"drive","frame_seq":1}]);
+    let stale = json!([{"cmd_id":"other","line":"click 15 15","mode":"drive","frame_seq":3}]);
     assert_eq!(command(&mut brain, &mut c, stale)[0]["ok"], false);
     assert_eq!(h.posted.borrow().len(), n);
 }

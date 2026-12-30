@@ -87,18 +87,31 @@ event type and coordinates, button, scroll or key code with the client's
 request. Unknown or unexpected input interrupts Drive. KDE can multiplex
 remote sessions on one device. An identical simultaneous event cannot
 be attributed to a particular remote session. Any extra event interrupts.
-Approval needs a physical click on the controls and the same focused
-target. If verification fails, Freefall releases held input and refuses
-the operation. A failed release or ambiguous delivery ends the grant.
+Drive keeps checking focus while it withholds new frames until
+cancellation or delivery of the approved command. The original 60-second
+limit still applies. Approval needs a physical click on the controls and
+the same focused target. If verification fails, Freefall releases held
+input and refuses the operation. A failed release or ambiguous delivery ends the grant.
 Checks and portal delivery are separate calls, so there is still a race
 with a compositor change during delivery.
 
 ## Verification and sources
 
-The Rust session fixtures, private D-Bus tests and offscreen Qt tests cover
-these paths without using a real desktop. Actual KWin loading, shortcut
-registration, portal delivery, device classification, field coordinates
-and screen reader behavior still need isolated Plasma testing.
+Run the Rust session fixtures, private D-Bus tests and offscreen Qt tests
+first. Use only an isolated Plasma Wayland VM for the following checks.
+
+- **Consent** — cancel sharing, then start again and grant keyboard,
+  pointer and monitor access. Confirm that Private stops before the picker.
+- **Privacy** — compare a synthetic editor with the captured JPEG. Check
+  the ordinary field stays visible and password fields, the manager window
+  and the controls are masked. Check again after moving the window.
+- **Approval** — keep the editor focused while the controls resize. Check
+  the countdown, Cancel, Escape, a deliberate click on Now and a focus
+  change before approval.
+- **Takeover** — move the VM pointer during a held key and a held button.
+  Check releases in the editor. Exercise Stop, double Escape and the
+  shortcut reported by GlobalShortcuts. Cover just the right edge of the
+  controls with another keep-above window. Drive must refuse input.
 
 The design adapts upstream Freefall PRs
 [#2850](https://github.com/walidboulanouar/freefall/pull/2850) for window-bound
