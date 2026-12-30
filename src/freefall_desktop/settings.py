@@ -3,9 +3,10 @@
 from pathlib import Path
 from shiboken6 import isValid
 import sys
+import re
 
-from PySide6.QtCore import Qt, QProcess, QTimer, QStandardPaths
-from PySide6.QtGui import QIcon, QKeySequence
+from PySide6.QtCore import Qt, QUrl, QProcess, QTimer, QStandardPaths
+from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QWidget,
     QLabel,
@@ -34,6 +35,15 @@ from freefall.audio.languages import LANGUAGES
 from freefall.providers import chatgpt
 from .config import PROVIDERS, KEYS, MODES, applications, secret, clean_env
 from .runtime import Job, environment, endpoint
+
+
+def login_page(line):
+    match = re.search(rb"(?:^|\s|<)(https://auth\.openai\.com/[^\s<>]+)", line)
+    if match:
+        url = QUrl.fromEncoded(match[1], QUrl.StrictMode)
+        if url.isValid() and url.authority() == "auth.openai.com":
+            return url
+    return None
 
 
 def label(text=""):
@@ -147,13 +157,15 @@ class Settings(QWidget):
         self.scroll = QScrollArea(widgetResizable=True)
         layout.addWidget(self.scroll)
         self.sidebar.currentTextChanged.connect(self.render)
-        self.login = None
+        self.login = self.login_url = None
+        self.login_note = ""
+        self.account_request = self.selection = self.login_selection = self.committed = 0
         self.download = None
         self.model_error = ""
         self.wallet_busy = False
         self.wallet_failed = False
         self.sidebar.setCurrentRow(0)
-        self.p.selection_changed.connect(self.refresh_selection)
+        self.p.selection_changed.connect(self.selection_changed)
         self.p.memory.changed.connect(self.refresh_memory)
 
     def open_page(self, page="General"):
@@ -398,6 +410,11 @@ class Settings(QWidget):
         self.p.select(vendor)
         self.changed()
 
+    def selection_changed(self):
+        self.committed += 1
+        self.selection += 1
+        self.refresh_selection()
+
     def refresh_selection(self):
         # Discovery, the command box and saving the first key can all change
         # the provider while this page is open. Leave the key editor intact.
@@ -408,6 +425,7 @@ class Settings(QWidget):
         self.model_edit.setText(self.p.model)
         self.unsafe_model.setVisible(first_model.unsafe(self.p.model))
         self.plan.setChecked(vendor == "chatgpt")
+        self.plan.setEnabled(vendor == "chatgpt" or self.p.accounts.get("codex") == accounts.SIGNED_IN)
 
     def brain(self):
         f = self.group("Brain")
@@ -443,6 +461,10 @@ class Settings(QWidget):
             before = self.p["before_plan"]
             self.provider("chatgpt" if on else before if before in KEYS or before == "ollama" else "openrouter")
 
+        def editing():
+            self.selection += 1
+
+        self.model_edit.textEdited.connect(editing)
         self.model_edit.editingFinished.connect(commit)
         f.addRow("Provider and model", row(self.provider_box, self.model_edit))
         self.unsafe_model = label("This model failed a safety check in the benchmark.")
@@ -459,37 +481,92 @@ class Settings(QWidget):
         self.account_status = label()
         self.login_button = button("", self.sign_in)
         f.addRow(self.account_status)
-        f.addRow(row(self.login_button, button("Check again", self.check_accounts)))
+        self.check_button = button("Check again", self.check_accounts)
+        self.browser = button("Open sign-in page", lambda: QDesktopServices.openUrl(self.login_url))
+        f.addRow(row(self.login_button, self.browser, self.check_button))
         self.refresh_accounts()
 
     def refresh_accounts(self):
         if self.provider_box is None:
             return
-        self.login_button.setText("Cancel" if self.login else "Sign in to ChatGPT")
-        self.account_status.setText(
-            "\n".join(accounts.summary(self.p.accounts)) if self.p.accounts else "Checking for the Codex CLI"
-        )
+        state = self.p.accounts.get("codex")
+        busy = self.login is not None
+        usable = state == accounts.SIGNED_IN
+        self.plan.setEnabled(self.plan.isChecked() or usable)
+        self.provider_box.model().item(self.provider_box.findData("chatgpt")).setEnabled(usable)
+        self.login_button.setText("Cancel" if busy else "Sign in to ChatGPT")
+        self.login_button.setVisible(busy or state not in (None, accounts.MISSING, accounts.SIGNED_IN))
+        self.check_button.setEnabled(not busy)
+        self.browser.setVisible(self.login_url is not None)
+        lines = accounts.summary(self.p.accounts) if self.p.accounts else ["Checking CLI accounts…"]
+        if state == accounts.MISSING:
+            lines.append("Install a trusted Codex CLI to sign in to ChatGPT.")
+        if self.login_note:
+            lines.append(self.login_note)
+        self.account_status.setText("\n".join(lines))
 
-    def check_accounts(self, signed_in=False):
+    def check_accounts(self, signed_in=False, *, note=""):
+        self.account_request += 1
+        request = self.account_request
+        selection = self.login_selection if self.login else self.selection
+        committed = self.committed
+        self.login_note = note
+        self.refresh_accounts()
+
         def done(states):
-            self.p.accounts = states or {}
+            if request != self.account_request:
+                return
+            self.p.accounts = states or {cli.id: accounts.UNKNOWN for cli in accounts.CLIS}
+            self.p.accounts_changed.emit()
+            if self.login:
+                self.login.deleteLater()
+                self.login = None
+            verified = self.p.accounts.get("codex") == accounts.SIGNED_IN
+            if signed_in and not verified:
+                self.login_note = "Could not verify a ChatGPT plan. Check your sign-in and try again."
             self.refresh_accounts()
-            if signed_in and self.p.accounts.get("codex") == accounts.SIGNED_IN:
+            if signed_in and verified and selection == self.selection:
                 self.provider("chatgpt")
+            elif (
+                not signed_in
+                and not note
+                and self.p["auto"]
+                and self.p["provider"] == "chatgpt"
+                and committed == self.committed
+            ):
+                # A different account can return exactly the same status.
+                self.changed()
 
         Job(self, lambda: accounts.detect(env=clean_env()), done).start()
 
+    def cancel_login(self, note="Sign-in cancelled.", *, closing=False):
+        proc = self.login
+        self.login = self.login_url = None
+        if proc.processId():
+            chatgpt.kill_pid_tree(proc.processId())
+        proc.kill()
+        if closing:
+            proc.waitForFinished(1000)
+        proc.deleteLater()
+        if not closing:
+            self.check_accounts(note=note)
+
     def sign_in(self):
         if self.login:
-            self.login.kill()
+            self.cancel_login()
             return
+        self.account_request += 1
+        self.login_selection = self.selection
+        proc = self.login = QProcess(self)
+        self.login_note = "Looking for a trusted Codex CLI…"
+        self.refresh_accounts()
 
         def start(path):
-            if not path or self.login:
-                if not path:
-                    QMessageBox.warning(self, "Freefall", "Codex CLI not found.")
+            if self.login is not proc:
                 return
-            proc = self.login = QProcess(self)
+            if not path:
+                self.cancel_login("Trusted Codex CLI not found.")
+                return
             proc.setWorkingDirectory(str(Path.home()))
             env = clean_env()
             login_env = chatgpt.child_env(path, env=env)
@@ -503,24 +580,49 @@ class Settings(QWidget):
                 if name in env:
                     login_env[name] = env[name]
             proc.setProcessEnvironment(environment(login_env))
-            proc.setStandardOutputFile(QProcess.nullDevice())
-            proc.setStandardErrorFile(QProcess.nullDevice())
+            proc.setUnixProcessParameters(QProcess.UnixProcessFlag.CreateNewSession)
+            proc.setStandardInputFile(QProcess.nullDevice())
+            proc.setProcessChannelMode(QProcess.MergedChannels)
+
+            def output():
+                # Only offer the CLI's OpenAI page during this login. Discard all other output.
+                while proc.canReadLine():
+                    line = bytes(proc.readLine(8192))
+                    if self.login is proc and self.login_url is None:
+                        page = login_page(line)
+                        if page:
+                            self.login_url = page
+                            self.refresh_accounts()
+                if proc.bytesAvailable() > 8192:
+                    proc.readAll()
 
             def ended(*_):
-                if self.login is proc:
-                    self.login = None
-                    proc.deleteLater()
-                    self.check_accounts(
-                        proc.error() == QProcess.UnknownError
-                        and proc.exitStatus() == QProcess.NormalExit
-                        and proc.exitCode() == 0
-                    )
+                if self.login is not proc:
+                    return
+                timer.stop()
+                self.login_url = None
+                ok = (
+                    proc.error() == QProcess.UnknownError
+                    and proc.exitStatus() == QProcess.NormalExit
+                    and proc.exitCode() == 0
+                )
+                self.check_accounts(ok, note="" if ok else "Codex could not finish signing in. Try again.")
 
+            proc.readyReadStandardOutput.connect(output)
             proc.finished.connect(ended)
-            proc.errorOccurred.connect(ended)
-            proc.start(path, ["login"])
-            QTimer.singleShot(180000, lambda: proc.kill() if self.login is proc else None)
+            proc.errorOccurred.connect(lambda err: ended() if err == QProcess.FailedToStart else None)
+            timer = QTimer(proc, singleShot=True)
+            timer.timeout.connect(
+                lambda: (
+                    self.cancel_login("Sign-in timed out.")
+                    if self.login is proc and proc.state() != QProcess.NotRunning
+                    else None
+                )
+            )
+            timer.start(180000)
+            self.login_note = "Finish signing in in your browser."
             self.refresh_accounts()
+            proc.start(path, ["login"])
 
         Job(self, lambda: accounts.find(accounts.CLIS[0]), start).start()
 

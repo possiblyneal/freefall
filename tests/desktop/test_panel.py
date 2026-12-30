@@ -529,6 +529,21 @@ def test_resting_label_does_not_interrupt_guide_completion_or_error(panel):
     assert view.activity.buddy.status == "Error"
 
 
+def test_account_refresh_updates_the_command_box_offer(panel, monkeypatch):
+    from freefall_desktop import settings
+
+    view, _ = panel
+    dialog = settings.Settings(view.p, view.refresh, lambda: None)
+    monkeypatch.setattr(settings.Job, "start", lambda job: job.run())
+    states = {"codex": settings.accounts.SIGNED_IN}
+    monkeypatch.setattr(settings.accounts, "detect", lambda **kw: states.copy())
+    dialog.check_accounts()
+    assert view.other.isVisible() and view.offered == "chatgpt"
+    states["codex"] = settings.accounts.SIGNED_OUT
+    dialog.check_accounts()
+    assert not view.other.isVisible()
+
+
 def test_history_search_details_and_private_log(panel):
     view, _ = panel
     h = view.history
