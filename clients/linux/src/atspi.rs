@@ -33,7 +33,7 @@ pub fn role(name: &str) -> (&'static str, bool) {
         "check box" | "checkbox" | "switch" => ("checkbox", false),
         "radio button" | "radio" => ("radio", false),
         "combo box" => ("combobox", false),
-        "slider" | "spin button" => ("slider", false),
+        "slider" | "scroll bar" | "spin button" => ("slider", false),
         "label" | "static" | "paragraph" | "heading" | "caption" => ("text", false),
         "image" | "icon" => ("image", false),
         "frame" | "window" | "dialog" => ("window", false),
@@ -186,6 +186,9 @@ pub trait Source {
     /// with none of them is refused: action 0 could be anything.
     fn do_action(&mut self, obj: &ObjRef, preferred: &[&str]) -> Result<(), String>;
     fn grab_focus(&mut self, obj: &ObjRef) -> Result<(), String>;
+    fn adjust(&mut self, _obj: &ObjRef, _edit: freefall_client_core::backend::RangeEdit) -> Result<(), String> {
+        Err("bad_command: range editing unavailable".into())
+    }
     fn edit_field(
         &mut self,
         _obj: &ObjRef,
@@ -513,6 +516,10 @@ pub fn find<'a>(
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn scroll_bars_are_addressable_ranges() {
+        assert_eq!(super::role("scroll bar"), ("slider", false));
+    }
     use super::*;
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
