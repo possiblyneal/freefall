@@ -34,6 +34,7 @@ from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
     ELEMENT_REF_VERBS,
+    ELEMENT_VERBS,
     GUIDE_VERBS,
     MAX_ACT_LINES,
     MUTATING,
@@ -439,7 +440,8 @@ class WireSink(Executor):
                 await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
             await s.publish_tasks()
-        if s.local or (s.simulate_dry_run and self.item_mode() == "dry-run"):
+        simulate = s.simulate_dry_run and self.item_mode() == "dry-run"
+        if s.local or (simulate and cmd.verb not in ELEMENT_VERBS):
             s.sent_cmd_id = s.cmd_id  # runs here, in the brain: not withdrawn
             res = await super().execute(cmd, frame)
             if cmd.verb == "scroll" and res.error is None:
@@ -527,6 +529,10 @@ class WireSink(Executor):
             # Approval or a slow safety decision may have outlived the
             # selected desktop observation. No input has gone out yet.
             return ExecResult(cmd, error="stale_target")
+        if simulate:
+            # The generic dry-run backend has no table. The wire path above
+            # checked this numbered command against the shared controls.
+            return ExecResult(cmd, posted_t=s.clock.now())
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if reply is None:

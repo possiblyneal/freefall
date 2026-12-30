@@ -123,6 +123,7 @@ def test_disconnect_and_reconnect_invalidate_observations_and_task_ids(monkeypat
                 task = await bridge.call("run_task", text="hello")
                 assert task["mode"] == "dry-run"
                 await until(ws, "task.updated", state="active")
+                assert (await bridge.call("observe"))["observation"] is None
                 key = task["task_id"]
                 assert (await bridge.call("task_status", id=key))["state"] == "active"
                 assert (await bridge.call("stop"))["stopped"]
@@ -251,5 +252,36 @@ def test_unchanged_heartbeat_keeps_approval_and_other_actions_expire_observation
             await send(ws, "bad")
             await until(ws, "error")
             assert (await bridge.call("run_task", text="hello"))["mode"] == "dry-run"
+
+    asyncio.run(run())
+
+
+def test_desktop_insert_retires_the_previous_observation(monkeypatch):
+    async def run():
+        async with running(monkeypatch) as (bridge, url), desktop(url, mode="drive") as ws:
+            seen = await bridge.call("observe")
+            await send(ws, "answer.insert", text="fixture")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await until(ws, "computer.label.updated", label="Listening")
+            async with asyncio.timeout(3):
+                with pytest.raises(ValueError, match="stale"):
+                    await bridge.call("act", lines=["press tab"], observation=seen["observation"])
+
+    asyncio.run(run())
+
+
+def test_switched_dry_run_simulates_private_controls(monkeypatch):
+    async def run():
+        async with running(monkeypatch) as (bridge, url), desktop(url, mode="drive", target="Fixture") as ws:
+            await bridge.call("set_mode", mode="dry-run")
+            rows = [dict(n=1, role="button", title="Apply", x=1, y=2, w=20, h=10)]
+            await send(ws, "ax.elements", frame=[128, 96], frame_seq=17, table="a", elements=rows)
+            await send(ws, "bad")
+            await until(ws, "error")
+            seen = await bridge.call("observe")
+            assert "Apply" in str(seen["elements"])
+            async with asyncio.timeout(3):
+                result = await bridge.call("act", lines=["press #1"], observation=seen["observation"])
+                assert "simulated" in result[0] and "(ok)" in result[0]
 
     asyncio.run(run())

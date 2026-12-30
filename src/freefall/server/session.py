@@ -2982,6 +2982,7 @@ class Session:
         if self.turn_busy():
             yield False
             return
+        self.observation_generation += 1
         self.acting, self.acting_owner = True, owner
         try:
             yield True
@@ -3051,6 +3052,7 @@ class Session:
                     await self.emit("error", code="insert", message="Insert did not run")
                 await self.label("Listening")
 
+        self.observation_generation += 1
         self.job = asyncio.create_task(run())
         return self.job
 
@@ -3200,7 +3202,9 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
-                extra = {} if self.local else {"observation": self.observation(f)}
+                # Clients can watch a running task. Only an idle observation
+                # can authorize the next acting turn.
+                extra = {} if self.local else {"observation": None if self.turn_busy() else self.observation(f)}
                 if self.private_capture:
                     table = self.elements.for_frame(f.width, f.height)
                     extra["elements"] = table.lines() if table and table.frame_seq == f.seq else []
