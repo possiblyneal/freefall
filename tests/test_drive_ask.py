@@ -415,7 +415,11 @@ def test_a_drive_line_racing_the_consent_change_is_not_sent_and_ends_the_task():
 
     sink = WireSink.__new__(WireSink)
     sink.s = SimpleNamespace(
-        mode="background", local=False, validate_mode=no_drive, ring=SimpleNamespace(newest=lambda: None)
+        mode="background",
+        local=False,
+        simulate_dry_run=False,
+        validate_mode=no_drive,
+        ring=SimpleNamespace(newest=lambda: None),
     )
     sink.scripted, sink.drive_task = False, ("3", "d_0001")
     result = asyncio.run(sink.execute(parse_line("press cmd+space"), None))
