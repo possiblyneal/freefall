@@ -50,6 +50,7 @@ bus. A process name alone cannot establish identity.
 ## Sharing and interruption
 
 For Guide and Background, choose one full monitor in the KDE picker.
+If Plasma reuses a previous choice, see [Choosing a display](../DESKTOP.md#choosing-a-display).
 For Drive with several monitors, choose the display in Freefall before
 granting remote control. KDE grants desktop-wide control and provides
 one node per output. Freefall reads node metadata to identify the choice

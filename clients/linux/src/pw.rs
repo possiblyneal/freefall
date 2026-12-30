@@ -900,7 +900,6 @@ fn selected_output(
             let remote = RemoteNode { id: g.id, serial };
             for (i, grant) in grants.iter().enumerate() {
                 if !bound[i].get()
-                    && grant.node == remote.id
                     && let Ok(link @ Link::Serial(_)) = link_target(grant, &[remote])
                     && let Some(registry) = weak.upgrade()
                     && let Ok(node) = registry.bind::<pw::node::Node, _>(g)
@@ -1024,25 +1023,28 @@ mod tests {
     #[ignore = "needs an isolated PipeWire daemon with synthetic kwin-screencast-Virtual-0 and Virtual-1 sources"]
     fn named_output_on_private_remote() {
         let socket = std::path::PathBuf::from(std::env::var_os("PIPEWIRE_RUNTIME_DIR").unwrap()).join("pipewire-0");
-        let source = Stream {
-            node: std::env::var("FREEFALL_TEST_NODE").unwrap().parse().unwrap(),
-            ..Default::default()
-        };
-        let fd: std::os::fd::OwnedFd = std::os::unix::net::UnixStream::connect(socket).unwrap().into();
-        let (frames, selected) = PipeWireFrames::start(
-            fd.into(),
-            vec![
-                Stream {
-                    node: std::env::var("FREEFALL_TEST_OTHER_NODE").unwrap().parse().unwrap(),
-                    ..Default::default()
-                },
-                source.clone(),
-            ],
-            Some("Virtual-1"),
-        )
-        .unwrap();
-        assert_eq!(selected, source);
-        assert_eq!(frames.output, "Virtual-1");
+        let first = std::env::var("FREEFALL_TEST_OTHER_NODE").unwrap().parse().unwrap();
+        let second = std::env::var("FREEFALL_TEST_NODE").unwrap().parse().unwrap();
+        let serial = std::env::var("FREEFALL_TEST_SERIAL").unwrap().parse().unwrap();
+        // On v6 the grant's node ID may name a different local node.
+        // Absolute pointer input must still receive the original grant.
+        for (node, serial) in [(second, None), (first, Some(serial))] {
+            let source = Stream {
+                node,
+                serial,
+                ..Default::default()
+            };
+            let other = Stream {
+                node: if serial.is_some() { second } else { first },
+                serial: serial.map(|_| std::env::var("FREEFALL_TEST_OTHER_SERIAL").unwrap().parse().unwrap()),
+                ..Default::default()
+            };
+            let fd: std::os::fd::OwnedFd = std::os::unix::net::UnixStream::connect(&socket).unwrap().into();
+            let (frames, selected) =
+                PipeWireFrames::start(fd.into(), vec![other, source.clone()], Some("Virtual-1")).unwrap();
+            assert_eq!(selected, source);
+            assert_eq!(frames.output, "Virtual-1");
+        }
     }
     #[test]
     fn copies_fd_ranges_safely_without_closing_descriptor() {

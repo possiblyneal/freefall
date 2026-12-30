@@ -51,10 +51,15 @@ entry and icon. Turn off **Open Freefall at login** before uninstalling.
 ## Choosing a display
 
 Share one full monitor in the Plasma picker for Guide or Background.
+Plasma may reuse a saved choice without showing the picker. To choose
+again, quit Freefall, remove only the saved screen choice at
+`~/.freefall/portal-restore/screencast-monitor.token` and reconnect.
+
 For Drive on multiple monitors, select a connector in Freefall before
 approving KDE’s desktop-wide remote control request. Freefall uses one
 video stream and requires the focused window to fit within that display
-for input. Reconnect to switch displays or after changing the layout.
+for input. Reconnect to switch displays in Drive. After a layout change,
+reconnect in any mode to verify the new geometry.
 
 ## Companion
 
