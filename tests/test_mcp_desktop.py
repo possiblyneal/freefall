@@ -9,6 +9,7 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
+from brain_host import as_brain_host
 from freefall import mcp, server
 from freefall.config import Config
 from test_server import ack, frame, send, until
@@ -18,13 +19,13 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop")
 
 
 @asynccontextmanager
-async def desktop(url, seq=17, *, target=None, consent=True):
+async def desktop(url, seq=17, *, target=None, consent=True, mode="dry-run"):
     async with connect(url, proxy=None) as ws:
         await send(
             ws,
             "session.create",
-            mode="dry-run",
-            modes=["dry-run", "drive"],
+            mode=mode,
+            modes=["dry-run", "drive"] if mode == "drive" or not consent else ["dry-run"],
             platform="linux",
             drive_consent=consent,
             **({"target_app": target} if target else {}),
@@ -40,6 +41,7 @@ async def desktop(url, seq=17, *, target=None, consent=True):
 
 @asynccontextmanager
 async def running(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
     with socket_dir() as directory:
         path = Path(directory) / "control.sock"
         monkeypatch.setattr(mcp, "socket_path", lambda port: path if port == 8770 else pytest.fail("wrong session"))
@@ -56,7 +58,8 @@ async def running(monkeypatch):
 def test_actions_require_a_current_observation_and_approval(monkeypatch):
     async def run():
         async with running(monkeypatch) as (bridge, url):
-            async with desktop(url) as ws:
+            async with desktop(url, mode="drive") as ws:
+                await bridge.call("set_mode", mode="dry-run")
                 seen = await bridge.call("observe")
                 with pytest.raises(ValueError, match="Observe"):
                     await bridge.call("act", lines=["press tab"])
@@ -112,14 +115,14 @@ def test_disconnect_and_reconnect_invalidate_observations_and_task_ids(monkeypat
                 seen = await bridge.call("observe")
             with pytest.raises(ValueError, match="connected"):
                 await bridge.call("tasks")
-            async with desktop(url) as ws:
+            async with desktop(url, mode="drive") as ws:
+                await bridge.call("set_mode", mode="dry-run")
                 assert (await bridge.call("observe"))["seq"] == 17
                 with pytest.raises(ValueError, match="stale"):
                     await bridge.call("act", lines=["press tab"], observation=seen["observation"])
                 task = await bridge.call("run_task", text="hello")
                 assert task["mode"] == "dry-run"
                 await until(ws, "task.updated", state="active")
-                await until(ws, "computer.commands")
                 key = task["task_id"]
                 assert (await bridge.call("task_status", id=key))["state"] == "active"
                 assert (await bridge.call("stop"))["stopped"]
@@ -205,7 +208,7 @@ def test_app_only_requires_a_shared_frame_and_consent(monkeypatch):
 
 def test_new_frame_during_approval_withdraws_the_old_action(monkeypatch):
     async def run():
-        async with running(monkeypatch) as (bridge, url), desktop(url) as ws:
+        async with running(monkeypatch) as (bridge, url), desktop(url, mode="drive") as ws:
             await bridge.call("set_mode", mode="drive")
             snapshot = (await bridge.call("observe"))["observation"]
             pending = asyncio.create_task(bridge.call("act", lines=["press shift+delete"], observation=snapshot))
@@ -214,5 +217,39 @@ def test_new_frame_during_approval_withdraws_the_old_action(monkeypatch):
             await send(ws, "confirm.reply", confirm_id=question["confirm_id"], approved=True)
             async with asyncio.timeout(3):
                 assert "stale" in (await pending)[0]
+
+    asyncio.run(run())
+
+
+def test_unchanged_heartbeat_keeps_approval_and_other_actions_expire_observations(monkeypatch):
+    async def run():
+        async with running(monkeypatch) as (bridge, url), desktop(url, mode="drive") as ws:
+            snapshot = (await bridge.call("observe"))["observation"]
+            pending = asyncio.create_task(bridge.call("act", lines=["press shift+delete"], observation=snapshot))
+            question = await until(ws, "confirm.request")
+            await ws.send(frame(18))
+            await send(ws, "media.frame.meta", seq=18, display=7)
+            await send(ws, "confirm.reply", confirm_id=question["confirm_id"], approved=True)
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await pending
+            snapshot = (await bridge.call("observe"))["observation"]
+            monkeypatch.setenv("FREEFALL_PORT", "8770")
+            legacy = asyncio.create_task(mcp.Bridge().call("act", lines=["press tab"]))
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await legacy
+            with pytest.raises(ValueError, match="stale"):
+                await bridge.call("act", lines=["press down"], observation=snapshot)
+            await bridge.call("set_mode", mode="dry-run")
+            seen = await bridge.call("observe")
+            async with asyncio.timeout(3):
+                assert (
+                    "simulated" in (await bridge.call("act", lines=["press tab"], observation=seen["observation"]))[0]
+                )
+            await bridge.call("stop")
+            await ws.send(frame(19))
+            await send(ws, "media.frame.meta", seq=19, display=7)
+            await send(ws, "bad")
+            await until(ws, "error")
+            assert (await bridge.call("run_task", text="hello"))["mode"] == "dry-run"
 
     asyncio.run(run())

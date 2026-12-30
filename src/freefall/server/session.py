@@ -463,6 +463,8 @@ class Session:
         self.cfg = cfg
         self.task_modes: dict[int, str] = {}
         self.observation_generation = 0
+        self.observed_state = None
+        self.simulate_dry_run = False
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
@@ -776,6 +778,9 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        # Rust advertises dry-run alongside its configured mode, but a
+        # live input backend rejects commands that do not match its mode.
+        self.simulate_dry_run = platform == "linux" and self.mode != "dry-run"
         if data.get("app_notes") is False:
             self.app_notes = False
         # The Windows Start menu checks this connection before prompting, and
@@ -3054,6 +3059,7 @@ class Session:
         shutdown, Session.close); None waits until they end. A timeout alone
         could not bound it: a cancelled gather still waits for its jobs.
         `reason`: why the task stopped, for its stop record."""
+        self.observation_generation += 1
         self.stopping = True
         try:
             cancelled = []
@@ -3147,9 +3153,22 @@ class Session:
             )
 
     def observation(self, frame):
-        # Scope direct actions to this connection, mode and frame, including
-        # the table from which an agent chose a numbered control.
-        return f"{self.id}:{self.observation_generation}:{self.mode}:{frame.seq}:{frame.t}:{self.elements.received}"
+        # Linux keeps sending frames while an approval is open. Identical
+        # heartbeats (including ax.elements unchanged) keep their token.
+        mapping = tuple(frame.meta.get(k) for k in ("meta_received", "display", "region", "scale", "windows"))
+        table = self.elements.latest
+        state = (
+            self.mode,
+            self.observation_generation,
+            self.ring.changes,
+            self._frame_generation,
+            mapping,
+            table.t if table is not None else None,
+        )
+        if self.observed_state != state:
+            self.observed_state = state
+            self.observation_token = uuid.uuid4().hex
+        return self.observation_token
 
     async def call(self, op, **args):
         if self.local and op == "run_task":
@@ -3214,7 +3233,12 @@ class Session:
                 return dict(stopped=True)
             case "run_task":
                 if args.pop("require_app", False):
-                    if self.frame_hold() or not self.ring.newest() or self.fresh_after is not None:
+                    newest = self.ring.newest()
+                    if (
+                        self.frame_hold()
+                        or newest is None
+                        or (self.fresh_after is not None and newest.t <= self.fresh_after)
+                    ):
                         raise ValueError("Waiting for the app to share a fresh frame")
                 args.pop("user", None)
                 # The caller names where frames go only within what the user
@@ -3236,22 +3260,24 @@ class Session:
                 async def act():
                     await self.fresh()
                     expected = args.get("observation")
-                    if expected is None:
-                        return await self.brain().raw(args["lines"])
                     frame = self.ring.newest()
 
                     def current():
-                        return frame is not None and frame is self.ring.newest() and expected == self.observation(frame)
+                        newest = self.ring.newest()
+                        return newest is not None and expected == self.observation(newest)
 
                     def validate(table):
                         if not current():
                             raise ValueError("stale observation, observe again")
-                        if table and table.frame_seq != frame.seq:
+                        if table is not None and table.frame_seq != self.ring.newest().seq:
                             raise ValueError("stale element table, observe again")
 
-                    validate(None)
+                    if expected is not None:
+                        validate(None)
                     try:
                         brain = self.brain()
+                        if expected is None:
+                            return await brain.raw(args["lines"])
                         brain.executor.observation_current = current
                         result = await brain.raw(args["lines"], frame=frame, check=validate)
                         if self.mode == "dry-run":

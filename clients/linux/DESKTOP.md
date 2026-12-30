@@ -52,9 +52,12 @@ entry and icon. Turn off **Open Freefall at login** before uninstalling.
 
 Start sharing and check the recipients in Freefall. When the desktop
 verifies its brain, the ready message shows the MCP brain port. For
-example, configure your local MCP client to run
-`freefall mcp --brain-port 8765` over stdio if the displayed port is
-8765. The port can change after a restart. Use `--require-app` to
+the desktop installer, configure the MCP client with the absolute path
+to `$XDG_DATA_HOME/freefall/desktop/bin/freefall` as the executable.
+The default location is `~/.local/share/freefall/desktop/bin/freefall`.
+Expand the home directory in clients that do not run a shell. For a
+displayed port of 8765, use the stdio arguments `mcp --brain-port 8765`.
+The port can change after a restart. Use `--require-app` to
 require the app at `FREEFALL_PORT` (default 8765). Both options refuse
 offline capture if the app disconnects. Plain `freefall mcp` can still
 use its own local session.

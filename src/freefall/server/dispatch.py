@@ -439,7 +439,7 @@ class WireSink(Executor):
                 await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
             await s.publish_tasks()
-        if s.local:
+        if s.local or (s.simulate_dry_run and self.item_mode() == "dry-run"):
             s.sent_cmd_id = s.cmd_id  # runs here, in the brain: not withdrawn
             res = await super().execute(cmd, frame)
             if cmd.verb == "scroll" and res.error is None:
