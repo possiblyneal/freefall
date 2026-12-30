@@ -735,7 +735,10 @@ mod privacy_tests {
             .at("/field", node(None, (1 << state::SHOWING) | (1 << state::FOCUSED), 40))
             .unwrap();
         server.at("/field", BoxAt(11, 227, 468, 22)).unwrap();
-        let mut source = DbusSource { conn: bus.connect() };
+        let mut source = DbusSource {
+            conn: bus.connect(),
+            coordinates: COORD_WINDOW,
+        };
         let pid = std::process::id();
         let frame = [765., 110., 492., 289.];
         let client = [766., 138., 490., 260.];
