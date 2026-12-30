@@ -464,3 +464,22 @@ def test_manage_app_notes_with_cli(prefs, monkeypatch):
         assert bool(store.all()) == (answer == QMessageBox.No)
     settings.close()
     app.processEvents()
+
+
+@pytest.mark.parametrize("typed", ["Kate", "kat"])
+def test_notes_tab_keeps_exact_executable(prefs, typed):
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import Qt
+
+    app = QApplication.instance() or QApplication([])
+    settings = Settings(prefs, lambda: None, lambda: None)
+    settings.open_page("App Notes")
+    app.processEvents()
+    editor = settings.notes
+    editor.app.setFocus()
+    QTest.keyClicks(editor.app, typed)
+    QTest.keyClick(editor.app, Qt.Key_Tab)
+    QTest.keyClicks(editor.line, "Keep tabs")
+    editor.add.click()
+    assert editor.store.all() == {typed: ["Keep tabs"]}
+    settings.close()

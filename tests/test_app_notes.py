@@ -640,6 +640,9 @@ def test_linux_notes_follow_only_recent_verified_app(tmp_path, store, monkeypatc
         s.state_t -= 10
         assert b.planner_notes() is None
         s.state_t = time.monotonic()
+        s.focus_moved_t = s.state_t - 0.1
+        assert b.planner_notes() is None
+        s.focus_moved_t = 0
         s.target_app = "mail"
         s.capture_mode = "app"
         assert b.planner_notes() is None
@@ -656,3 +659,32 @@ def test_note_edit_cannot_overwrite_a_cli_change(store):
         store.edit("kate", "First", "Stale")
     store.edit("kate", "Second", None)
     assert store.all() == {"kate": ["Changed"]}
+
+
+def test_notes_reach_only_the_current_linux_app(tmp_path, monkeypatch):
+    from brain_host import as_brain_host
+
+    from test_server import ack, client, send, until
+    from freefall.providers.fake import FakeProvider
+
+    as_brain_host(monkeypatch, "linux")
+    planner = FakeProvider(script='done "ok"\n')
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+    store = AppNotes.in_data_dir(tmp_path)
+    store.add("kate", "Keep one editor window")
+    store.add("mail", "Keep subjects short")
+
+    async def run():
+        async with client(platform="linux") as (ws, s):
+            s.cfg.data_dir = str(tmp_path)
+            for app in ("kate", None, "mail"):
+                report = dict(frontmost_app=app, frontmost_bundle=app) if app else dict(frontmost_bundle="kate")
+                await send(ws, "client.state", held=[], **report)
+                await send(ws, "input.text.append", text="summarize this page for me")
+                await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+                await until(ws, "task.updated", state="done")
+                text = planner.calls[-1]["messages"][1].content
+                assert ("Keep one editor window" in text) == (app == "kate")
+                assert ("Keep subjects short" in text) == (app == "mail")
+
+    asyncio.run(run())

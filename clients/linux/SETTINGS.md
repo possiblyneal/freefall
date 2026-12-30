@@ -69,12 +69,16 @@ line. Select a row to edit or remove it. **Remove all** asks before
 deleting every note, including notes added by the CLI. **Refresh**
 reloads changes made with `freefall notes`.
 
-The desktop uses the brain’s configured `app-notes.json` and its locked,
-atomic writer. The planner checks the current app on each turn. Linux
-requires a recent matching executable report during whole-screen sharing.
-Missing reports, holds and Private mode omit notes. Older clients without
-verified app reports send no notes. Treat the executable name as a context
-hint. It grants no input permission.
+Settings uses the local configuration’s `app-notes.json` and the CLI’s
+locked, atomic writer. A separately started brain can use a different
+store. Edits and **Remove all** affect only the local file.
+
+The planner checks the current app on each turn. Applying notes on KDE
+requires a Linux client that reports the verified active executable
+during whole-screen sharing. Until that support lands, you can manage
+notes here but the planner omits them. A missing or stale report, a
+capture hold or Private mode also suppresses notes. The executable name
+grants no input permission.
 
 The single-suffix regression adapts
 [PR 1987](https://github.com/walidboulanouar/freefall/pull/1987).

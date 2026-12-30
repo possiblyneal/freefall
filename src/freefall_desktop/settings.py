@@ -710,6 +710,7 @@ class NotesEditor(QWidget):
         self.app = QComboBox(editable=True)
         self.app.setAccessibleName("Exact executable name")
         self.app.setInsertPolicy(QComboBox.NoInsert)
+        self.app.setCompleter(None)  # Tab must preserve case and exact names.
         self.app.lineEdit().setPlaceholderText("Executable name, for example kate")
         layout.addWidget(self.app)
         self.line = QLineEdit(placeholderText="One instruction")

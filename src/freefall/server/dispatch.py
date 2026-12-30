@@ -1376,7 +1376,7 @@ class SessionBrain(Brain):
             or name != s.state.get("frontmost_app")
             or "/" in name
             or time.monotonic() - s.state_t > 2
-            or s.state_t <= s.focus_moved_t
+            or s.state_t < s.focus_moved_t + FOCUS_REPORT_LAG_S
         ):
             return None
         match = self.app_notes.for_app(name)
