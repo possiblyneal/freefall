@@ -644,6 +644,7 @@ RECOVERY_HINTS = {
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
     "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
     "in an app that is already open.",
+    "private_link_unverified": "Private links need a single compatible handler verified for the shared process. No link was sent.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     # Mac, Background mode: a click in a Chrome or Electron page that found

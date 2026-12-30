@@ -1131,7 +1131,7 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
         }
 
         fn opener(&self) -> Option<freefall_client_core::backend::Opener> {
-            Some(|name, mode, activate, target, _, check| {
+            Some(|name, mode, activate, target, _, _, check| {
                 check()?;
                 assert_eq!(name, "Kate");
                 assert_eq!(mode, Mode::Background);

@@ -13,6 +13,7 @@ pub fn open(
     activate: bool,
     target: Option<TargetBinding>,
     previous: &mut Option<String>,
+    foreground: &dyn Fn() -> Option<TargetBinding>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<&'static str, String> {
     if mode == Mode::Guide || name.contains('\0') {
@@ -40,12 +41,35 @@ pub fn open(
         .spawn()
         .map_err(|_| "open_failed")?;
     drop(command);
-    let request = format!("{}\0{}", name, previous.as_deref().unwrap_or_default());
+    let mut request = format!("{}\0{}", name, previous.as_deref().unwrap_or_default());
+    let front = if target.is_none()
+        && mode != Mode::DryRun
+        && name
+            .trim()
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        foreground()
+    } else {
+        None
+    };
+    if let Some(process) = front {
+        request.push_str(&format!("\0{}\0{}", process.pid, process.start_time));
+    }
     // Close stdin before waiting. EOF terminates the private request.
     let written = child.stdin.take().unwrap().write_all(request.as_bytes());
-    let result = written
-        .map_err(|_| String::from("open_failed"))
-        .and_then(|_| wait_for_open(&mut child, &mut pipe, check, Duration::from_secs(5)));
+    let result = written.map_err(|_| String::from("open_failed")).and_then(|_| {
+        wait_for_open(
+            &mut child,
+            &mut pipe,
+            &|using_front| {
+                let current = !using_front || (front.is_some() && foreground() == front);
+                check()?;
+                Ok(current)
+            },
+            Duration::from_secs(5),
+        )
+    });
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -69,6 +93,7 @@ pub fn open(
         Some(21) => Err("open_invalid_url".into()),
         Some(22) => Err("off_target_app".into()),
         Some(23) => Err("open_not_found".into()),
+        Some(24) => Err("private_link_unverified: no unique supported link handler for the shared process".into()),
         _ => Err("open_failed".into()),
     }
 }
@@ -78,7 +103,7 @@ pub fn open(
 fn wait_for_open(
     child: &mut Child,
     pipe: &mut UnixStream,
-    check: &dyn Fn() -> Result<(), String>,
+    check: &dyn Fn(bool) -> Result<bool, String>,
     timeout: Duration,
 ) -> Result<ExitStatus, String> {
     let end = Instant::now() + timeout;
@@ -94,12 +119,14 @@ fn wait_for_open(
         if !sent {
             let mut byte = [0];
             match pipe.read(&mut byte) {
-                Ok(1) if byte[0] == b'?' => {
-                    check()?;
+                Ok(1) if matches!(byte[0], b'?' | b'!') => {
+                    // A changed foreground permits only the ordinary desktop default.
+                    let current = check(byte[0] == b'!')?;
                     if Instant::now() >= end {
                         break;
                     }
-                    pipe.write_all(b"+").map_err(|_| "open_failed")?;
+                    pipe.write_all(if current { b"+" } else { b"0" })
+                        .map_err(|_| "open_failed")?;
                     sent = true;
                 }
                 Ok(0) => {}
@@ -127,7 +154,7 @@ mod tests {
             let err = wait_for_open(
                 &mut child,
                 &mut pipe,
-                &|| Err("stopped".into()),
+                &|_| Err("stopped".into()),
                 Duration::from_millis(60),
             )
             .unwrap_err();
@@ -143,7 +170,7 @@ mod tests {
     fn guide_and_invalid_destinations_never_launch() {
         let mut previous = None;
         assert_eq!(
-            open("home", Mode::Guide, false, None, &mut previous, &|| Ok(())).unwrap_err(),
+            open("home", Mode::Guide, false, None, &mut previous, &|| None, &|| Ok(())).unwrap_err(),
             "bad_command"
         );
         if !Command::new("/usr/bin/python3")
@@ -160,20 +187,36 @@ mod tests {
                 false,
                 None,
                 &mut previous,
+                &|| None,
                 &|| Ok(())
             )
             .unwrap_err(),
             "open_scheme_refused"
         );
         assert_eq!(
-            open("https://example.org", Mode::DryRun, false, None, &mut previous, &|| Ok(
-                ()
-            ))
+            open(
+                "https://example.org",
+                Mode::DryRun,
+                false,
+                None,
+                &mut previous,
+                &|| None,
+                &|| Ok(())
+            )
             .unwrap(),
             "url"
         );
         assert_eq!(
-            open("/etc/passwd", Mode::DryRun, false, None, &mut previous, &|| Ok(())).unwrap_err(),
+            open(
+                "/etc/passwd",
+                Mode::DryRun,
+                false,
+                None,
+                &mut previous,
+                &|| None,
+                &|| Ok(())
+            )
+            .unwrap_err(),
             "open_not_found"
         );
     }

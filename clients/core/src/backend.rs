@@ -27,6 +27,11 @@ pub struct DesktopContext {
     pub hit: Option<(String, [f64; 4])>,
 }
 pub trait Capture {
+    /// Optional compositor evidence for routing ordinary web links locally.
+    fn foreground_process(&self) -> Option<TargetBinding> {
+        None
+    }
+
     /// Local comparison only. Re-read before insertion, including after returning from the panel.
     fn editable_focus_identity(&mut self) -> Result<Option<String>, String> {
         Ok(None)
@@ -166,6 +171,7 @@ pub type Opener = fn(
     bool,
     Option<TargetBinding>,
     &mut Option<String>,
+    &dyn Fn() -> Option<TargetBinding>,
     &dyn Fn() -> Result<(), String>,
 ) -> Result<&'static str, String>;
 

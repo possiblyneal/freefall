@@ -1699,9 +1699,15 @@ impl<T: Transport> Client<T> {
                     return Err("target_not_shown".into());
                 }
             }
-            let kind = open(name, self.cfg.mode, activate, binding, &mut self.opened_app, &|| {
-                self.b.input.check_open(self.cfg.mode)
-            })?;
+            let kind = open(
+                name,
+                self.cfg.mode,
+                activate,
+                binding,
+                &mut self.opened_app,
+                &|| self.b.capture.foreground_process(),
+                &|| self.b.input.check_open(self.cfg.mode),
+            )?;
             let via = if self.cfg.mode == Mode::DryRun {
                 "dry-run"
             } else {
