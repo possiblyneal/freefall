@@ -2536,8 +2536,9 @@ class Session:
         not_front = None  # why an opened app is not shown in front
         try:
             self._log_task_start(t.id, instant=intent.kind)
-            async with asyncio.timeout(self.cfg.max_seconds):
-                try:
+            deadline = asyncio.get_running_loop().time() + self.cfg.max_seconds
+            try:
+                async with asyncio.timeout_at(deadline):
                     linux = resolve_platform(self.platform) == "linux"
                     if linux and self.mode == "background" and intent.kind in ("scroll", "repeat", "press", "click"):
                         raise instant.InstantError(
@@ -2559,13 +2560,15 @@ class Session:
                         raise instant.InstantError('Linux Background needs a listed text field. Use type #N "text".')
                     point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
                     lines = instant.plan(intent, frame.width, frame.height, point)
-                except Exception:
-                    # A planning failure can be the first update the CLI sees.
-                    # Show queued siblings before reporting a terminal task.
-                    if self.list is not None:
+            except Exception:
+                # Even if planning exhausted the deadline, show queued siblings
+                # before the first terminal update. Bound delivery separately.
+                if self.list is not None:
+                    async with asyncio.timeout(self.cfg.max_seconds):
                         await self.publish_tasks()
                         announced = True
-                    raise
+                raise
+            async with asyncio.timeout_at(deadline):
                 # Keep the planned frame across publication so raw can reject
                 # a crop that moved while the client received the update.
                 await self.publish_tasks()

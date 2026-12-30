@@ -1009,11 +1009,21 @@ def test_local_list_repeats_the_preceding_scroll(monkeypatch, followup):
     assert net.calls == []
 
 
-def test_failed_first_preview_announces_the_queue_before_stopping(monkeypatch):
+@pytest.mark.parametrize("planning_timeout", [False, True])
+def test_failed_first_preview_announces_the_queue_before_stopping(monkeypatch, planning_timeout):
     as_brain_host(monkeypatch, "linux")
 
     async def run():
         async with client(platform="linux") as (ws, session):
+            if planning_timeout:
+                session.cfg.max_seconds = 0.2
+                fresh = session.fresh
+
+                async def wait_for_screen(**kwargs):
+                    monkeypatch.setattr(session, "fresh", fresh)
+                    await asyncio.Event().wait()
+
+                monkeypatch.setattr(session, "fresh", wait_for_screen)
             # A click without a pointer fails during planning, before any command.
             await send(ws, "input.text.append", text="1. click\n2. scroll up\nkeep going if one fails")
             for title, state in [("click", "active"), ("scroll up", "queued"), ("click", "stopped")]:
