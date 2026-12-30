@@ -2717,7 +2717,7 @@ class Brain:
         # name: Space and Return there ask until a line moves focus away.
         self._secure_focus = False
         self._mutation_verified = False
-        self._verified_edits: set[tuple[str | None, str]] = set()
+        self._verified_edits: set[tuple] = set()
         self._mutation_secure = False  # the last line that ran went to a password field
         self._releasing = False  # letting go of a held mouse button as a run ends: the stop checks let it through
         self._moving_back = False  # the let-go move back is out and has not finished
@@ -3703,9 +3703,17 @@ class Brain:
             # Denied and skipped lines too: the task still meant to do them.
             self.acted.append((cmd, ExecResult(cmd, error="not run")))
 
+    @staticmethod
+    def _edit_key(cmd: Command) -> tuple:
+        # A sibling update can replace the table and renumber this field.
+        # Its value may reflect our own edit or a capped prefix of it.
+        el = cmd.args.get("element")
+        if el:
+            return _el_key(el), el.get("id"), el.get("title"), cmd.args["text"]
+        return cmd.args.get("table"), cmd.raw
+
     def _already_edited(self, cmd: Command) -> bool:
-        # A new command id (or a new planning turn) is not a new observation.
-        return cmd.verb == "el_type" and (cmd.args.get("table"), cmd.raw) in self._verified_edits
+        return cmd.verb == "el_type" and self._edit_key(cmd) in self._verified_edits
 
     def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
         self._not_run(cmd)
@@ -3722,7 +3730,7 @@ class Brain:
                 if self._already_edited(cmd):
                     self.confirmed.append("type (skipped, already verified)")
                     self.feedback.append(
-                        "The field edit already succeeded. The control list has not changed. "
+                        "This text was already written to that field. "
                         "The rest of the turn was skipped. Check the result or ask the user before continuing."
                     )
                     self._log("verified_edit_skipped", el=cmd.args.get("el"))
@@ -7750,7 +7758,7 @@ class Brain:
                     and not res.unconfirmed
                 )
                 if self._mutation_verified:
-                    self._verified_edits.add((cmd.args.get("table"), cmd.raw))
+                    self._verified_edits.add(self._edit_key(cmd))
                 # A password field is masked, so never judge it by its pixels.
                 self._mutation_secure = secure_before or (
                     isinstance(res.observed, dict) and res.observed.get("focus_secure") == "true"

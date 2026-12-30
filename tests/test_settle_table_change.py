@@ -90,6 +90,13 @@ def run(
                 brain.elements.put(updated)
             elif new_table == "elsewhere":
                 brain.elements.put(table(label, elsewhere, table="t2", seq=after, size=SIZE))
+            elif new_table in ("renumbered", "updated", "another"):
+                field = dict(label, n=6)
+                if new_table == "updated":
+                    field.update(value="oldresult")
+                if new_table == "another":
+                    field.update(x=900)
+                brain.elements.put(table(field, elsewhere, table="t2", seq=after, size=SIZE))
             elif new_table == "stale":
                 brain.elements.put(table(changed, other, table="t2", seq=seq, size=SIZE))
             elif new_table == "unchanged":
@@ -201,3 +208,11 @@ def test_verified_linux_edit_is_not_dispatched_twice_on_the_same_observation(mon
         writes = []
         run(linux=True, verified=True, new_table="unchanged", writes=writes, follow_up=line)
         assert writes == (["result"] if text == "result" else ["result", "other"])
+
+
+def test_verified_linux_edit_survives_unrelated_refresh_and_field_renumbering(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+    for update, number in (("elsewhere", 4), ("renumbered", 6), ("updated", 6), ("another", 6)):
+        writes = []
+        run(linux=True, verified=True, new_table=update, writes=writes, follow_up=f'type #{number} "result"')
+        assert writes == (["result", "result"] if update == "another" else ["result"]), update
