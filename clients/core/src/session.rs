@@ -1186,17 +1186,18 @@ impl<T: Transport> Client<T> {
             }
             let result = self.execute(&c);
             if !result.ok && self.interactive && self.cfg.mode == Mode::Drive {
-                // Dispatch or a per-event guard may see lost focus first.
-                // Never let another queued action reuse that frame.
-                // A delayed command from before Stop has no mapping left
-                // to invalidate. Preserve the new session's fresh frame.
-                if c.frame_seq
+                // secure_field posts nothing and asks the brain to retry
+                // the same frame with a new, approved command. A command
+                // from before Stop has no mapping left to invalidate.
+                let unmapped = c
+                    .frame_seq
                     .or(c.seq)
-                    .is_some_and(|n| !self.frame_focus.iter().any(|(s, _)| *s == n))
-                {
+                    .is_some_and(|n| !self.frame_focus.iter().any(|(s, _)| *s == n));
+                if unmapped || result.error.as_deref() == Some(privacy::SECURE_FIELD) {
                     self.release_input();
                     self.approved = None;
                 } else {
+                    // Dispatch or a per-event guard may see lost focus first.
                     self.invalidate_input_target();
                 }
             }

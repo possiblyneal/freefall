@@ -2154,6 +2154,38 @@ fn drive_approval_needs_the_same_focus_and_a_fresh_physical_decision() {
 }
 
 #[test]
+fn secure_field_retry_needs_a_new_approval_on_the_original_drive_frame() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let typing = |id, confirmed| json!([{"cmd_id":id,"line":r#"type "sample""#,"mode":"drive","frame_seq":1,"confirmed":confirmed}]);
+    assert_eq!(
+        command(&mut brain, &mut c, typing("first", false))[0]["error"],
+        "secure_field"
+    );
+    assert!(h.posted.borrow().is_empty());
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id":"ask","cmd_id":"retry","summary":"Type","countdown_s":10}),
+    );
+    c.pump(T).unwrap();
+    h.press.set(1);
+    std::thread::sleep(Duration::from_secs(1));
+    c.answer_confirmation("ask", true).unwrap();
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert_eq!(brain.expect("confirm.reply")["approved"], true);
+    assert_eq!(command(&mut brain, &mut c, typing("retry", true))[0]["ok"], true);
+    let count = h.posted.borrow().len();
+    assert!(count > 0);
+    assert_eq!(command(&mut brain, &mut c, typing("unapproved", true))[0]["ok"], false);
+    assert_eq!(h.posted.borrow().len(), count);
+}
+
+#[test]
 fn focus_loss_at_drive_delivery_invalidates_the_frame_even_after_focus_returns() {
     let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
     c.enable_interactive_confirmations();
