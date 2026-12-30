@@ -2537,31 +2537,39 @@ class Session:
         try:
             self._log_task_start(t.id, instant=intent.kind)
             async with asyncio.timeout(self.cfg.max_seconds):
-                # Announce queued siblings before even a planning failure can
-                # make the first update terminal and end the CLI session.
+                try:
+                    linux = resolve_platform(self.platform) == "linux"
+                    if linux and self.mode == "background" and intent.kind in ("scroll", "repeat", "press", "click"):
+                        raise instant.InstantError(
+                            "Linux Background can only use listed controls. Name a button to press, "
+                            "or perform this step manually. Drive requires a client with a consent flow."
+                        )
+                    await self.fresh(allow_held=True)
+                    linux_type = intent.kind == "type" and linux
+                    b = self.brain(decider=decider, model=NoModel(), offline=linux_type)
+                    # Frames held by the app: the newest is from before the hold.
+                    if (why := await b._wait_frames()) is not None:
+                        raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
+                    frame = self.ring.newest() or await self.ring.wait_first()
+                    if frame is None:
+                        raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
+                    if linux_type and self.mode == "background" and intent.element is None:
+                        # A focus hint is for the planner. It cannot identify the
+                        # destination of a background write on its own.
+                        raise instant.InstantError('Linux Background needs a listed text field. Use type #N "text".')
+                    point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
+                    lines = instant.plan(intent, frame.width, frame.height, point)
+                except Exception:
+                    # A planning failure can be the first update the CLI sees.
+                    # Show queued siblings before reporting a terminal task.
+                    if self.list is not None:
+                        await self.publish_tasks()
+                        announced = True
+                    raise
+                # Keep the planned frame across publication so raw can reject
+                # a crop that moved while the client received the update.
                 await self.publish_tasks()
                 announced = True
-                linux = resolve_platform(self.platform) == "linux"
-                if linux and self.mode == "background" and intent.kind in ("scroll", "repeat", "press", "click"):
-                    raise instant.InstantError(
-                        "Linux Background can only use listed controls. Name a button to press, "
-                        "or perform this step manually. Drive requires a client with a consent flow."
-                    )
-                await self.fresh(allow_held=True)
-                linux_type = intent.kind == "type" and linux
-                b = self.brain(decider=decider, model=NoModel(), offline=linux_type)
-                # Frames held by the app: the newest is from before the hold.
-                if (why := await b._wait_frames()) is not None:
-                    raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
-                frame = self.ring.newest() or await self.ring.wait_first()
-                if frame is None:
-                    raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                if linux_type and self.mode == "background" and intent.element is None:
-                    # A focus hint is for the planner. It cannot identify the
-                    # destination of a background write on its own.
-                    raise instant.InstantError('Linux Background needs a listed text field. Use type #N "text".')
-                point = await self.pointer_px(frame) if intent.kind in ("click", "scroll", "repeat") else None
-                lines = instant.plan(intent, frame.width, frame.height, point)
                 opens_app = intent.kind == "open" and self.plain_name(intent) and not b.cfg.dry_run
                 # Background: the whole task is opening the app, so its one
                 # line brings it forward (`activate`, docs/PROTOCOL.md).
