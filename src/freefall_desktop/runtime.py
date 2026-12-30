@@ -85,6 +85,9 @@ class Runtime(QObject):
     def __init__(self, parent, prefs, client=None):
         super().__init__(parent)
         self.prefs = prefs
+        from .speech import Speech
+
+        self.speech = Speech(self, prefs)
         self.client = client or str(Path(sys.executable).with_name("freefall-linux"))
         self.worker = self.brain = None
         self.generation = 0
@@ -193,6 +196,8 @@ class Runtime(QObject):
         self.send(**self.start)
 
     def send(self, type, **fields):
+        if type in ("text", "ptt", "cancel", "stop", "live", "insert"):
+            self.speech.stop()
         if self.worker:
             return self.worker.write((json.dumps(dict(type=type, **fields)) + "\n").encode()) >= 0
         return False
@@ -217,6 +222,8 @@ class Runtime(QObject):
         self.event.emit(dict(type="failure", message=message))
 
     def shutdown(self):
+        self.speech.stop()
+        self.speech.microphone(False)
         self.timer.stop()
         self.generation += 1
         self.send("stop")

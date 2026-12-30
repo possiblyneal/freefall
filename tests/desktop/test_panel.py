@@ -453,7 +453,9 @@ def test_stop_ack_and_final_task_update_share_history(panel):
     view.receive(dict(type="ready"))
     update("active")
     view.stop()
+    update("active")
     view.receive(dict(type="cancelled"))
+    assert view.current is None and view.status.text() == "Ready"
     update("stopped")
     assert len(view.tasks) == 1
     view.receive(dict(type="reconnecting"))
@@ -546,6 +548,294 @@ def test_resting_label_does_not_interrupt_guide_completion_or_error(panel):
     view.receive(dict(task, state="done"))
     view.receive(dict(type="computer.label.updated", label="Listening"))
     assert view.activity.buddy.status == "Error"
+
+
+def test_reply_speech_is_opt_in_final_once_and_interruptible(panel, monkeypatch, tmp_path):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    player = view.runtime.speech
+    script = tmp_path / "reader"
+    log = tmp_path / "spoken"
+    script.write_text(f'#!/bin/sh\ncat >>"{log}"\nexec sleep 20\n')
+    script.chmod(0o700)
+    monkeypatch.setattr(speech, "ESPEAK", str(script))
+    monkeypatch.setattr(speech, "secret", lambda *_: pytest.fail("unexpected key lookup"))
+    view.receive(dict(type="ready"))
+    answer = dict(type="say", id="first", data=dict(text="--voices 'hello'"))
+    view.receive(answer)
+    assert not player.busy and view.text.text() == "--voices 'hello'"
+    view.p.set("speak", True)
+    view.receive(dict(type="say.partial", data=dict(text="draft")))
+    assert not player.busy
+    view.receive(dict(answer, id="second"))
+    view.receive(dict(answer, id="second"))
+    for _ in range(100):
+        QTest.qWait(10)
+        if log.exists() and log.read_text():
+            break
+    assert log.read_text() == "--voices 'hello'"
+    assert player.busy
+    view.ask.setText("next")
+    view.submit()
+    assert not player.busy
+    view.receive(dict(answer, id="third"))
+    view.receive(dict(type="microphone", on=True))
+    assert not player.busy
+    view.receive(dict(answer, id="fourth"))
+    assert not player.busy
+    view.receive(dict(type="microphone", on=False))
+    view.receive(dict(answer, id="fifth"))
+    view.stop()
+    assert not player.busy
+    view.receive(dict(answer, id="sixth"))
+    view.receive(dict(type="reconnecting"))
+    assert not player.busy
+
+
+def test_hosted_output_stops_before_key_arrives_and_never_replays(panel, monkeypatch):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    player = view.runtime.speech
+    view.receive(dict(type="ready"))
+    callbacks = []
+    monkeypatch.setattr(speech.Job, "start", lambda job: callbacks.append(job.result.emit))
+    sent = []
+    monkeypatch.setattr(speech.QNetworkAccessManager, "post", lambda *args: sent.append(args))
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.receive(dict(type="say", id="a", data=dict(text="never send")))
+    view.talk()
+    callbacks[0]("fake-key")
+    QApplication.processEvents()
+    assert not sent and not player.busy
+
+
+def test_missing_speaker_preserves_written_answer(panel, monkeypatch, tmp_path):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    monkeypatch.setattr(speech, "ESPEAK", str(tmp_path / "absent"))
+    view.receive(dict(type="ready"))
+    view.p.set("speak", True)
+    view.receive(dict(type="say", id="missing", data=dict(text="Written")))
+    for _ in range(100):
+        QTest.qWait(10)
+        if view.copy_note.text():
+            break
+    assert "Speech unavailable" in view.copy_note.text()
+    assert view.text.text() == "Written"
+
+
+@pytest.mark.parametrize("condition", ["stop", "missing_player", "timeout", "partial_timeout"])
+def test_hosted_voice_stream_is_private_and_interruptible(panel, monkeypatch, tmp_path, condition):
+    import json
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtNetwork import QNetworkRequest
+    from freefall_desktop import speech
+
+    class Stream(QObject):
+        readyRead = Signal()
+        finished = Signal()
+        aborted = False
+
+        def attribute(self, attr):
+            return 200
+
+        def error(self):
+            return speech.QNetworkReply.TimeoutError
+
+        def readAll(self):
+            return bytes(4800)
+
+        def abort(self):
+            self.aborted = True
+            self.finished.emit()
+
+    view, _ = panel
+    view.receive(dict(type="ready"))
+    player = view.runtime.speech
+    script = tmp_path / "sink"
+    output = tmp_path / "pcm"
+    script.write_text(f'#!/bin/sh\nexec cat >"{output}"\n')
+    script.chmod(0o700)
+    monkeypatch.setattr(speech, "PACAT", str(script))
+    monkeypatch.setattr(speech, "secret", lambda account: "synthetic")
+    requests = []
+    stream = Stream()
+
+    def submit(manager, request, body):
+        requests.append((request, json.loads(body)))
+        return stream
+
+    monkeypatch.setattr(speech.QNetworkAccessManager, "post", submit)
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.p.set("voice_name", "coral")
+    view.p.set("voice_local", True)
+    player.preview()
+    for _ in range(200):
+        QTest.qWait(10)
+        if requests:
+            break
+    [(request, payload)] = requests
+    assert request.url().toString() == "https://api.openai.com/v1/audio/speech"
+    assert request.attribute(QNetworkRequest.RedirectPolicyAttribute) == QNetworkRequest.ManualRedirectPolicy
+    assert payload == dict(
+        model="gpt-4o-mini-tts", voice="coral", response_format="pcm", speed=1, input=speech.TEST_REPLY
+    )
+    fallbacks = []
+    monkeypatch.setattr(player, "local", lambda: fallbacks.append(player.text))
+    assert request.transferTimeout() == 20000
+    if condition == "timeout":
+        stream.finished.emit()
+        assert fallbacks == [speech.TEST_REPLY] and not player.busy
+        return
+    if condition == "missing_player":
+        script.unlink()
+    stream.readyRead.emit()
+    for _ in range(100):
+        QTest.qWait(10)
+        if fallbacks or (output.exists() and output.stat().st_size):
+            break
+    if condition == "missing_player":
+        assert stream.aborted and fallbacks == [speech.TEST_REPLY]
+        return
+    assert not fallbacks
+    assert output.read_bytes() == bytes(4800)
+    if condition == "partial_timeout":
+        notices = []
+        player.status.connect(notices.append)
+        stream.finished.emit()
+        for _ in range(100):
+            QTest.qWait(10)
+            if not player.busy:
+                break
+        assert not fallbacks and not player.busy
+        assert "OpenAI speech interrupted." in notices
+        return
+    view.stop()
+    assert stream.aborted and not player.busy
+
+
+def test_stop_blocks_late_hosted_replies_until_next_request(panel, monkeypatch):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    lookups = []
+    monkeypatch.setattr(speech.Job, "start", lambda job: lookups.append(job))
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="microphone", on=True, live=False))
+    view.stop()
+    view.receive(dict(type="microphone", on=True, live=False, level=0.3))
+    view.receive(dict(type="microphone", on=False))
+    view.receive(dict(type="say", id="before", data=dict(text="late")))
+    view.receive(dict(type="cancelled"))
+    view.receive(dict(type="say", id="after", data=dict(text="later")))
+    assert view.text.text() == "later"
+    assert not lookups
+    view.ask.setText("new request")
+    view.submit()
+    view.receive(dict(type="say", id="fresh", data=dict(text="new answer")))
+    assert len(lookups) == 1
+
+
+@pytest.mark.parametrize("close_controls", [False, True])
+def test_new_request_survives_previous_stop_ack(panel, monkeypatch, close_controls):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    lookups = []
+    monkeypatch.setattr(speech.Job, "start", lambda job: lookups.append(job))
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.receive(dict(type="ready"))
+    if close_controls:
+        view.activity.close()
+    else:
+        view.stop()
+    view.ask.setText("new")
+    view.submit()
+    view.receive(dict(type="microphone", on=True, live=True))
+    view.receive(dict(type="microphone", on=False))
+    view.receive(dict(type="say", id="late", data=dict(text="old answer")))
+    assert not lookups
+    view.receive(dict(type="cancelled"))
+    view.receive(dict(type="say", id="new", data=dict(text="fresh answer")))
+    assert len(lookups) == 1
+
+
+@pytest.mark.parametrize("submit_during_live", [False, True])
+def test_live_shutdown_never_forwards_an_inflight_answer(panel, monkeypatch, submit_during_live):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    requests = []
+    monkeypatch.setattr(speech.Job, "start", lambda job: requests.append(job))
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    view.receive(dict(type="ready"))
+    view.receive(dict(type="microphone", on=True, live=True))
+    view.receive(dict(type="live.state", data=dict(on=True)))
+    if submit_during_live:
+        view.ask.setText("new")
+        view.submit()
+    view.live.click()
+    view.receive(dict(type="microphone", on=False))
+    view.receive(dict(type="live.state", data=dict(on=False)))
+    view.receive(dict(type="say", id="late", data=dict(text="Live answer")))
+    assert not requests
+    view.receive(dict(type="microphone", on=True, live=False))
+    view.receive(dict(type="microphone", on=False))
+    view.receive(dict(type="say", id="next", data=dict(text="Talk answer")))
+    assert len(requests) == 1
+
+
+def test_stalled_player_releases_next_reply(panel, monkeypatch, tmp_path):
+    from freefall_desktop import speech
+
+    view, _ = panel
+    script = tmp_path / "speaker"
+    log = tmp_path / "received"
+    script.write_text(f'#!/bin/sh\ncat >>"{log}"\nexec sleep 60\n')
+    script.chmod(0o700)
+    monkeypatch.setattr(speech, "ESPEAK", str(script))
+    monkeypatch.setattr(speech, "PLAYBACK_MS", 300, raising=False)
+    view.p.set("speak", True)
+    view.receive(dict(type="ready"))
+    for text in ("one", "two"):
+        view.receive(dict(type="say", id=text, data=dict(text=text)))
+    for _ in range(200):
+        QTest.qWait(10)
+        if not view.runtime.speech.busy:
+            break
+    assert not view.runtime.speech.busy
+    assert log.read_text() == "onetwo"
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_live_waits_for_stop_before_starting(panel, local):
+    view, sent = panel
+    view.receive(dict(type="ready", voice_local=local))
+    view.stop()
+    view.stop()
+    for _ in range(2):
+        assert not view.live.isEnabled() and not view.mic.isEnabled()
+        view.mic.click()
+        view.live.click()
+        assert sent[-1] == {"type": "cancel"}
+        view.receive(dict(type="cancelled"))
+    assert view.mic.isEnabled()
+    assert view.live.isEnabled() is not local
+    if not local:
+        view.live.click()
+        assert sent[-1] == {"type": "live", "on": True}
+        view.receive(dict(type="microphone", on=True, live=True))
+        view.live.click()
+        assert sent[-1] == {"type": "live", "on": False}
 
 
 def test_account_refresh_updates_the_command_box_offer(panel, monkeypatch):
@@ -673,3 +963,25 @@ def test_history_keeps_non_typing_request_and_note(panel):
     view.history.search.setText("files")
     assert "Sorted files" in view.history.detail.toPlainText()
     assert view.history.replay.isEnabled()
+
+
+def test_replay_interrupts_speech_and_resumes_after_stop(panel, monkeypatch):
+    from freefall_desktop import speech
+
+    view, sent = panel
+    view.p.set("mode", "dry-run")
+    view.p.set("speak", True)
+    view.p.set("voice_engine", "openai")
+    monkeypatch.setattr(speech.Job, "start", lambda job: None)
+    view.receive(dict(type="ready"))
+    player = view.runtime.speech
+    player.preview()
+    assert player.busy
+    view.replay({"title": "Open Calendar"})
+    assert sent[-1] == {"type": "replay", "text": "Open Calendar"}
+    assert not player.busy
+    view.stop()
+    view.replay({"title": "Replay"})
+    view.receive(dict(type="cancelled"))
+    view.receive(dict(type="say", id="new", data=dict(text="Fresh answer")))
+    assert player.busy

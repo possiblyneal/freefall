@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QScrollArea,
     QSpinBox,
+    QSlider,
     QKeySequenceEdit,
     QButtonGroup,
     QMessageBox,
@@ -33,7 +34,7 @@ from freefall.app_notes import AppNotes
 from freefall.config import load_config
 from freefall.audio.languages import LANGUAGES
 from freefall.providers import chatgpt
-from .config import PROVIDERS, KEYS, MODES, applications, secret, clean_env
+from .config import PROVIDERS, KEYS, MODES, applications, microphones, secret, clean_env
 from .runtime import Job, environment, endpoint
 
 
@@ -141,8 +142,9 @@ class Settings(QWidget):
         "About": "help-about",
     }
 
-    def __init__(self, p, changed, retry):
+    def __init__(self, p, changed, retry, speech=None):
         super().__init__()
+        self.speech = speech
         self.p = p
         self.changed = changed
         self.retry = retry
@@ -162,6 +164,7 @@ class Settings(QWidget):
         self.account_request = self.selection = self.login_selection = self.committed = 0
         self.download = None
         self.model_error = ""
+        self.scanning = False
         self.wallet_busy = False
         self.wallet_failed = False
         self.sidebar.setCurrentRow(0)
@@ -255,11 +258,31 @@ class Settings(QWidget):
         self.toggle(f, "Allow Drive mode", "drive_consent", True)
         f.addRow(label("Drive uses your real mouse and keyboard. Use Stop or the Plasma stop shortcut to stop."))
 
+    def refresh_inputs(self):
+        def finished(devices):
+            self.scanning = False
+            current = self.p["microphone"]
+            previous = current if current in self.p.devices else None
+            self.p.devices = devices or {}
+            if previous != (current if current in self.p.devices else None):
+                self.changed()
+            if self.sidebar.currentItem().text() == "Voice":
+                self.render()
+
+        self.scanning = True
+        self.render()
+        Job(self, microphones, finished).start()
+
     def voice(self):
         f = self.group("Voice")
         devices = {"": "System default", **self.p.devices}
         devices.setdefault(self.p["microphone"], "Not connected (system default)")
-        f.addRow("Microphone", picker(devices, self.p["microphone"], lambda v: self.set("microphone", v)))
+        f.addRow("Microphone", picker(devices, self.p["microphone"], lambda v: self.set("microphone", v, True)))
+        refresh = button("Refresh microphones", self.refresh_inputs, "view-refresh")
+        refresh.setEnabled(not self.scanning)
+        f.addRow(refresh)
+        if self.p["microphone"] and self.p["microphone"] not in self.p.devices:
+            f.addRow(label("Selected microphone unavailable. Using the system default. Check Plasma Sound settings."))
         f.addRow("Format", label("24 kHz mono, 40 ms chunks"))
         f.addRow(
             label(
@@ -272,14 +295,104 @@ class Settings(QWidget):
         self.toggle(f, "Voice stays on this computer", "voice_local", True)
         f.addRow(
             label(
-                "Requires a local Whisper server. The text of your request still goes to the model you picked. Live mode stays off while this is on."
+                "Use a local Whisper server (default 127.0.0.1:8178) or select a downloaded model below. Live streams microphone audio to its provider, so it stays off with local recognition. Your text still goes to the selected model."
             )
         )
         f.addRow(
-            "Language", picker({"": "Automatic", **LANGUAGES}, self.p["language"], lambda v: self.set("language", v))
+            "Language",
+            picker({"": "Automatic", **LANGUAGES}, self.p["language"], lambda v: self.set("language", v, True)),
         )
 
+        f.addRow(
+            label(
+                "Language and model apply to the brain Freefall starts. A separately started brain controls its own recognition."
+            )
+        )
         self.speech_models()
+        if self.speech:
+            self.spoken_replies()
+
+    def spoken_replies(self):
+        from .speech import CLOUD, SYSTEM
+
+        form = self.group("Spoken replies")
+        enabled = QCheckBox("Speak replies")
+        enabled.setChecked(self.p["speak"])
+        form.addRow(enabled)
+        form.addRow(
+            label(
+                "Off by default. Answers stay on screen. Talk, Esc or Stop interrupts playback. Live stays text-only."
+            )
+        )
+
+        def change(key, value):
+            self.speech.stop()
+            self.p.set(key, value)
+            status.clear()
+
+        def choose(value):
+            if value == self.p["voice_engine"]:
+                return
+            if value == "openai":
+                answer = QMessageBox.question(
+                    self,
+                    "Use OpenAI speech?",
+                    "Send reply text and test replies to OpenAI for speech using your saved key? Charges may apply. This also applies with local microphone recognition.",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                # A device scan or model operation can rebuild the page
+                # while the disclosure is running its nested event loop.
+                if not isValid(engine):
+                    return
+                if answer != QMessageBox.Yes:
+                    engine.setCurrentIndex(0)
+                    return
+            change("voice_engine", value)
+            self.p.set("voice_name", "")
+            update()
+
+        def update():
+            cloud = self.p["voice_engine"] == "openai"
+            voice.clear()
+            for key, title in {"": "Default", **(CLOUD if cloud else SYSTEM)}.items():
+                voice.addItem(title, key)
+            voice.setCurrentIndex(max(0, voice.findData(self.p["voice_name"])))
+            for control in (engine, voice, rate, test):
+                control.setEnabled(enabled.isChecked())
+            note.setText(
+                "OpenAI receives reply text and test replies. Save a key in Models. If unavailable, Freefall uses the system voice."
+                if cloud
+                else "eSpeak NG speaks on this computer without sending text to a service."
+            )
+
+        def toggle(on):
+            change("speak", on)
+            update()
+
+        engine = picker({"system": "On this computer", "openai": "OpenAI (cloud)"}, self.p["voice_engine"], choose)
+        form.addRow("Voice engine", engine)
+        voice = picker({}, "", lambda v: change("voice_name", v))
+        form.addRow("Voice", voice)
+        rate = QSlider(Qt.Horizontal)
+        rate.setRange(0, 100)
+        rate.setValue(self.p["voice_rate"])
+        rate.setAccessibleName("Speech rate")
+        rate.valueChanged.connect(lambda n: change("voice_rate", n))
+        form.addRow("Rate", row(label("Slow"), rate, label("Fast")))
+        test = button("Play a test reply", self.speech.preview, "media-playback-start")
+        form.addRow(test)
+        note, status = label(), label()
+        form.addRow(note)
+        form.addRow(status)
+        self.speech.status.connect(status.setText)
+        enabled.clicked.connect(toggle)
+        update()
+
+    def keyPressEvent(self, event):
+        if self.speech and event.key() == Qt.Key_Escape:
+            self.speech.stop()
+        super().keyPressEvent(event)
 
     def app_notes(self):
         directory = self.p.directory
@@ -715,7 +828,7 @@ class Settings(QWidget):
         reset()
         f.addRow(
             label(
-                "Keys stay in Secret Service. Freefall hands the selected model’s key and voice keys only to the brain it starts on this computer, as that process’s environment. Saving a key or changing the model restarts that brain."
+                "Keys are stored in Secret Service. Freefall passes model and recognition keys to the brain it starts. If you select OpenAI for spoken replies, the panel also uses your OpenAI key directly, even with a separate brain. Saving a key or changing the model restarts that brain."
             )
         )
 
@@ -730,7 +843,12 @@ class Settings(QWidget):
         f = self.group("Speech recognition")
         ready = {k for k in local_speech.MODELS if local_speech.installed(k)}
         selected = self.p["speech_model"]
-        choices = {"": "Cloud", **{k: k for k in local_speech.MODELS if k in ready or k == selected}}
+        choices = {
+            "": "Local Whisper server" if self.p["voice_local"] else "Brain default (may use cloud)",
+            **{k: k for k in local_speech.MODELS if k in ready or k == selected},
+        }
+        if selected and selected not in local_speech.MODELS:
+            choices[selected] = "Unknown model"
         f.addRow("Understand speech with", picker(choices, selected, lambda v: self.set("speech_model", v, True)))
         f.addRow(
             label(
@@ -741,6 +859,19 @@ class Settings(QWidget):
         )
         f = self.group("Models on this computer")
         available = local_speech.python_supported() and local_speech.runtime_available()
+        if selected:
+            if selected not in local_speech.MODELS:
+                f.addRow(label("Unknown speech model. Choose a supported model."))
+            elif selected not in ready:
+                f.addRow(label(f"{selected} is missing or incomplete. Download it again. Live stays off."))
+            elif available:
+                f.addRow(
+                    label(
+                        f"{selected} is installed and ready for local recognition. It takes precedence over the server switch."
+                    )
+                )
+                if local_speech.language_fallback(selected, self.p["language"]) is not None:
+                    f.addRow(label("This model uses its default language. Choose Whisper for automatic detection."))
         if not available:
             f.addRow(label("On-device speech needs Python 3.12 or 3.13 with the local-stt extra."))
         for spec, model in local_speech.MODELS.items():
@@ -782,6 +913,8 @@ class Settings(QWidget):
             elif action == "install":
                 self.set("speech_model", spec)
             elif self.p["speech_model"] == spec:
+                # Removing weights is not consent to upload the next recording.
+                self.p.set("voice_local", True)
                 self.set("speech_model", "")
             proc.deleteLater()
             self.render()

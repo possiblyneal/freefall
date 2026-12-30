@@ -20,7 +20,7 @@ class Desktop:
         self.app = app
         self.p = Preferences()
         self.runtime = Runtime(app, self.p)
-        self.settings = Settings(self.p, self.changed, self.connect)
+        self.settings = Settings(self.p, self.changed, self.connect, self.runtime.speech)
         self.panel = Panel(self.p, self.runtime, self.settings.open_page, self.changed, self.connect)
         self.runtime.wallet.connect(self.settings.wallet_result)
         self.menu = QMenu()
