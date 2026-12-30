@@ -444,17 +444,21 @@ mod linux {
                         return Err("Private Background cannot control a password manager".into());
                     }
                     let mut ax = ax::AtspiAx::new(src, Box::new(probe));
+                    use crate::window::LinkWindow;
+                    let link;
                     let capture: Box<dyn freefall_client_core::backend::Capture> = if private_pixels {
                         let pixels = crate::window::VisualCapture::start(owner)?;
+                        link = LinkWindow::Visual(owner, pixels.layout.clone());
                         ax.visual = Some(pixels.layout.clone());
                         Box::new(pixels)
                     } else {
                         let window = crate::window::Window::resolve(&mut ax.src, owner, &ProcProbe)?;
+                        link = LinkWindow::Controls(window.clone());
                         ax.window = Some(window.clone());
                         Box::new(crate::window::Controls::new(window)?)
                     };
                     let input = crate::window::NoDesktopInput {
-                        window: ax.window.clone(),
+                        window: link,
                         src: ax.src.clone(),
                     };
                     (

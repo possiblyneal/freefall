@@ -58,7 +58,8 @@ Background** under Privacy. Covered content can appear. Each session needs
 a fresh [KWin approval](kwin/README.md#private-window-sharing). Neither
 option uses a monitor stream. Freefall refuses coordinate clicks and
 scrolls where app windows overlap. Both ends of a slider drag must
-lie in an unobstructed part of the same app window.
+lie in an unobstructed part of the same app window. Opening web links
+requires a single verified window even when pixels are shared.
 
 For Guide or full-screen Background, share one monitor in the Plasma picker.
 Plasma may reuse a saved choice without showing the picker. To choose

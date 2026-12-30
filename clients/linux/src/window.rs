@@ -118,17 +118,44 @@ impl Capture for Controls {
         })
     }
 }
-/// An accessibility-only grant does not authorize launching or activating apps.
+// Web links require the same unique accessible window as controls-only sharing.
+#[cfg(target_os = "linux")]
+pub(crate) enum LinkWindow {
+    Controls(Window),
+    Visual(TargetBinding, Layout),
+}
+
+#[cfg(target_os = "linux")]
+impl LinkWindow {
+    fn current(&self) -> Option<Window> {
+        match self {
+            Self::Controls(window) => Some(window.clone()),
+            Self::Visual(owner, layout) => {
+                let layout = layout.borrow();
+                if layout.len() != 1 {
+                    return None;
+                }
+                let (root, &[_, _, width, height]) = layout.iter().next()?;
+                Some(Window {
+                    owner: *owner,
+                    root: root.clone(),
+                    size: [width as u32, height as u32],
+                })
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct NoDesktopInput {
-    pub window: Option<Window>,
+    pub window: LinkWindow,
     pub src: crate::atspi_dbus::DbusSource,
 }
 
 #[cfg(target_os = "linux")]
 impl freefall_client_core::backend::Input for NoDesktopInput {
     fn opener_for(&self, target: Option<TargetBinding>, name: &str) -> Option<freefall_client_core::backend::Opener> {
-        if target == Some(self.window.as_ref()?.owner) && crate::input::opener::web_link(name) {
+        if target == Some(self.window.current()?.owner) && crate::input::opener::web_link(name) {
             Some(crate::input::opener::open)
         } else {
             None
@@ -141,7 +168,7 @@ impl freefall_client_core::backend::Input for NoDesktopInput {
         deadline: std::time::Instant,
     ) -> Result<(), String> {
         self.window
-            .as_ref()
+            .current()
             .ok_or(UNAVAILABLE)?
             .check(&mut self.src.reader(deadline), &crate::proc::ProcProbe)
     }
@@ -275,13 +302,24 @@ mod tests {
         let owner = TargetBinding { pid: 10, start_time: 7 };
         let bus = crate::test_bus::TestBus::start();
         let input = NoDesktopInput {
-            window: Some(Window {
+            window: LinkWindow::Controls(Window {
                 owner,
                 root: obj(":1.5", "/w"),
                 size: [400, 300],
             }),
             src: crate::atspi_dbus::DbusSource::fixture(bus.connect()),
         };
+        let layout = Layout::default();
+        let visual = NoDesktopInput {
+            window: LinkWindow::Visual(owner, layout.clone()),
+            src: input.src.clone(),
+        };
+        let offered = || visual.opener_for(Some(owner), "https://example.org").is_some();
+        assert!(!offered());
+        layout.borrow_mut().insert(obj(":1.5", "/w"), [10, 20, 400, 300]);
+        assert!(offered());
+        layout.borrow_mut().insert(obj(":1.5", "/d"), [80, 90, 100, 100]);
+        assert!(!offered());
         assert!(input.opener().is_none());
         assert!(input.opener_for(Some(owner), "https://example.org").is_some());
         assert!(input.opener_for(None, "https://example.org").is_none());

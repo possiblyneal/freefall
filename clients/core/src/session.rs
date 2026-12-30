@@ -1770,7 +1770,13 @@ impl<T: Transport> Client<T> {
                 binding,
                 &mut self.opened_app,
                 &|| self.b.capture.foreground_process(),
-                &|deadline| self.b.input.check_open(self.cfg.mode, deadline),
+                &|deadline| {
+                    self.b.input.check_open(self.cfg.mode, deadline)?;
+                    if binding.is_some() && self.b.capture.privacy_hold().is_some() {
+                        return Err("bad_command: input paused".into());
+                    }
+                    Ok(())
+                },
             )?;
             let via = if self.cfg.mode == Mode::DryRun {
                 "dry-run"
