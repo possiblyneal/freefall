@@ -181,6 +181,9 @@ pub struct ClientState {
     /// The bundle id of the app `frontmost_app` names (macOS), same rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontmost_bundle: Option<String>,
+    /// Linux Private mode only. Never used to infer keyboard focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_executable: Option<String>,
     /// The bundle id of the app a key line would go to now (clients with the
     /// `focus.bundle` capability, the Mac app).
     #[serde(default, skip_serializing_if = "Option::is_none")]

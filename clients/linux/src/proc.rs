@@ -20,6 +20,11 @@ pub fn start_time_from_stat(stat: impl AsRef<[u8]>) -> Option<u64> {
 pub struct ProcProbe;
 
 impl ProcessProbe for ProcProbe {
+    fn executable(&self, pid: u32) -> Option<std::path::PathBuf> {
+        let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        (path.is_absolute() && !path.to_str()?.ends_with(" (deleted)")).then_some(path)
+    }
+
     fn start_time(&self, pid: u32) -> Option<u64> {
         if cfg!(target_os = "linux") {
             std::fs::read(format!("/proc/{pid}/stat"))
@@ -60,6 +65,16 @@ pub fn exe_name(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn private_identity_uses_the_executable_link() {
+        assert_eq!(
+            ProcProbe.executable(std::process::id()).unwrap(),
+            std::env::current_exe().unwrap()
+        );
+        assert!(ProcProbe.executable(0).is_none());
+    }
 
     #[test]
     fn exe_names() {

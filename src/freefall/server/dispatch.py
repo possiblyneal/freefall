@@ -1402,20 +1402,19 @@ class SessionBrain(Brain):
             return None
         if resolve_platform(s.platform) != "linux":
             return super().planner_notes()
-        # A Private target string is a selector, not a verified executable.
-        # KDE reports the active executable with fresh whole-screen captures.
-        name = s.state.get("frontmost_bundle")
-        if (
-            s.capture_mode != "screen"
-            or s.target_app
-            or s.frames_held
-            or not isinstance(name, str)
-            or not name
-            or name != s.state.get("frontmost_app")
-            or "/" in name
-            or time.monotonic() - s.state_t > 2
-            or s.state_t < s.focus_moved_t + FOCUS_REPORT_LAG_S
-        ):
+        if s.closing or s.frame_hold() or not 0 <= time.monotonic() - s.state_t <= 2:
+            return None
+        if s.private_capture:
+            # The selector can be a window name. Only the client has the
+            # bound process and can verify its executable.
+            name = s.private_executable
+        elif s.capture_mode == "screen" and not s.target_app:
+            name = s.state.get("frontmost_bundle")
+            if name != s.state.get("frontmost_app") or s.state_t < s.focus_moved_t + FOCUS_REPORT_LAG_S:
+                return None
+        else:
+            return None
+        if not isinstance(name, str) or not name or "/" in name or not name.isprintable() or len(name) > 255:
             return None
         match = self.app_notes.for_app(name)
         return match if match and match[0] == name else None
