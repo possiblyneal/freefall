@@ -3,9 +3,23 @@
 Open **Settings** from the tray or command box. Changes apply immediately.
 Changing a session setting stops the current task. **Retry** in General
 reconnects. Automatic startup launches a local brain with an ownership
-token. With automatic startup off, a separately managed loopback brain
-selects the model and supplies its own credentials. Remote endpoints are
-unavailable.
+token. To use another brain, turn off **Start the brain automatically**
+and enter its address under **Brain**. The separate brain selects its own
+model and supplies its credentials. The desktop sends neither the local
+ownership token nor your saved provider keys.
+
+Use `wss://brain.example.org:9443/v1/session` with a trusted TLS server.
+Use a DNS name or IPv4 address. The port defaults to 443. The certificate
+must match the host and chain to a trusted root. Plain `ws://` works only
+on loopback. To return to automatic startup, restore
+`ws://127.0.0.1:8765/v1/session` before enabling it.
+
+Check the address and reported recipients at every remote connection,
+including reconnects. Cancel to stop before sharing. The server receives
+shared frames, requests and any transmitted voice. It controls downstream
+services and MCP access. Only connect to a brain you trust. Selecting a
+local speech model or **Voice stays on this computer** disables remote
+microphone input and Live.
 
 **Models** shows the provider, editable model, CLI accounts and key store.
 For ChatGPT, use **Sign in to ChatGPT** with a trusted Codex CLI installed.
