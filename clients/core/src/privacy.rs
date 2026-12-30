@@ -334,6 +334,11 @@ pub fn plan_capture(
 /// Answers whether a pid is still the same process.
 pub trait ProcessProbe {
     fn start_time(&self, pid: u32) -> Option<u64>;
+
+    /// Local executable path, never the process title or a typed selector.
+    fn executable(&self, _pid: u32) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Checks every frame before it is sent. In Private mode the first frame from

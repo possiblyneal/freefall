@@ -339,6 +339,7 @@ pub struct Client<T: Transport> {
     /// Only ax.query needs the mask, and it always uses the newest frame.
     last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
+    private_program: Option<std::path::PathBuf>,
     tables: VecDeque<(String, privacy::ActionTable)>,
     table_since: u32,
     /// The gate-only rows and frame size also have to match for `unchanged`.
@@ -413,6 +414,11 @@ const KEEP_UNREAD: usize = 256;
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
+        let private_program = cfg
+            .scope
+            .binding()
+            .filter(|_| cfg.platform.as_deref() == Some("linux"))
+            .and_then(|target| b.probe.executable(target.pid));
         Client {
             interactive: false,
             takeover_pending: false,
@@ -435,6 +441,7 @@ impl<T: Transport> Client<T> {
             frames: VecDeque::new(),
             last_keep: None,
             guard,
+            private_program,
             tables: VecDeque::new(),
             table_since: 0,
             last_table_context: None,
@@ -795,6 +802,9 @@ impl<T: Transport> Client<T> {
             .as_secs_f64();
         let focus = self.b.capture.frame_focus_identity();
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
+            if self.private_program.is_some() {
+                self.send_state(self.b.input.held(), Point { x: 0., y: 0. }, None)?;
+            }
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
@@ -1981,7 +1991,28 @@ impl<T: Transport> Client<T> {
         }
         self.b.capture.desktop_context(identity, point)
     }
+    fn private_executable(&self) -> Option<String> {
+        let original = self.private_program.as_ref()?;
+        let target = self.binding()?;
+        if self.stopped
+            || self.seq == 0
+            || self.capture_revoked()
+            || self.frames_held.is_some()
+            || self.b.capture.privacy_hold().is_some()
+            || self.b.probe.start_time(target.pid) != Some(target.start_time)
+            || self.b.probe.executable(target.pid).as_ref() != Some(original)
+            || self.b.probe.start_time(target.pid) != Some(target.start_time)
+        {
+            return None;
+        }
+        let name = original.file_name()?.to_str()?;
+        (name.len() <= 255 && !name.chars().any(char::is_control)).then(|| name.to_owned())
+    }
+
     fn report_desktop(&mut self) -> Result<(), String> {
+        if self.private_program.is_some() {
+            return self.send_state(self.b.input.held(), Point { x: 0., y: 0. }, None);
+        }
         if !self.has_desktop_context() {
             return Ok(());
         }
@@ -2015,6 +2046,7 @@ impl<T: Transport> Client<T> {
         let state = ClientState {
             focus_changed: (identity != self.reported_desktop).then_some(true),
             frontmost_bundle: app.clone(),
+            private_executable: self.private_executable(),
             // A role with no name cannot prove what Return or Delete would do.
             focus_role: context.as_ref().map(|c| c.role.clone()),
             pointer_role: context
@@ -2025,7 +2057,9 @@ impl<T: Transport> Client<T> {
             frontmost_app: app.or_else(|| privacy::frontmost_for_wire(frontmost, &self.cfg.scope)),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
-            ax_focus: if self.frames_held.is_some() {
+            // Private identity heartbeats also update the server's focus
+            // timestamp. Only a settled AX reread may restore focus after a command.
+            ax_focus: if self.frames_held.is_some() || (self.private_program.is_some() && !self.focus_settled) {
                 None
             } else {
                 self.reported_focus.clone()

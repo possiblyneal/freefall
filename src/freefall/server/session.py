@@ -514,6 +514,7 @@ class Session:
         # MCP reports them as needing input, not completed.
         self.asked = set()
         self.state = {}
+        self.private_executable = None
         self.state_t = 0.0  # monotonic time of the last client.state
         # When a client.state first named another front app (name or bundle
         # id): its ax_focus, and the next ones for FRONT_STALE_S, may still be
@@ -1269,6 +1270,10 @@ class Session:
                 self.state.pop("frames_held_since", None)
                 self.state.pop("page_unreadable", None)  # absent: the page reads again
                 self.state.update(d)
+                # This identity belongs to App Notes alone. Keep it out of
+                # the planner state, keyboard focus and permission checks.
+                executable = self.state.pop("private_executable", None)
+                self.private_executable = executable if self.private_capture and not self.frames_held else None
                 self.state_t = time.monotonic()
                 front_now = (self.state.get("frontmost_app"), self.state.get("frontmost_bundle"))
                 # Focus can move without a visible pixel or element change.
@@ -3193,6 +3198,7 @@ class Session:
         # A task list must not start its next task while the session closes
         # (the provider warm-up below can take a moment): it reads this.
         self.closing = True
+        self.private_executable = None
         for future in list(self.pending.values()):
             if not future.done():
                 future.set_result(None)

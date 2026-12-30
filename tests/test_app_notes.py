@@ -688,3 +688,66 @@ def test_notes_reach_only_the_current_linux_app(tmp_path, monkeypatch):
                 assert ("Keep subjects short" in text) == (app == "mail")
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_private_linux_notes_bind_to_executable_on_replay(tmp_path, monkeypatch, enabled):
+    from brain_host import as_brain_host
+
+    from test_server import ack, client, send, until
+    from freefall.providers.fake import FakeProvider
+
+    as_brain_host(monkeypatch, "linux")
+    planner = FakeProvider(script='done "ok"\n')
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+    store = AppNotes.in_data_dir(tmp_path)
+    store.add("kate", "Keep one editor window")
+    store.add("mail", "Keep subjects short")
+
+    async def run():
+        async with client(platform="linux", target_app="mail", app_notes=enabled) as (ws, s):
+            s.cfg.data_dir = str(tmp_path)
+            for report in ({}, {"private_executable": "kate"}, {}):
+                await send(ws, "client.state", held=[], frontmost_app="mail", frontmost_bundle="mail", **report)
+                await send(ws, "input.text.append", text="summarize this page for me", replay=True)
+                await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+                await until(ws, "task.updated", state="done")
+                text = planner.calls[-1]["messages"][1].content
+                assert ("Keep one editor window" in text) == (enabled and bool(report))
+                assert "Keep subjects short" not in text
+
+    asyncio.run(run())
+
+
+def test_private_linux_notes_expire_and_stop_on_disconnect(tmp_path, store, monkeypatch):
+    import time
+    from brain_host import as_brain_host
+
+    as_brain_host(monkeypatch, "linux")
+
+    store.add("kate", "Only in Kate")
+    s = session(tmp_path)
+    try:
+        asyncio.run(s.create({"platform": "linux", "target_app": "mail"}))
+        s.local = False
+        b = s.brain(planning=True)
+        s.state_t = time.monotonic()
+        for invalid in ("/usr/bin/kate", "Kate", "kate.exe", "", ["kate"]):
+            s.private_executable = invalid
+            assert b.planner_notes() is None
+        s.private_executable = "kate"
+        assert b.planner_notes() == ("kate", ["Only in Kate"])
+        s.state_t -= 10
+        assert b.planner_notes() is None
+        s.state_t = time.monotonic()
+        s.note_frames_held("hidden")
+        assert b.planner_notes() is None
+        s.note_frames_held(None)
+        assert b.planner_notes() is None
+        s._frame_hold = None
+        assert b.planner_notes() == ("kate", ["Only in Kate"])
+        asyncio.run(s.close())
+        assert s.private_executable is None
+        assert b.planner_notes() is None
+    finally:
+        s.tasks.close()
