@@ -50,7 +50,8 @@ entry and icon. Turn off **Open Freefall at login** before uninstalling.
 
 ## Choosing a display
 
-For Private Background, select one accessible app window in Freefall.
+For Private Background, choose the app under **App to share** and keep
+exactly one accessible window visible.
 This skips the Plasma screen picker.
 
 For Guide or full-screen Background, share one monitor in the Plasma picker.

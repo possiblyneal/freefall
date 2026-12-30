@@ -111,7 +111,7 @@ def test_settings_pages(prefs):
     settings.close()
 
 
-@pytest.mark.parametrize("page", ["Voice", "Shortcuts", "Memory", "App Notes"])
+@pytest.mark.parametrize("page", ["Voice", "Shortcuts", "Memory", "App Notes", "Privacy"])
 def test_form_instructions_fit_their_field(prefs, page):
     from PySide6.QtWidgets import QLabel
 
@@ -775,3 +775,24 @@ def test_notes_tab_keeps_exact_executable(prefs, typed):
     editor.add.click()
     assert editor.store.all() == {typed: ["Keep tabs"]}
     settings.close()
+
+
+def test_private_background_window_instructions(prefs):
+    from PySide6.QtWidgets import QLabel
+
+    app = QApplication.instance() or QApplication([])
+    prefs.set("provider", "openai")
+    prefs.set("private", True)
+    settings = Settings(prefs, lambda: None, lambda: None)
+    try:
+        for mode in ("background", "guide"):
+            prefs.set("mode", mode)
+            settings.open_page("Privacy")
+            app.processEvents()
+            text = " ".join(w.text() for w in settings.findChildren(QLabel) if w.isVisible())
+            assert "App to share" in text
+            assert ("one visible window" in text) == (mode == "background")
+            assert ("no screen pixels" in text) == (mode == "background")
+            assert ("portal cannot" in text) == (mode == "guide")
+    finally:
+        settings.close()
