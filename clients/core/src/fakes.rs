@@ -194,6 +194,10 @@ pub struct FakeAccessibility {
 }
 
 impl Accessibility for FakeAccessibility {
+    fn identity(&self, element: &AxElement) -> Option<String> {
+        element.id.clone()
+    }
+
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
         if self.revoke_on_read.get() {
