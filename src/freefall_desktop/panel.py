@@ -40,6 +40,7 @@ class Activity(QWidget):
         self.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.request = None
+        self.stop = stop
         self.send = send
         self.pill = None
         self.layout_box = QVBoxLayout(self)
@@ -90,8 +91,7 @@ class Activity(QWidget):
         self.adjustSize()
 
     def closeEvent(self, event):
-        self.cancel()
-        self.send("cancel")
+        self.stop()
         super().closeEvent(event)
 
 
@@ -104,6 +104,9 @@ class Panel(QWidget):
         self.activity = Activity(self.stop, runtime.send)
         self.connected = False
         self.local_voice = False
+        self.speech_stopped = False
+        self.pending_stops = 0
+        self.text_after_stop = False
         self.last_status = 0
         self.held = False
         self.pending = []
@@ -219,6 +222,7 @@ class Panel(QWidget):
         self.clock.start()
         self.refresh()
         self.resize(max(360, self.minimumSizeHint().width()), 510)
+        runtime.speech.status.connect(self.copy_note.setText)
         self.update_tasks(save=False)
         runtime.event.connect(self.receive)
         self.p.accounts_changed.connect(self.refresh)
@@ -229,8 +233,11 @@ class Panel(QWidget):
         talk = display(p["talk_shortcut"]) if self.bound_talk is None else self.bound_talk
         self.hint.setText(f"Hold {talk} to talk from any app" if talk else "Talk shortcut unavailable")
         enabled = self.connected and not self.held
-        self.live.setEnabled(enabled and not (p.voice_local or self.local_voice))
-        self.mic.setEnabled(enabled)
+        # A pending Stop resets both checkboxes before the worker can
+        # confirm a new recording. Keep the toggles in sync with it.
+        can_record = enabled and not self.pending_stops
+        self.live.setEnabled(can_record and not (p.voice_local or self.local_voice))
+        self.mic.setEnabled(can_record)
         self.insert_button.setEnabled(enabled)
         self.ask.setEnabled(not self.pending and not self.held)
         for mode, b in zip(MODES, self.mode_box.group.buttons()):
@@ -291,6 +298,7 @@ class Panel(QWidget):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
+            self.runtime.speech.stop()
             if self.activity.pill:
                 self.activity.cancel()
             else:
@@ -343,6 +351,7 @@ class Panel(QWidget):
         QTimer.singleShot(350, send)
 
     def talk(self):
+        self.runtime.speech.stop()
         self.runtime.send("ptt", down=self.mic.isChecked())
 
     def microphone(self, on, live=False, level=0):
@@ -371,6 +380,7 @@ class Panel(QWidget):
         ):
             self.history.notice.setText("Finish or stop the current request before replaying.")
             return
+        self.runtime.speech.stop()
         if self.p["mode"] != "dry-run":
             self.pick("dry-run")
         self.queued_replay = (task["title"], self.p.consent_summary())
@@ -388,7 +398,7 @@ class Panel(QWidget):
             and self.p.consent_summary() == scope
             and self.runtime.send("replay", text=text)
         ):
-            self.state("Thinking")
+            self.submitted()
             self.history.notice.setText("Replaying in Dry-run")
         else:
             self.history.notice.setText("Replay cancelled. Check the sharing settings and try again.")
@@ -397,25 +407,38 @@ class Panel(QWidget):
         text = self.ask.text().strip()
         if not text or self.pending or self.held or self.queued_replay:
             return
+        self.runtime.speech.stop()
         if self.p.mode == "drive":
             self.hide()
         if self.connected and self.runtime.send("text", text=text):
             self.ask.clear()
-            self.state("Thinking")
+            self.submitted()
         else:
             self.pending = [text]
             self.ask.setEnabled(False)
             if self.status.text() != "Connecting":
                 self.retry()
 
+    def submitted(self):
+        if self.pending_stops:
+            self.text_after_stop = True
+        else:
+            self.speech_stopped = self.live.isChecked()
+        self.state("Thinking")
+
     def stop(self):
         self.activity.cancel()
         if self.consent:
             self.consent.reject()
-        self.runtime.send("cancel")
+        if self.runtime.send("cancel") and self.connected:
+            self.pending_stops += 1
         self.reset_task()
 
     def reset_task(self):
+        self.text_after_stop = False
+        self.speech_stopped = True
+        self.runtime.speech.stop()
+        self.runtime.speech.microphone(False)
         self.activity.cancel()
         if self.consent:
             self.consent.reject()
@@ -557,7 +580,9 @@ class Panel(QWidget):
             self.message.setText("\n".join(filter(None, (self.message.text(), message))))
         elif kind in ("ready", "reconnected"):
             if not self.connected:
+                self.pending_stops = 0
                 self.connection += 1
+                self.speech_stopped = False
             self.connected = True
             if self.p["remember"] and self.p.memory.context:
                 self.sync_memory()
@@ -599,7 +624,18 @@ class Panel(QWidget):
             if kind != "reconnecting":
                 self.present()
         elif kind == "cancelled":
+            # The worker drains earlier events before acknowledging Stop.
+            # Clear any stale task or meter state, preserving only text sent
+            # after the last local Stop. A shortcut Stop has no local reset.
+            if self.pending_stops:
+                self.pending_stops -= 1
+                if self.pending_stops:
+                    return
+            resume = self.text_after_stop
             self.reset_task()
+            if resume:
+                self.speech_stopped = False
+                self.state("Thinking")
         elif kind == "confirm_closed":
             if event.get("id") == self.activity.request:
                 self.activity.cancel()
@@ -607,6 +643,8 @@ class Panel(QWidget):
             self.activity.cancel()
             self.held = bool(message)
             if self.held:
+                self.runtime.speech.stop()
+                self.runtime.speech.microphone(False)
                 self.session += 1
                 self.pending.clear()
                 self.queued_replay = None
@@ -673,6 +711,15 @@ class Panel(QWidget):
             if kind == "error":
                 self.activity.cancel()
                 self.state("Error")
+            elif (
+                kind == "say"
+                and self.connected
+                and not self.held
+                and not self.live.isChecked()
+                and not self.pending_stops
+                and not self.speech_stopped
+            ):
+                self.runtime.speech.answer(event)
         elif kind == "inserted":
             self.copy_note.setText(
                 "Dry run" if data.get("dry_run") else "Inserted" if data.get("ok") else "Could not insert"
@@ -687,12 +734,22 @@ class Panel(QWidget):
         elif kind == "live.activity":
             self.detail.setText("Speaking" if data["who"] == "agent" and data["active"] else "Listening and watching")
         elif kind == "microphone":
+            if self.pending_stops:
+                return
+            if data["on"]:
+                self.speech_stopped = bool(data.get("live"))
+            self.runtime.speech.microphone(data["on"])
             self.microphone(data["on"], data.get("live"), data.get("level", 0))
             if not data.get("live") and not self.current:
                 status = "Listening" if data["on"] else "Ready"
                 if status != self.status.text():
                     self.state(status)
         elif kind == "live.state":
+            # The worker reports Live off before the brain has drained its
+            # replies. Only a fresh text or Talk request can resume playback.
+            if data["on"]:
+                self.speech_stopped = True
+                self.runtime.speech.stop()
             self.live.setChecked(data["on"])
             self.detail.setText(
                 data.get("error") or ("Listening and watching" if data["on"] else "Talk while it watches and acts")

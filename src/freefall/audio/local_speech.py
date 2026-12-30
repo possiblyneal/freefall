@@ -582,6 +582,27 @@ def preload(spec: str) -> None:
         threading.Thread(target=_run, args=(spec, None), name="speech-model", daemon=True).start()
 
 
+def _whisper_windows(pcm: bytes, rate: int):
+    """Whisper drops sound after 30 seconds. Cut at a quiet point, leaving
+    at least five seconds of context for the last window (adapted from
+    Theskr142, walidboulanouar/freefall#2762)."""
+    from .utterance import heard_speech
+    from .vad import rms_dbfs
+
+    second = 2 * rate
+    span = 2 * max(1, rate // 10)
+    while len(pcm) > 30 * second:
+        end = min(30 * second, len(pcm) - 5 * second)
+        starts = range(end - 5 * second, end - span + 1, span)
+        quiet = min(starts, key=lambda i: rms_dbfs(pcm[i : i + span]))
+        cut = quiet + 2 * (span // 4)
+        piece, pcm = pcm[:cut], pcm[cut:]
+        if heard_speech(piece, rate):
+            yield piece
+    if heard_speech(pcm, rate):
+        yield pcm
+
+
 class LocalTranscription:
     def __init__(self, spec: str, language_hint: str = ""):
         self.name = spec
@@ -594,6 +615,13 @@ class LocalTranscription:
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         t0 = time.perf_counter()
-        text = await asyncio.to_thread(_run, self.name, pcm, rate, self.language_hint)
+        if MODELS[self.name].kind == "whisper" and rate > 0 and len(pcm) // 2 > 30 * rate:
+            # Cancellation between windows must discard the entire request.
+            words = []
+            for piece in _whisper_windows(pcm[: len(pcm) // 2 * 2], rate):
+                words.append(await asyncio.to_thread(_run, self.name, piece, rate, self.language_hint))
+            text = " ".join(filter(None, words))
+        else:
+            text = await asyncio.to_thread(_run, self.name, pcm, rate, self.language_hint)
         self.last_ms = (time.perf_counter() - t0) * 1000
         return text
