@@ -195,7 +195,7 @@ pub trait Source {
         Err(crate::ax::INSERT_UNAVAILABLE.into())
     }
     /// EditableText.InsertText at the caret (the end when there is none).
-    fn insert_text(&mut self, obj: &ObjRef, text: &str) -> Result<(), String>;
+    fn insert_text(&mut self, obj: &ObjRef, value: &str, text: &str) -> Result<(), String>;
 }
 
 pub const MAX_NODES: usize = 3000;
@@ -912,7 +912,7 @@ pub mod tests {
             self.acted.push(("focus".into(), o.clone()));
             Ok(())
         }
-        fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
+        fn insert_text(&mut self, o: &ObjRef, _value: &str, text: &str) -> Result<(), String> {
             self.acted.push((format!("insert {text}"), o.clone()));
             Ok(())
         }

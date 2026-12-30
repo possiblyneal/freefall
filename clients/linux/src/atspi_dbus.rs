@@ -123,6 +123,15 @@ impl DbusSource {
         Ok(())
     }
 
+    fn matches_value(&self, o: &ObjRef, expected: &str) -> Result<bool, String> {
+        self.check_editable(o)?;
+        let n = self.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount")?;
+        if n < 0 || (n as usize != expected.chars().count() && n as usize != expected.encode_utf16().count()) {
+            return Ok(false);
+        }
+        Ok(self.call::<_, String>(&o.bus, &o.path, TEXT, "GetText", &(0i32, n))? == expected)
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(conn: Connection) -> Self {
         Self {
@@ -353,15 +362,7 @@ impl Source for DbusSource {
         if !(1..=crate::atspi::MAX_TEXT).contains(&length) {
             return Err(INSERT_UNAVAILABLE.into());
         }
-        let matches_value = |reader: &Self, expected: &str| -> Result<bool, String> {
-            reader.check_editable(o)?;
-            let n = reader.prop::<i32>(b, p, TEXT, "CharacterCount")?;
-            if n < 0 || n as usize > expected.len() {
-                return Ok(false);
-            }
-            Ok(reader.call::<_, String>(b, p, TEXT, "GetText", &(0i32, n))? == expected)
-        };
-        if matches_value(self, value) != Ok(true) {
+        if self.matches_value(o, value) != Ok(true) {
             return Err("stale_target".into());
         }
         if matches!(edit, FieldEdit::Bind) {
@@ -382,7 +383,7 @@ impl Source for DbusSource {
         }
         if selections() != Ok(1)
             || self.call::<_, (i32, i32)>(b, p, TEXT, "GetSelection", &(0i32,)) != Ok((0, length))
-            || matches_value(self, value) != Ok(true)
+            || self.matches_value(o, value) != Ok(true)
         {
             return Err(SELECTION.into());
         }
@@ -393,7 +394,7 @@ impl Source for DbusSource {
             // Never delete and then insert. A lost reply may follow a successful write.
             if self.call::<_, bool>(b, p, EDITABLE, "SetTextContents", &(text,)) != Ok(true)
                 || !verify_readback(
-                    |deadline| matches_value(&self.reader(deadline), text),
+                    |deadline| self.reader(deadline).matches_value(o, text),
                     freefall_client_core::session::input_interrupted,
                 )
             {
@@ -403,7 +404,7 @@ impl Source for DbusSource {
         Ok(())
     }
 
-    fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
+    fn insert_text(&mut self, o: &ObjRef, value: &str, text: &str) -> Result<(), String> {
         let caret: i32 = self.prop(&o.bus, &o.path, TEXT, "CaretOffset").unwrap_or(-1);
         let count = || self.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount");
         let before = count().map_err(|_| crate::ax::INSERT_UNAVAILABLE)?;
@@ -412,7 +413,23 @@ impl Source for DbusSource {
             return Err(crate::ax::INSERT_UNAVAILABLE.into());
         }
         let length = insert_length(text, || self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName"))?;
+        // Ask the toolkit for the split in its own offset units (UTF-16
+        // for Qt and scalar values for GTK). Compare the entire original
+        // field before the write, then the entire result on each readback.
         self.check_editable(o)?;
+        let part = |start, end| -> Result<String, String> {
+            if start == end {
+                return Ok(String::new());
+            }
+            self.call(&o.bus, &o.path, TEXT, "GetText", &(start, end))
+                .map_err(|_| "stale_target".into())
+        };
+        let prefix = part(0, position)?;
+        let suffix = part(position, before)?;
+        if value.strip_prefix(&prefix) != Some(suffix.as_str()) {
+            return Err("stale_target".into());
+        }
+        let expected = format!("{prefix}{text}{suffix}");
         check_stop()?;
         // A lost reply can follow a successful edit. Never suggest retrying it.
         let result = self
@@ -428,20 +445,8 @@ impl Source for DbusSource {
         const UNCONFIRMED: &str = "action_unverified: could not confirm insertion";
         match result {
             // Firefox can acknowledge InsertText without changing the field.
-            // Check growth as well as the slice so existing text cannot pass.
             Ok(true) => {
-                let confirmed = |deadline| -> Result<bool, String> {
-                    let reader = self.reader(deadline);
-                    let after = reader.prop::<i32>(&o.bus, &o.path, TEXT, "CharacterCount")?;
-                    if after <= before || (after - before) as usize > text.len() {
-                        return Ok(false);
-                    }
-                    // Never read back a field that has become a password.
-                    reader.check_editable(o)?;
-                    let end = position + (after - before);
-                    let inserted: String = reader.call(&o.bus, &o.path, TEXT, "GetText", &(position, end))?;
-                    Ok(inserted == text)
-                };
+                let confirmed = |deadline| self.reader(deadline).matches_value(o, &expected);
                 if verify_readback(confirmed, freefall_client_core::session::input_interrupted) {
                     Ok(())
                 } else {
@@ -517,9 +522,15 @@ mod tests {
             self.0.0.lock().unwrap().len() as i32
         }
 
+        #[zbus(property)]
+        fn caret_offset(&self) -> i32 {
+            let value = self.0.0.lock().unwrap();
+            if *value == "AB" { 0 } else { value.len() as i32 }
+        }
+
         async fn get_text(&self, start: i32, end: i32) -> String {
             let slice = self.0.0.lock().unwrap()[start as usize..end as usize].to_owned();
-            if slice == "stalled" {
+            if slice.ends_with("stalled") {
                 return std::future::pending().await;
             }
             slice
@@ -546,7 +557,7 @@ mod tests {
     impl Field {
         async fn insert_text(&self, _position: i32, text: &str, _length: i32) -> zbus::fdo::Result<bool> {
             match text {
-                "supported" | "stalled" => {
+                "supported" | "stalled" | "A" => {
                     self.0.lock().unwrap().push_str(text);
                     Ok(true)
                 }
@@ -586,7 +597,7 @@ mod tests {
         let conn = crate::bus::connect(bus.connection(), CALL_TIMEOUT).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(DbusSource::fixture(conn).insert_text(&field, "silent"));
+            let _ = tx.send(DbusSource::fixture(conn).insert_text(&field, "", "silent"));
         });
         let result = rx.recv_timeout(Duration::from_secs(6)).expect("InsertText stalled");
         assert!(result.unwrap_err().contains("could not confirm"));
@@ -607,25 +618,31 @@ mod tests {
             path: "/field".into(),
         };
         let mut src = DbusSource::fixture(bus.connect());
-        assert_eq!(src.insert_text(&field, "supported"), Ok(()));
-        assert_eq!(src.insert_text(&field, "later"), Ok(()));
+        // This widget always appends. A at offset zero must give AAB.
+        *widget.0.lock().unwrap() = "AB".into();
+        let error = src.insert_text(&field, "AB", "A").unwrap_err();
+        assert!(error.starts_with("action_unverified:"));
+        assert_eq!(*widget.0.lock().unwrap(), "ABA");
+        widget.0.lock().unwrap().clear();
+        assert_eq!(src.insert_text(&field, "", "supported"), Ok(()));
+        assert_eq!(src.insert_text(&field, "supported", "later"), Ok(()));
         assert_eq!(*widget.0.lock().unwrap(), "supportedlater");
         assert!(
-            src.insert_text(&field, "noop")
+            src.insert_text(&field, "supportedlater", "noop")
                 .unwrap_err()
                 .contains("could not confirm")
         );
         for text in ["refused", "unsupported"] {
-            let error = src.insert_text(&field, text).unwrap_err();
+            let error = src.insert_text(&field, "supportedlater", text).unwrap_err();
             assert!(error.starts_with("atspi_insert_unavailable:"), "{error}");
         }
         assert!(
-            !src.insert_text(&field, "uncertain")
+            !src.insert_text(&field, "supportedlater", "uncertain")
                 .unwrap_err()
                 .starts_with("atspi_insert_unavailable:")
         );
         let start = Instant::now();
-        let error = src.insert_text(&field, "stalled").unwrap_err();
+        let error = src.insert_text(&field, "supportedlater", "stalled").unwrap_err();
         assert!(error.starts_with("action_unverified:"));
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(*widget.0.lock().unwrap(), "supportedlaterstalled");

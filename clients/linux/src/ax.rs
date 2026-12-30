@@ -141,15 +141,16 @@ impl<S: Source> Accessibility for AtspiAx<S> {
                         && atspi::has_state(&info.states, atspi::state::EDITABLE)
                         && atspi::has_state(&info.states, atspi::state::ENABLED) =>
                 {
+                    let value = element.value.as_deref().ok_or("stale_target")?;
                     if self.src.pid(&found.bus) != Some(target.pid)
                         // The table may end mid-field at the read limit.
                         // Qt counts UTF-16 units, GTK counts Unicode scalars.
-                        || element.value.as_ref().is_none_or(|s| s.encode_utf16().count() >= atspi::MAX_TEXT as usize)
+                        || value.encode_utf16().count() >= atspi::MAX_TEXT as usize
                         || self.src.text(&found, atspi::MAX_TEXT) != element.value
                     {
                         return Err("stale_target".into());
                     }
-                    self.src.insert_text(&found, text).map(|_| "ax-insert")
+                    self.src.insert_text(&found, value, text).map(|_| "ax-insert")
                 }
                 Ok(_) => Err(INSERT_UNAVAILABLE.into()),
                 Err(_) => Err("stale_target".into()),
