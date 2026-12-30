@@ -1179,15 +1179,19 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
+                let mut result = AxResult {
+                    query_id: q.query_id.clone(),
+                    app: None,
+                    elements: vec![],
+                    frame: None,
+                    windows: None,
+                    hit: None,
+                };
+                if self.b.capture.privacy_hold().is_some() {
+                    self.discard_frame_context();
+                    return self.send(ev::AX_RESULT, &result);
+                }
                 if let Some([x, y]) = q.point {
-                    let mut result = AxResult {
-                        query_id: q.query_id.clone(),
-                        app: None,
-                        elements: vec![],
-                        frame: None,
-                        windows: None,
-                        hit: None,
-                    };
                     if q.app.is_none()
                         && self.has_desktop_context()
                         && self.frames_held.is_none()
@@ -1219,6 +1223,10 @@ impl<T: Transport> Client<T> {
                 let (elements, frame, windows) = match (self.binding(), self.frames.back()) {
                     (Some(target), Some((_, m))) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                        if self.b.capture.privacy_hold().is_some() {
+                            self.discard_frame_context();
+                            return self.send(ev::AX_RESULT, &result);
+                        }
                         let windows = self
                             .last_keep
                             .as_ref()
@@ -1738,6 +1746,10 @@ impl<T: Transport> Client<T> {
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        if self.b.capture.privacy_hold().is_some() {
+            self.discard_frame_context();
+            return Err("bad_command: input paused".into());
+        }
         let now = privacy::action_table(self.b.ax.as_ref(), &tree, target, m.frame);
         let current = unique_target(table, &now, el).ok_or("stale_target")?;
         if editing && (el.value != current.value || el.dialog != current.dialog) {

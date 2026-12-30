@@ -2665,3 +2665,31 @@ fn insert_approval_revalidates_the_field_on_a_new_frame() {
     assert_eq!(result[0]["ok"], true, "{result:?}");
     assert!(!h.posted.borrow().is_empty());
 }
+
+#[test]
+fn private_grant_revoked_during_tree_read_blocks_press_and_query() {
+    for query in [false, true] {
+        let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| cfg.platform = Some("linux".into()));
+        h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        h.revoke_on_read.set(true);
+        if query {
+            brain.say("ax.query", json!({"query_id":"q1"}));
+            c.pump(T).unwrap();
+            let r = brain.expect("ax.result");
+            assert!(r["elements"].as_array().unwrap().is_empty());
+            assert!(r["app"].is_null());
+        } else {
+            let r = command(
+                &mut brain,
+                &mut c,
+                json!([{"cmd_id":"c1","line":"press #1","frame_seq":1,"mode":"background","element":{"table":"t1","n":1}}]),
+            );
+            assert_eq!(r[0]["error"], "bad_command: input paused");
+            assert!(h.acted.borrow().is_empty());
+        }
+    }
+}

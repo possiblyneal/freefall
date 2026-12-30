@@ -16,6 +16,18 @@ pub(crate) struct VisualCapture {
     held: bool,
 }
 
+fn showing(info: &atspi::NodeInfo) -> Result<bool, String> {
+    let visible = has_state(&info.states, state::SHOWING);
+    if info.states.is_empty()
+        || info.role == 0
+        || matches!(info.role_name.as_str(), "" | "invalid" | "unknown")
+        || (!visible && has_state(&info.states, state::FOCUSED))
+    {
+        return Err(UNKNOWN.into());
+    }
+    Ok(visible)
+}
+
 // Match each top-level accessible exactly once. Window coordinates are local
 // on Wayland. Equal-sized windows cannot be distinguished by size alone.
 fn verify(
@@ -35,7 +47,7 @@ fn verify(
             return Err(UNKNOWN.into());
         }
         let info = src.info(&root)?;
-        if !has_state(&info.states, state::SHOWING) {
+        if !showing(&info)? {
             continue;
         }
         let [0, 0, w, h] = info.extents.ok_or(UNKNOWN)? else {
@@ -57,16 +69,7 @@ fn verify(
             }
             budget -= 1;
             let child = src.info(&obj)?;
-            if child.states.is_empty()
-                || child.role == 0
-                || matches!(child.role_name.as_str(), "" | "invalid" | "unknown")
-            {
-                return Err(UNKNOWN.into());
-            }
-            if !has_state(&child.states, state::SHOWING) {
-                if has_state(&child.states, state::FOCUSED) {
-                    return Err(UNKNOWN.into());
-                }
+            if !showing(&child)? {
                 continue;
             }
             if child.secure() {
@@ -291,7 +294,7 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn maps_secure_fields_in_overlapping_dialogs_and_refuses_ambiguous_roots() {
+    fn private_grant_maps_secure_fields_in_overlapping_dialogs_and_refuses_ambiguous_roots() {
         let mut bus = FakeBus::fixture();
         bus.window_relative = true;
         let app = obj(":1.5", "/org/a11y/atspi/accessible/root");
@@ -319,6 +322,9 @@ mod tests {
         assert_eq!(layout[&dialog], [20, 50, 320, 200]);
         assert_eq!(grant.masks, [[129., 189., 202., 26.]]);
         assert!(bus.text_reads.is_empty());
+        bus.nodes.get_mut(&dialog).unwrap().0.role_name = "unknown".into();
+        assert!(verify(&mut bus, &mut grant, &probe).is_err());
+        bus.nodes.get_mut(&dialog).unwrap().0.role_name = "dialog".into();
         let button = obj(":1.5", "/go");
         bus.nodes.get_mut(&button).unwrap().0.role_name = "unknown".into();
         assert!(verify(&mut bus, &mut grant, &probe).is_err());
