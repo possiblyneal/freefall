@@ -142,9 +142,13 @@ store. Edits and **Remove all** affect only the local file.
 
 The planner checks the current app on each turn. During whole-screen
 sharing on KDE, Freefall matches the verified active executable to your
-notes. Replay refreshes the app before sending the task. A missing or
-stale report, a capture hold or Private mode suppresses notes. The
-executable name grants no input permission.
+notes. In Private mode, the Linux client checks the shared process,
+its start time and its executable path. It sends only the executable
+filename for matching. The selected model can receive matching notes
+even while you work in another app. The typed selector never selects
+notes. Replay checks the process again before sending the task.
+A missing or stale report, a sharing hold, a disconnect or a restarted
+app suppresses notes. The executable name grants no input permission.
 
 The single-suffix regression adapts
 [PR 1987](https://github.com/walidboulanouar/freefall/pull/1987).

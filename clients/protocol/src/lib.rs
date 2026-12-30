@@ -291,6 +291,9 @@ pub struct ClientState {
     pub frontmost_app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontmost_bundle: Option<String>,
+    /// Linux Private mode only. Never used to infer keyboard focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_executable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2665,3 +2665,56 @@ fn insert_approval_revalidates_the_field_on_a_new_frame() {
     assert_eq!(result[0]["ok"], true, "{result:?}");
     assert!(!h.posted.borrow().is_empty());
 }
+
+#[test]
+fn private_executable_is_rechecked_before_history_replay() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    struct Probe(Rc<Cell<u64>>, Rc<Cell<&'static str>>);
+    impl privacy::ProcessProbe for Probe {
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            assert_eq!(pid, APP.pid);
+            Some(self.0.get())
+        }
+        fn executable(&self, pid: u32) -> Option<std::path::PathBuf> {
+            assert_eq!(pid, APP.pid);
+            Some(self.1.get().into())
+        }
+    }
+    let (t, peer) = mem_pair();
+    let mut brain = Brain(peer);
+    let (mut b, h) = fakes::backends(Some(APP));
+    let start = Rc::new(Cell::new(APP.start_time));
+    let path = Rc::new(Cell::new("/usr/bin/kate"));
+    b.probe = Box::new(Probe(start.clone(), path.clone()));
+    let mut cfg = ClientConfig::new("freefall-linux/0.1");
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "mail".into(),
+    };
+    let mut c = Client::new(cfg, t, b);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    c.replay("summary").unwrap();
+    let state = brain.expect("client.state");
+    assert_eq!(state["private_executable"], "kate");
+    assert_eq!(state["frontmost_app"], Value::Null);
+    assert!(!state.to_string().contains("/usr/bin"));
+    brain.expect("input.text.append");
+    // A different executable, even with the same filename, is not this app.
+    path.set("/opt/other/kate");
+    c.replay("summary").unwrap();
+    assert!(brain.expect("client.state").get("private_executable").is_none());
+    brain.expect("input.text.append");
+    path.set("/usr/bin/kate");
+    start.set(APP.start_time + 1);
+    c.replay("summary").unwrap();
+    assert!(brain.expect("client.state").get("private_executable").is_none());
+    brain.expect("input.text.append");
+    start.set(APP.start_time);
+    h.windows.borrow_mut().clear();
+    assert!(!c.capture_once().unwrap());
+    let hold = brain.expect("client.state");
+    assert!(hold["frames_held"].is_string() && hold.get("private_executable").is_none());
+}

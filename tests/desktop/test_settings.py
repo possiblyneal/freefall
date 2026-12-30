@@ -731,6 +731,9 @@ def test_manage_app_notes_with_cli(prefs, monkeypatch):
     settings = Settings(prefs, lambda: None, lambda: None)
     settings.open_page("App Notes")
     notes = settings.notes
+    from PySide6.QtWidgets import QLabel
+
+    assert any("Private mode uses the shared app" in w.text() for w in notes.findChildren(QLabel))
     notes.app.setCurrentText("kate")
     notes.line.setText("Use plain text")
     store = AppNotes.in_data_dir(prefs.directory)

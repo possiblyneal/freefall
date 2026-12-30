@@ -944,7 +944,7 @@ class NotesEditor(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(
             label(
-                "A matching instruction may go to the selected model when Freefall verifies the active executable during whole-screen sharing. Private mode omits these notes. Avoid secrets."
+                "The selected model may receive notes matching the verified executable. Private mode uses the shared app even when another app is in front. Whole-screen sharing uses the active app. Avoid secrets."
             )
         )
         self.rows = QListWidget()
