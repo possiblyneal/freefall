@@ -88,6 +88,7 @@ def test_drive_picker_uses_a_unique_connector_even_for_equal_sizes(app, monkeypa
         return labels[1], True
 
     monkeypatch.setattr(QInputDialog, "getItem", choose)
+
     class Prefs(dict):
         def start(self):
             return dict(mode="drive", private=None)
