@@ -534,12 +534,12 @@ mod tests {
             atomic::{AtomicU64, Ordering},
         };
         let bus = crate::test_bus::TestBus::start();
-        let service = bus.connect();
         let generation = Arc::new(AtomicU64::new(7));
-        service
-            .object_server()
-            .at("/FreefallGuard", Layout(generation.clone()))
+        let builder = bus
+            .connection()
+            .serve_at("/FreefallGuard", Layout(generation.clone()))
             .unwrap();
+        let service = crate::bus::connect(builder, Duration::from_secs(10)).unwrap();
         let mut guard = Guard::fixture(bus.connect(), service.unique_name().unwrap().to_string());
         (guard.generation, guard.display) = guard.outputs().unwrap();
         let mut stream = Stream {
