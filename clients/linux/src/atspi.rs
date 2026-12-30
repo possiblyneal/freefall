@@ -272,6 +272,22 @@ pub fn to_frame(e: [i32; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
     ]
 }
 
+// The shared table combines windows. Clip in the owning root's local
+// coordinates, then map both edges by pixel center as Mapping::to_global
+// does. Rounding origin and width separately can add a neighboring pixel.
+fn visual_rect(rect: [i32; 4], size: [i32; 2], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
+    let axis = |i: usize| {
+        let scale = f64::from(frame[i]) / region[i + 2];
+        let edge = |p: i32| ((f64::from(p.clamp(0, size[i])) - region[i]) * scale - 0.5).ceil() as i64;
+        let start = edge(rect[i]);
+        let end = edge(rect[i].saturating_add(rect[i + 2].max(0)));
+        (start, end - start)
+    };
+    let (x, w) = axis(0);
+    let (y, h) = axis(1);
+    [x, y, w, h]
+}
+
 /// The bound target's application roots: only connections whose pid is the
 /// target and whose process start time still matches.
 pub fn target_apps(
@@ -304,6 +320,7 @@ struct Walk<'a> {
     nodes: usize,
     windows: usize,
     incomplete_windows: bool,
+    visual_size: Option<[i32; 2]>,
     listed: Vec<Listed>,
 }
 
@@ -351,6 +368,7 @@ impl Walk<'_> {
                         return None;
                     }
                     self.windows += 1;
+                    self.visual_size = Some([width, height]);
                     self.region = [x - f64::from(left), y - f64::from(top), w, h];
                 }
                 Placement::Single(pinned) => {
@@ -381,7 +399,10 @@ impl Walk<'_> {
         let secure = info.secure();
         let rect = info
             .extents
-            .map(|e| to_frame(e, self.region, self.frame))
+            .map(|e| match self.visual_size {
+                Some(size) => visual_rect(e, size, self.region, self.frame),
+                None => to_frame(e, self.region, self.frame),
+            })
             .unwrap_or([0, 0, 0, 0]);
         let role_name = if secure {
             "password text".to_string()
@@ -478,6 +499,7 @@ pub(crate) fn read_apps(
         nodes: 0,
         windows: 0,
         incomplete_windows: false,
+        visual_size: None,
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
@@ -994,6 +1016,53 @@ pub mod tests {
         assert!(rows.iter().any(|e| e.role == SECURE_ROLE && e.value.is_none()));
         assert!(!bus.text_reads.contains(&obj(":1.5", "/pw")));
         assert!(!format!("{rows:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn visual_rows_stop_at_their_own_window_even_when_scaled() {
+        let mut bus = FakeBus::fixture();
+        bus.window_relative = true;
+        let app = obj(":1.5", "/org/a11y/atspi/accessible/root");
+        let a = obj(":1.5", "/w");
+        let b = obj(":1.5", "/second");
+        let go = obj(":1.5", "/go");
+        let root = bus.nodes.get_mut(&a).unwrap();
+        root.0.extents = Some([0, 0, 200, 200]);
+        root.1 = vec![go.clone()];
+        let mut second = root.clone();
+        second.0.extents = Some([0, 0, 300, 200]);
+        second.1.clear();
+        bus.nodes.insert(b.clone(), second);
+        bus.nodes.get_mut(&app).unwrap().1.push(b.clone());
+        let layout = crate::window::Layout::default();
+        layout
+            .borrow_mut()
+            .extend([(a, [0, 0, 200, 200]), (b, [200, 0, 300, 200])]);
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let region = [0., 0., 500., 200.];
+        for (extent, fw, expected) in [
+            ([180, 50, 80, 30], 500, [180, 50, 20, 30]),
+            ([120, 50, 80, 30], 500, [120, 50, 80, 30]),
+            ([181, 50, 19, 30], 201, [73, 50, 7, 30]),
+            ([220, 50, 60, 30], 500, [200, 50, 0, 30]),
+        ] {
+            bus.nodes.get_mut(&go).unwrap().0.extents = Some(extent);
+            let frame = [fw, 200];
+            let (roots, listed) = read_apps(
+                &mut bus,
+                target,
+                &probe,
+                region,
+                frame,
+                std::slice::from_ref(&app),
+                Placement::Visual(&layout, region),
+            )
+            .unwrap();
+            assert_eq!(listed.iter().find(|row| row.obj == go).unwrap().rect, expected);
+            let (rows, _) = freefall_client_core::privacy::element_table(&roots, target, frame);
+            assert!(rows.iter().all(|row| row.x + row.w <= expected[0] + expected[2]));
+        }
     }
 
     #[test]
