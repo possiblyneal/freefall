@@ -309,3 +309,24 @@ def test_reported_target_change_expires_observation_even_after_return(monkeypatc
                     await bridge.call("act", lines=["press tab"], observation=seen["observation"])
 
     asyncio.run(run())
+
+
+def test_batch_can_continue_after_same_field_acknowledgement(monkeypatch):
+    async def run():
+        async with running(monkeypatch) as (bridge, url), desktop(url, mode="drive", target="Fixture") as ws:
+            focus = dict(role="field", title="Name")
+            await send(ws, "client.state", ax_focus=focus)
+            await send(ws, "bad")
+            await until(ws, "error")
+            seen = await bridge.call("observe")
+            async with asyncio.timeout(3):
+                action = asyncio.create_task(
+                    bridge.call("act", lines=["press a", "press b"], observation=seen["observation"])
+                )
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                await ack(ws, cmd)
+                await send(ws, "client.state", ax_focus=dict(focus, after_cmd=cmd["cmd_id"]))
+                await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+                assert await action == ["press a (ok)", "press b (ok)"]
+
+    asyncio.run(run())

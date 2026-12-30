@@ -386,6 +386,13 @@ def failure_message(result) -> str:
     return text[:300]
 
 
+def _focus_target(focus):
+    """A report can acknowledge a newer command without changing focus."""
+    if isinstance(focus, dict):
+        return {k: v for k, v in focus.items() if k != "after_cmd"}
+    return focus
+
+
 def acting_code(exc: AgentActing) -> str:
     """The error code for a run the acting lock refused (safety/acting.py):
     agent_acting when another run holds it, acting_lock when the lock file
@@ -1263,7 +1270,9 @@ class Session:
                 front_now = (self.state.get("frontmost_app"), self.state.get("frontmost_bundle"))
                 # Focus can move without a visible pixel or element change.
                 # Expire the observation even if focus later moves back.
-                if focus_before != self.state.get("ax_focus") or front_now != (front_before or (None, None)):
+                if _focus_target(focus_before) != _focus_target(self.state.get("ax_focus")) or front_now != (
+                    front_before or (None, None)
+                ):
                     self.observation_generation += 1
                 if front_before is not None and front_now != front_before:
                     self.front_changed_t = self.state_t
