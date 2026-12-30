@@ -664,6 +664,30 @@ impl Capture for PortalCapture {
     fn user_press(&self) -> Option<u64> {
         self.guard.counters().ok().map(|a| if a[4] == 1 { a[2] } else { 0 })
     }
+    fn supports_context(&self) -> bool {
+        self.target.is_none()
+    }
+    fn desktop_context(
+        &mut self,
+        identity: &str,
+        point: Option<(f64, f64)>,
+    ) -> Option<freefall_client_core::backend::DesktopContext> {
+        if self.target.is_some() || self.hold.is_some() || self.session.active().is_err() {
+            return None;
+        }
+        let context = self.guard.context(identity, point, self.bounds()?)?;
+        self.session.active().ok()?;
+        Some(context)
+    }
+    fn editable_focus_identity(&mut self) -> Result<Option<String>, String> {
+        let Some(identity) = self.frame_focus_identity() else {
+            return Ok(None);
+        };
+        if self.desktop_context(&identity, None).is_none() {
+            return Ok(None);
+        }
+        Ok(self.guard.frame.borrow().as_ref().and_then(|e| e.editable.clone()))
+    }
     fn frame_focus_identity(&self) -> Option<String> {
         self.guard.frame.borrow().as_ref().map(|e| e.focus.clone())
     }
@@ -1833,6 +1857,10 @@ mod guarded_tests {
             scene: 7,
             presented: 12,
             focus: "only local".into(),
+            editable: None,
+            app: None,
+            role: "field",
+            hit: None,
             secure: true,
             fields: vec![[15., 5., 10., 10.]],
             managers: vec![[25., 5., 10., 10.]],

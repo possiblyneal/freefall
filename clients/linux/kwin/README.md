@@ -107,3 +107,26 @@ KWin supplies the evidence that X11, wlroots and COSMIC integrations cannot
 supply on Plasma. No raw device access or shell dialog is used.
 [#3564](https://github.com/walidboulanouar/freefall/pull/3564) was a capture
 reference only.
+
+## Verify the current app and field
+
+Use the matching plugin and client together. The snapshot now includes
+both logical pointer coordinates. An older snapshot pauses sharing.
+On each full-screen capture cycle and before a request, Freefall checks
+the current window, executable, AT-SPI owner, field and shared output
+against the frame. The planner can see the executable basename and
+normalized roles. A pointer role requires a matching KWin surface and
+an accessible control inside that window. A point query uses frame pixels.
+Its role-only answer cannot make an unnamed click safe.
+
+A missing owner, ambiguous focus, changed layout or secure focus clears
+the report. Private Background never sends another app's identity or a
+desktop pointer hit. The Insert check compares a local editable-field
+identity after the user returns. Drive also checks the activation
+generation, so returning to an app cannot restore a previous approval.
+
+This adapts the state reporting in Rawson08’s
+[#1295](https://github.com/walidboulanouar/freefall/pull/1295)
+and the focus and role checks in Theskr142’s
+[#2832](https://github.com/walidboulanouar/freefall/pull/2832)
+and [#2818](https://github.com/walidboulanouar/freefall/pull/2818).

@@ -514,6 +514,9 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if target_app.is_none() && self.b.capture.supports_context() {
+            capabilities.push("ax.hit".into());
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -617,6 +620,7 @@ impl<T: Transport> Client<T> {
         {
             return Err(hint.into());
         }
+        self.report_desktop()?;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
@@ -630,6 +634,7 @@ impl<T: Transport> Client<T> {
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
         if self.b.capture.unchanged() {
+            self.report_desktop()?;
             return Ok(false);
         }
         let display = self.cfg.scope.display();
@@ -688,7 +693,7 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
-        if self.frames_held.take().is_some() {
+        if self.frames_held.take().is_some() && !self.has_desktop_context() {
             // The clear goes out before the frame: the brain counts only
             // frames that arrive after it as fresh.
             let held = self.b.input.held();
@@ -702,6 +707,7 @@ impl<T: Transport> Client<T> {
                 self.frame_focus.pop_front();
             }
         }
+        self.report_desktop()?;
         let size = [frame.width, frame.height];
         self.t
             .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
@@ -1007,6 +1013,42 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
+                if let Some([x, y]) = q.point {
+                    let mut result = AxResult {
+                        query_id: q.query_id.clone(),
+                        app: None,
+                        elements: vec![],
+                        frame: None,
+                        windows: None,
+                        hit: None,
+                    };
+                    if q.app.is_none()
+                        && self.has_desktop_context()
+                        && self.frames_held.is_none()
+                        && let Some(&(seq, m)) = self.frames.back()
+                        && Some(seq) == q.frame_seq
+                        && let Ok(point) = m.to_global(x, y)
+                        && let Some(ctx) = self.desktop_context(Some(point))
+                        && let Some((role, rect)) = ctx.hit
+                    {
+                        let [left, top, w, h] = m.mask_rect(rect);
+                        if (left as i64..i64::from(left + w)).contains(&x)
+                            && (top as i64..i64::from(top + h)).contains(&y)
+                        {
+                            result.frame = Some(m.frame);
+                            result.app = Some(ctx.app);
+                            result.hit = Some(AxElement {
+                                role,
+                                x: left.into(),
+                                y: top.into(),
+                                w: w.into(),
+                                h: h.into(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    return self.send(ev::AX_RESULT, &result);
+                }
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame, windows) = match (self.binding(), self.frames.back()) {
                     (Some(target), Some((_, m))) => {
@@ -1026,6 +1068,7 @@ impl<T: Transport> Client<T> {
                 self.send(
                     ev::AX_RESULT,
                     &AxResult {
+                        hit: None,
                         query_id: q.query_id.clone(),
                         app,
                         elements,
@@ -1661,6 +1704,27 @@ impl<T: Transport> Client<T> {
         self.send_results()
     }
 
+    fn has_desktop_context(&self) -> bool {
+        self.binding().is_none() && self.b.capture.supports_context()
+    }
+    fn desktop_context(&mut self, point: Option<(f64, f64)>) -> Option<crate::backend::DesktopContext> {
+        let (seq, identity) = self.frame_focus.back()?;
+        if self.seq != *seq || self.frames_held.is_some() {
+            return None;
+        }
+        self.b.capture.desktop_context(identity, point)
+    }
+    fn report_desktop(&mut self) -> Result<Option<Point>, String> {
+        if !self.has_desktop_context() {
+            return Ok(None);
+        }
+        let context = self.desktop_context(None);
+        let pointer = context.as_ref().and_then(|c| c.pointer);
+        let held = self.b.input.held();
+        self.send_context(held, pointer.unwrap_or(Point { x: 0., y: 0. }), None, context)?;
+        Ok(pointer)
+    }
+
     /// `client.state` with the pointer and held keys. `frontmost` is the
     /// frontmost app instance; only the target's name is ever sent.
     pub fn send_state(
@@ -1669,12 +1733,39 @@ impl<T: Transport> Client<T> {
         pointer: Point,
         frontmost: Option<TargetBinding>,
     ) -> Result<(), String> {
+        self.send_context(held, pointer, frontmost, None)
+    }
+    fn send_context(
+        &mut self,
+        held: Vec<String>,
+        pointer: Point,
+        frontmost: Option<TargetBinding>,
+        context: Option<crate::backend::DesktopContext>,
+    ) -> Result<(), String> {
+        let app = context.as_ref().map(|c| c.app.clone());
         let state = ClientState {
+            frontmost_bundle: app.clone(),
+            pointer_role: context
+                .as_ref()
+                .and_then(|c| c.hit.as_ref())
+                .map(|(role, _)| role.clone()),
             held,
-            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
+            frontmost_app: app.or_else(|| privacy::frontmost_for_wire(frontmost, &self.cfg.scope)),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
-            ax_focus: self.reported_focus.clone(),
+            ax_focus: if self.frames_held.is_some() {
+                None
+            } else if let Some(c) = context {
+                Some(AxFocus {
+                    role: c.role,
+                    title: String::new(),
+                    context: None,
+                    after_cmd: self.last_ran.clone(),
+                    bundle: None,
+                })
+            } else {
+                self.reported_focus.clone()
+            },
             frames_held: self.frames_held.as_ref().map(|(why, _)| why.clone()),
             frames_held_since: self.frames_held.as_ref().map(|(_, since)| *since),
         };

@@ -17,7 +17,7 @@ from freefall.providers.fake import FakeProvider
 
 from brain_host import as_brain_host
 from test_elements import client
-from test_server import send
+from test_server import send, until
 
 
 def prompt_of(call) -> str:
@@ -62,3 +62,24 @@ def test_each_turn_shows_the_latest_client_report(monkeypatch):
     assert state_line(second)["pointer"] == {"x": 5, "y": 6}
     assert second.count("Client state (untrusted)") == 1  # one line, not one per report
     assert "ax_focus" not in state_line(second) and "Secret day" not in second
+
+
+def test_kde_context_has_roles_only_and_clears_on_lost_ownership(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+
+    async def replay_kde():
+        async with client(mode="dry-run", target=None, platform="linux") as (ws, s):
+            for known in (True, False):
+                app = dict(frontmost_app="editor", frontmost_bundle="editor", pointer_role="button")
+                if known:
+                    app["ax_focus"] = dict(role="field", title="Private label")
+                await send(ws, "client.state", held=[], pointer=dict(x=2, y=3), **(app if known else {}))
+                await send(ws, "bad")
+                await until(ws, "error")
+                hints = "\n".join(s.brain().state_hints())
+                assert "Private label" not in hints
+                assert ('"focus_role": "field"' in hints) == known
+                assert ('"pointer_role": "button"' in hints) == known
+                assert ("editor" in hints) == known
+
+    asyncio.run(replay_kde())

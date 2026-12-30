@@ -1244,6 +1244,9 @@ class Session:
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
+                if self.platform == "linux":
+                    self.state.pop("frontmost_app", None)
+                self.state.pop("pointer_role", None)
                 # And for a hold: the model reads the state as a hint, and a
                 # window that is back is not away any more.
                 self.state.pop("frames_held", None)
@@ -1542,7 +1545,15 @@ class Session:
         if "say.stream" in self.capabilities and not self.local:
             # A client that shows a say line's words as they stream (`say.partial`).
             b.say_stream = sink
-        if "ax.hit" in self.capabilities and self.takes_tables and not self.local and not self.private_capture:
+        if (
+            "ax.hit" in self.capabilities
+            and not self.local
+            and not self.private_capture
+            and (
+                self.takes_tables
+                or (self.platform == "linux" and self.capture_mode == "screen" and not self.target_app)
+            )
+        ):
             # The whole screen shared: a click asked only because no table
             # row names its point is judged by what the client's hit test
             # names there now (Brain._named_at_point).

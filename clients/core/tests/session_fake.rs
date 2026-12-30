@@ -2253,3 +2253,52 @@ fn linux_rejected_selection_cannot_append_or_change_the_next_task() {
     let r = command(&mut brain, &mut c, json!([write]));
     assert_eq!(r[0]["observed"]["via"], "ax-insert");
 }
+
+#[test]
+fn screen_context_is_fresh_and_point_queries_never_fall_back_to_private_tables() {
+    use freefall_client_core::backend::DesktopContext;
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    let mut state = h.context.borrow_mut();
+    *state = Some(DesktopContext {
+        app: "editor".into(),
+        role: "field".into(),
+        pointer: Some(Point { x: 10.5, y: 7.5 }),
+        hit: Some(("button".into(), [8., 4., 12., 10.])),
+    });
+    drop(state);
+    *h.focus.borrow_mut() = Some("local identity".into());
+    assert!(c.capture_once().unwrap());
+    let report = brain.expect("client.state");
+    assert_eq!(report["frontmost_bundle"], "editor");
+    assert_eq!(report["frontmost_app"], "editor");
+    assert_eq!(report["pointer_role"], "button");
+    assert_eq!(report["ax_focus"], json!({"role":"field","title":""}));
+    assert!(!report.to_string().contains("local identity"));
+    let _: brain::ClientState = serde_json::from_value(report).unwrap();
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    for (seq, valid) in [(1, true), (0, false)] {
+        brain.say("ax.query", json!({"query_id":"q","point":[10,7],"frame_seq":seq}));
+        c.pump(T).unwrap();
+        let result = brain.expect("ax.result");
+        assert_eq!(result["hit"]["role"] == "button", valid);
+        assert_eq!(result["elements"], json!([]));
+    }
+    *h.focus.borrow_mut() = Some("different".into());
+    c.send_text("hello").unwrap();
+    let cleared = brain.expect("client.state");
+    for k in ["frontmost_app", "frontmost_bundle", "pointer_role", "ax_focus"] {
+        assert!(cleared[k].is_null());
+    }
+    assert!(brain.expect("input.text.append").get("pointer").is_none());
+
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    h.tree.borrow_mut().push(button("Private", [2, 2, 20, 20], true));
+    c.capture_once().unwrap();
+    while brain.within(Duration::from_millis(10)).is_some() {}
+    brain.say("ax.query", json!({"query_id":"q","point":[10,7],"frame_seq":1}));
+    c.pump(T).unwrap();
+    let result = brain.expect("ax.result");
+    assert_eq!(result["elements"], json!([]));
+    assert!(result["hit"].is_null());
+}

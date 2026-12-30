@@ -541,16 +541,60 @@ mod tests {
     }
 }
 
+pub(crate) struct WindowInspection {
+    pub identity: String,
+    pub role: &'static str,
+    pub secure: bool,
+    pub editable: bool,
+    pub masks: Vec<[f64; 4]>,
+    pub hit: Option<(&'static str, [f64; 4])>,
+}
+
 impl DbusSource {
-    /// Like SecureFieldMask, inspect roles and geometry without requesting
-    /// names, descriptions, values or text. Bind the walk to one active
-    /// top-level object (upstream #2868) and one bus owner.
-    pub(crate) fn password_fields(
+    /// Accept only an immediate child visited by the ordinary privacy walk.
+    /// Never follow a reference supplied by another bus owner.
+    fn child_at(&self, parent: &ObjRef, (x, y): (f64, f64)) -> Option<String> {
+        let (bus, path): (String, OwnedObjectPath) = self
+            .call(
+                &parent.bus,
+                &parent.path,
+                COMPONENT,
+                "GetAccessibleAtPoint",
+                &(x.floor() as i32, y.floor() as i32, COORD_SCREEN),
+            )
+            .ok()?;
+        (bus.is_empty() || bus == parent.bus).then(|| path.to_string())
+    }
+
+    fn screen_rect(&self, o: &ObjRef, bounds: [f64; 4]) -> Option<[f64; 4]> {
+        let rect: (i32, i32, i32, i32) = self
+            .call(&o.bus, &o.path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+            .ok()?;
+        let [x, y, w, h] = [rect.0, rect.1, rect.2, rect.3].map(f64::from);
+        let [left, top, width, height] = bounds;
+        (w > 0. && h > 0. && x >= left && y >= top && x + w <= left + width && y + h <= top + height)
+            .then_some([x, y, w, h])
+    }
+
+    #[cfg(test)]
+    fn password_fields(
         &mut self,
         pid: u32,
         window: [f64; 4],
         siblings: &[[f64; 4]],
-    ) -> Result<(String, bool, Vec<[f64; 4]>), &'static str> {
+    ) -> Result<WindowInspection, &'static str> {
+        self.inspect_window(pid, window, siblings, None)
+    }
+    /// Like SecureFieldMask, inspect roles and geometry without requesting
+    /// names, descriptions, values or text. Bind the walk to one active
+    /// top-level object (upstream #2868) and one bus owner.
+    pub(crate) fn inspect_window(
+        &mut self,
+        pid: u32,
+        window: [f64; 4],
+        siblings: &[[f64; 4]],
+        point: Option<(f64, f64)>,
+    ) -> Result<WindowInspection, &'static str> {
         use crate::atspi::{ROLE_PASSWORD_TEXT, has_state, state};
         use crate::guard::UNKNOWN;
         let deadline = std::time::Instant::now() + Duration::from_millis(300);
@@ -605,7 +649,8 @@ impl DbusSource {
         if [rect.0, rect.1, rect.2, rect.3].map(f64::from) != window {
             return Err(UNKNOWN);
         }
-        let mut stack = vec![(root.clone(), window, true)];
+        let mut hit = None;
+        let mut stack = vec![(root.clone(), window, true, point)];
         let mut remaining = siblings.to_vec();
         for other in others {
             check()?;
@@ -618,12 +663,12 @@ impl DbusSource {
             let bounds = [rect.0, rect.1, rect.2, rect.3].map(f64::from);
             let i = remaining.iter().position(|r| *r == bounds).ok_or(UNKNOWN)?;
             remaining.swap_remove(i);
-            stack.push((other, bounds, false));
+            stack.push((other, bounds, false, None));
         }
         let mut focus = None;
         // An unrepresented sibling is opaque to AT-SPI. Cover its whole frame.
         let mut masks = remaining;
-        while let Some((o, bounds, primary)) = stack.pop() {
+        while let Some((o, bounds, primary, point)) = stack.pop() {
             if o.bus != root.bus || budget == 0 {
                 return Err(UNKNOWN);
             }
@@ -648,44 +693,75 @@ impl DbusSource {
                 return Err(UNKNOWN);
             }
             let secure = role == ROLE_PASSWORD_TEXT || name == "password text";
-            if focused
-                && (!primary
+            let kind = crate::atspi::role(&name).0;
+            let rect = if secure || focused || (point.is_some() && o != root) {
+                check()?;
+                self.screen_rect(&o, bounds)
+            } else {
+                None
+            };
+            if focused {
+                if !primary
                     || o == root
                     || matches!(name.as_str(), "document web" | "document frame" | "web area")
-                    || focus
-                        .replace((format!("{}:{}:{}", o.bus, root.path, o.path), secure))
-                        .is_some())
-            {
-                return Err(UNKNOWN);
+                    || focus.is_some()
+                {
+                    return Err(UNKNOWN);
+                }
+                let editable = !secure
+                    && kind == "field"
+                    && rect.is_some()
+                    && has_state(&flags, state::EDITABLE)
+                    && has_state(&flags, state::ENABLED);
+                let identity = format!("{}:{}:{}:{role}:{kind}:{editable}:{rect:?}", o.bus, root.path, o.path);
+                focus = Some((identity, kind, secure, editable));
             }
             if secure {
-                const BOUNDS: &str = "Screen paused: a password field is focused";
-                check()?;
-                let (x, y, w, h): (i32, i32, i32, i32) = self
-                    .call(&o.bus, &o.path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                    .map_err(|_| BOUNDS)?;
-                let [x, y, w, h] = [x, y, w, h].map(f64::from);
-                let [left, top, width, height] = bounds;
-                if w <= 0. || h <= 0. || x < left || y < top || x + w > left + width || y + h > top + height {
-                    return Err(BOUNDS);
-                }
-                masks.push([x, y, w, h]);
+                masks.push(rect.ok_or("Screen paused: a password field is focused")?);
                 continue;
+            }
+            if let (Some((px, py)), Some([x, y, w, h])) = (point, rect)
+                && !matches!(kind, "window" | "group" | "text" | "image")
+                && px >= x
+                && px < x + w
+                && py >= y
+                && py < y + h
+            {
+                hit = Some((kind, [x, y, w, h]));
             }
             check()?;
             let children = self.children(&o).map_err(|_| UNKNOWN)?;
             if children.len() + stack.len() > budget {
                 return Err(UNKNOWN);
             }
-            stack.extend(children.into_iter().map(|child| (child, bounds, primary)));
+            let at = point
+                .filter(|_| !children.is_empty())
+                .and_then(|p| self.child_at(&o, p));
+            stack.extend(children.into_iter().map(|child| {
+                let matched = point.filter(|_| at.as_ref() == Some(&child.path));
+                (child, bounds, primary, matched)
+            }));
         }
-        let (field, secure) = focus.ok_or(UNKNOWN)?;
+        let (identity, role, secure, editable) = focus.ok_or(UNKNOWN)?;
         check()?;
         if self.pid(&root.bus) != Some(pid) {
             return Err(UNKNOWN);
         }
         check()?;
-        Ok((field, secure, masks))
+        if masks
+            .iter()
+            .any(|&[x, y, w, h]| point.is_some_and(|(px, py)| px >= x && px < x + w && py >= y && py < y + h))
+        {
+            hit = None;
+        }
+        Ok(WindowInspection {
+            identity,
+            role,
+            secure,
+            editable,
+            masks,
+            hit,
+        })
     }
 }
 
@@ -729,18 +805,70 @@ mod privacy_tests {
             self.role
         }
         fn get_role_name(&self) -> &str {
-            if self.role == 40 { "password text" } else { "frame" }
+            match self.role {
+                40 => "password text",
+                61 => "text",
+                _ => "frame",
+            }
         }
     }
     struct BoxAt(i32, i32, i32, i32);
     #[zbus::interface(name = "org.a11y.atspi.Component")]
     impl BoxAt {
+        fn get_accessible_at_point(&self, x: i32, y: i32, coord: u32) -> (String, OwnedObjectPath) {
+            assert_eq!(coord, COORD_SCREEN);
+            let path = if self.0 == 10 && (12..62).contains(&x) && (25..35).contains(&y) {
+                "/field"
+            } else {
+                "/org/a11y/atspi/null"
+            };
+            (String::new(), OwnedObjectPath::try_from(path).unwrap())
+        }
         fn get_extents(&self, coord: u32) -> (i32, i32, i32, i32) {
             assert_eq!(coord, COORD_SCREEN);
             (self.0, self.1, self.2, self.3)
         }
     }
 
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn role_only_hit_and_editable_identity_follow_the_field() {
+        use crate::atspi::state;
+        let bus = crate::test_bus::TestBus::start();
+        let service = bus.connect();
+        service.request_name(REGISTRY).unwrap();
+        let node = |child, state, role| Node {
+            owner: service.unique_name().unwrap().to_string(),
+            child,
+            state,
+            role,
+        };
+        let server = service.object_server();
+        server.at(ROOT, node(Some("/app"), 0, 1)).unwrap();
+        server.at("/app", node(Some("/top"), 0, 1)).unwrap();
+        server.at("/top", node(Some("/field"), 2, 23)).unwrap();
+        server.at("/top", BoxAt(10, 20, 80, 60)).unwrap();
+        server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
+        let mut source = DbusSource::fixture(bus.connect());
+        let pid = std::process::id();
+        let window = [10., 20., 80., 60.];
+        let flags = (1 << state::FOCUSED) | (1 << state::SHOWING) | (1 << state::ENABLED);
+        for (role, extra, editable) in [(61, 1 << 7, true), (61, 0, false), (40, 1 << 7, false)] {
+            server.at("/field", node(None, flags | extra, role)).unwrap();
+            let info = source.inspect_window(pid, window, &[], Some((12.5, 25.25))).unwrap();
+            assert_eq!(info.editable, editable);
+            assert_eq!(info.hit.is_some(), role != 40);
+            assert!(
+                source
+                    .inspect_window(pid, window, &[], Some((62., 25.)))
+                    .unwrap()
+                    .hit
+                    .is_none()
+            );
+            server.remove::<Node, _>("/field").unwrap();
+            assert!(source.inspect_window(pid, window, &[], None).is_err());
+        }
+    }
     #[test]
     #[ignore = "starts a private dbus-daemon"]
     fn masks_only_with_a_live_owner_and_verified_screen_coordinates() {
@@ -770,14 +898,16 @@ mod privacy_tests {
         let window = [10., 20., 80., 60.];
         assert!(source.password_fields(pid, window, &[]).is_err());
         server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
-        let (_, secure, rects) = source.password_fields(pid, window, &[]).unwrap();
+        let WindowInspection {
+            secure, masks: rects, ..
+        } = source.password_fields(pid, window, &[]).unwrap();
         assert!(secure);
         let other = [100., 20., 40., 20.];
         assert!(
             source
                 .password_fields(pid, window, &[other])
                 .unwrap()
-                .2
+                .masks
                 .contains(&other)
         );
         assert_eq!(rects, [[12., 25., 50., 10.]]);
@@ -790,7 +920,7 @@ mod privacy_tests {
         server.at("/other", BoxAt(100, 20, 40, 20)).unwrap();
         server.at("/second", node(None, 1 << state::SHOWING, 40)).unwrap();
         server.at("/second", BoxAt(101, 21, 10, 10)).unwrap();
-        let (_, _, masks) = source.password_fields(pid, window, &[other]).unwrap();
+        let WindowInspection { masks, .. } = source.password_fields(pid, window, &[other]).unwrap();
         assert!(masks.contains(&[101., 21., 10., 10.]));
         assert!(masks.contains(&rects[0]));
         assert!(source.password_fields(pid, window, &[]).is_err());

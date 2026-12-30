@@ -57,6 +57,11 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn end_audio(&mut self, pointer: Option<Point>) -> Result<(), String> {
+        let pointer = if self.has_desktop_context() {
+            self.report_desktop()?
+        } else {
+            pointer
+        };
         self.send(
             ev::INPUT_AUDIO_END,
             &pointer.map_or_else(|| json!({}), |p| json!({"pointer":p})),

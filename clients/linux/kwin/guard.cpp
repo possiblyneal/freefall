@@ -241,7 +241,9 @@ public Q_SLOTS:
             QString::number(int(input()->pointer()->buttons())), QString::number(activity), QString::number(stop),
             front->internalId().toString() + QString::number(generation),
             hit && hit->surface() ? hit->internalId().toString() + QString::number(generation) : QString(),
-            QString::number(int(input()->keyboardModifiers())) };
+            QString::number(int(input()->keyboardModifiers())),
+            QString::number(input()->globalPointer().x(), 'g', 17),
+            QString::number(input()->globalPointer().y(), 'g', 17) };
         for (auto* w : workspace()->stackingOrder()) {
             if (!w->isShown() || !w->isOnCurrentDesktop() || !w->isOnCurrentActivity())
                 continue;

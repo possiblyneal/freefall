@@ -1,9 +1,14 @@
 //! Private Background on Wayland. Like upstream #2868, use a blank frame
 //! for table coordinates. No portal, screen pixels or global input grant.
 use crate::atspi::{self, ObjRef, Source, has_state, state};
+#[cfg(target_os = "linux")]
 use crate::pixels::Canvas;
+#[cfg(target_os = "linux")]
 use freefall_client_core::backend::{Capture, Frame};
-use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+#[cfg(target_os = "linux")]
+use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+use freefall_client_core::privacy::{ProcessProbe, TargetBinding};
+#[cfg(target_os = "linux")]
 use freefall_client_core::protocol::DisplayInfo;
 
 const UNAVAILABLE: &str =
@@ -56,11 +61,13 @@ impl Window {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct Controls {
     window: Window,
     jpeg: Vec<u8>,
 }
 
+#[cfg(target_os = "linux")]
 impl Controls {
     pub fn new(window: Window) -> Result<Self, String> {
         let [width, height] = window.size;
@@ -75,6 +82,7 @@ impl Controls {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Capture for Controls {
     fn displays(&self) -> Vec<DisplayInfo> {
         let [_, _, width_pt, height_pt] = self.bounds();
@@ -111,8 +119,10 @@ impl Capture for Controls {
     }
 }
 /// An accessibility-only grant does not authorize launching or activating apps.
+#[cfg(target_os = "linux")]
 pub(crate) struct NoDesktopInput;
 
+#[cfg(target_os = "linux")]
 impl freefall_client_core::backend::Input for NoDesktopInput {
     fn name(&self) -> &'static str {
         "at-spi"

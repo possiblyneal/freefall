@@ -23,6 +23,7 @@ type BufferedFrame = Rc<RefCell<Option<(Instant, Vec<u8>)>>>;
 
 pub struct FakeCapture {
     pub display: DisplayInfo,
+    pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
     pub press: Rc<std::cell::Cell<u64>>,
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
@@ -58,6 +59,7 @@ impl FakeCapture {
                 scale: 1.0,
                 origin: [0.0, 0.0],
             },
+            context: Rc::default(),
             focus: Rc::default(),
             press: Rc::default(),
             windows: Rc::default(),
@@ -82,6 +84,19 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn supports_context(&self) -> bool {
+        self.context.borrow().is_some()
+    }
+    fn desktop_context(
+        &mut self,
+        identity: &str,
+        _point: Option<(f64, f64)>,
+    ) -> Option<crate::backend::DesktopContext> {
+        if self.focus.borrow().as_deref() != Some(identity) {
+            return None;
+        }
+        self.context.borrow().clone()
+    }
     fn frame_focus_identity(&self) -> Option<String> {
         self.focus.borrow().clone()
     }
@@ -252,6 +267,7 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
     pub press: Rc<std::cell::Cell<u64>>,
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
@@ -292,6 +308,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let input = FakeInput::default();
     capture.posted = Some(input.posted.clone());
     let handles = FakeHandles {
+        context: capture.context.clone(),
         focus: capture.focus.clone(),
         press: capture.press.clone(),
         windows: capture.windows.clone(),

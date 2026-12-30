@@ -289,6 +289,10 @@ pub struct ClientState {
     pub held: Vec<String>,
     /// The target's name when it is frontmost, else null: never another app's name.
     pub frontmost_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontmost_bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_role: Option<String>,
     pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
@@ -366,6 +370,8 @@ pub struct AxElements {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AxResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit: Option<AxElement>,
     pub query_id: String,
     pub app: Option<String>,
     pub elements: Vec<AxElement>,
@@ -490,6 +496,8 @@ pub struct ErrorEvent {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AxQuery {
+    pub point: Option<[i64; 2]>,
+    pub frame_seq: Option<u32>,
     pub query_id: String,
     #[serde(default)]
     pub app: Option<String>,

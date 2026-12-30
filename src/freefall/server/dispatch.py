@@ -1344,6 +1344,14 @@ class SessionBrain(Brain):
         state = self.executor.s.state
         out = []
         shown = {k: v for k, v in state.items() if k not in ("ax_focus", "drive_consent")}
+        if getattr(self.executor.s, "platform", None) == "linux":
+            # Only normalized roles reach the planner. Keep app text in the gate.
+            focus = state.get("ax_focus")
+            role = focus.get("role") if isinstance(focus, dict) else None
+            if role in ("field", "button", "checkbox", "combobox", "terminal", "link", "radio", "slider"):
+                shown["focus_role"] = role
+            if "pointer_role" not in shown:
+                shown.pop("pointer", None)  # (0, 0) is also the unknown wire default
         if shown:
             out.append("Client state (untrusted): " + json.dumps(shown)[:1024])
         if state.get("page_unreadable") is True:
