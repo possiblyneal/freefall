@@ -66,6 +66,7 @@ enum Command {
         text: String,
     },
     Prepare,
+    PanelVisible,
     PanelHidden,
     Insert {
         text: String,

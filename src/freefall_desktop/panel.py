@@ -434,6 +434,8 @@ class Panel(QWidget):
         self.runtime.speech.stop()
         if self.mic.isChecked():
             self.clear_answer()
+        elif self.p.mode == "drive":
+            self.hide()
         self.runtime.send("ptt", down=self.mic.isChecked())
 
     def microphone(self, on, live=False, level=0):
@@ -692,6 +694,8 @@ class Panel(QWidget):
                 self.pending_stops = 0
                 self.connection += 1
                 self.speech_stopped = False
+                if self.p.mode == "drive" and self.isVisible():
+                    self.runtime.send("panel_visible")
             self.connected = True
             if self.p["remember"] and self.p.memory.context:
                 self.sync_memory()
@@ -894,6 +898,8 @@ class Panel(QWidget):
                 return
             if data["on"]:
                 self.speech_stopped = bool(data.get("live"))
+            elif self.mic.isChecked() and self.p.mode == "drive":
+                self.hide()  # Global Talk shortcut released over the panel.
             self.runtime.speech.microphone(data["on"])
             if data["on"] and self.meter.isHidden():
                 self.clear_visuals()
@@ -909,6 +915,8 @@ class Panel(QWidget):
             if data["on"]:
                 self.speech_stopped = True
                 self.runtime.speech.stop()
+                if self.p.mode == "drive" and not self.pending_stops:
+                    self.hide()
             self.live.setChecked(data["on"])
             self.detail.setText(
                 data.get("error") or ("Listening and watching" if data["on"] else "Talk while it watches and acts")

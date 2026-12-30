@@ -2633,10 +2633,13 @@ fn insert_approval_revalidates_the_field_on_a_new_frame() {
     assert!(c.capture_once().unwrap());
     while !brain.idle() {}
     let field = c.editable_field();
-    c.panel_transition();
+    c.panel_transition().unwrap();
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+    assert!(c.capture_hold().is_none());
     assert!(c.editable_field().is_none());
     *h.focus.borrow_mut() = Some("after-return".into());
     assert!(c.capture_once().unwrap());
+    assert!(brain.expect("client.state").get("frames_held").is_none());
     while !brain.idle() {}
     assert!(c.insert_answer("safe", field).unwrap());
     brain.expect("answer.insert");

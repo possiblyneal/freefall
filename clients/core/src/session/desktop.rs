@@ -90,11 +90,18 @@ impl<T: Transport> Client<T> {
     /// A panel transition changes KWin's scene. Drop the old mappings
     /// and start the next capture with a new verified baseline. The normal
     /// privacy and sharing checks apply to that entire capture.
-    pub fn panel_transition(&mut self) {
+    pub fn panel_transition(&mut self) -> Result<(), String> {
         if self.cfg.mode == Mode::Drive {
             self.discard_frame_context();
             self.refresh_before_capture = true;
+            // The brain also has a cached frame. Mark it stale before
+            // any request, including instant commands and Talk release.
+            if self.frames_held.is_none() {
+                self.frames_held = Some((PANEL_VISIBLE.into(), self.now()));
+                self.send_state(self.b.input.held(), Point { x: 0., y: 0. }, None)?;
+            }
         }
+        Ok(())
     }
 
     /// Capture verifies that its frame still describes this editable field.
@@ -118,7 +125,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn insert_answer(&mut self, text: &str, original: Option<String>) -> Result<bool, String> {
-        if self.pending_insert.is_some() || self.stopped || self.capture_revoked() || self.capture_hold().is_some() {
+        if self.pending_insert.is_some() || self.stopped || self.capture_revoked() || self.frames_held.is_some() {
             return Ok(false);
         }
         match self.cfg.mode {

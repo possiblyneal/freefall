@@ -361,6 +361,8 @@ def test_resident_session(tmp_path, monkeypatch, mode):
         hub = Hub(Config(provider=provider, decider="fake", stt="fake:fixture", grounder=""), owner_token=token)
         async with serve(hub.websocket, "127.0.0.1", 0) as server:
             p.set("brain", f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/session")
+            if mode == "drive":
+                view.present()  # Already visible before the worker connects.
             runtime.launch()
             try:
                 await until(lambda: view.consent)
@@ -370,6 +372,15 @@ def test_resident_session(tmp_path, monkeypatch, mode):
                 assert str(runtime.port) in view.message.text()
                 assert "MCP" in p.consent_summary()
                 if mode == "drive":
+                    session = next(iter(hub.sessions))
+                    await until(lambda: session.frames_held)
+                    events = []
+                    runtime.event.connect(events.append)
+                    view.ask.setText("scroll down")
+                    QTest.keyClick(view.ask, Qt.Key_Return)
+                    await until(lambda: view.tasks and not view.current)
+                    assert [e["ok"] for e in events if e["type"] == "step_result"] == [True]
+                    assert not session.frame_hold()
                     view.present()
                     await until(view.isVisible)
                     view.ask.setText("Compose a short reply")
@@ -1085,6 +1096,7 @@ def test_drive_prepares_before_focus_and_refuses_after_sharing_loss(panel):
     view.p.set("drive_consent", True)
     view.p.set("mode", "drive")
     view.receive(dict(type="ready"))
+    assert sent.pop() == dict(type="panel_visible")
     view.hide()
     assert sent.pop() == dict(type="panel_hidden")
     view.present()
@@ -1124,7 +1136,7 @@ def test_reopen_cancels_even_before_the_worker_can_prepare(panel):
     view.insert()
     view.present()
     QTest.qWait(425)
-    assert sent == [dict(type="panel_hidden"), dict(type="prepare")]
+    assert sent == [dict(type="panel_visible"), dict(type="panel_hidden"), dict(type="prepare")]
 
 
 def test_live_meter_keeps_the_answer_until_the_next_task(panel):
@@ -1171,3 +1183,25 @@ def test_drive_status_updates_keep_the_controls_geometry_stable(panel):
         QTest.qWait(10)
         sizes.add((view.activity.width(), view.activity.height()))
     assert len(sizes) == 1
+
+
+@pytest.mark.parametrize("source", ["talk", "shortcut", "live"])
+def test_voice_request_returns_focus_before_drive_resumes(panel, source):
+    view, sent = panel
+    view.p.select("ollama")
+    view.p.set("drive_consent", True)
+    view.p.set("mode", "drive")
+    view.receive(dict(type="ready"))
+    if source == "live":
+        view.receive(dict(type="live.state", data=dict(on=True)))
+    else:
+        view.receive(dict(type="microphone", on=True, live=False))
+        assert view.isVisible()
+        if source == "talk":
+            view.mic.click()
+        else:
+            view.receive(dict(type="microphone", on=False))
+    assert not view.isVisible()
+    assert sent[:2] == [dict(type="panel_visible"), dict(type="panel_hidden")]
+    if source == "talk":
+        assert sent[2] == dict(type="ptt", down=False)

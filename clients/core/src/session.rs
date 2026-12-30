@@ -396,6 +396,8 @@ pub struct Client<T: Transport> {
     frames_held: Option<(String, f64)>,
 }
 
+const PANEL_VISIBLE: &str = "Waiting for the command panel to close";
+
 /// `frames_held` while the Private-mode target has no window on screen. X11
 /// and Windows list a minimized window and one on another desktop alike.
 pub const WINDOW_AWAY: &str = "the window is minimized or on another desktop";
@@ -981,8 +983,13 @@ impl<T: Transport> Client<T> {
         self.pending.as_ref().map(|q| q.id.as_str())
     }
 
+    /// A capture fault must interrupt work. A local panel transition
+    /// only asks the brain to wait for the next verified frame.
     pub fn capture_hold(&self) -> Option<&str> {
-        self.frames_held.as_ref().map(|(reason, _)| reason.as_str())
+        self.frames_held
+            .as_ref()
+            .map(|(reason, _)| reason.as_str())
+            .filter(|why| *why != PANEL_VISIBLE)
     }
 
     pub fn enable_interactive_confirmations(&mut self) {

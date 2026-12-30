@@ -640,6 +640,7 @@ fn drive_inserts_once_after_the_panel_returns_to_the_fixture_field() {
     b.expect("screen");
     d.send(json!({"type":"prepare"}));
     d.event("open");
+    assert!(b.expect("client.state")["frames_held"].is_string());
     d.send(json!({"type":"panel_hidden"}));
     d.send(json!({"type":"text","text":"Compose"}));
     b.expect("input.text.append");
@@ -650,13 +651,16 @@ fn drive_inserts_once_after_the_panel_returns_to_the_fixture_field() {
         );
         d.event("task.updated");
     }
+    assert!(b.expect("client.state").get("frames_held").is_none());
     b.expect("screen");
     d.send(json!({"type":"prepare"}));
     d.event("open");
+    assert!(b.expect("client.state")["frames_held"].is_string());
     d.send(json!({"type":"insert","text":"answer"}));
     assert_eq!(d.event("inserted")["ok"], false);
     d.send(json!({"type":"panel_hidden"}));
     d.send(json!({"type":"insert","text":"answer"}));
+    assert!(b.expect("client.state").get("frames_held").is_none());
     let seq = b.expect("screen");
     assert_eq!(b.expect("answer.insert")["text"], "answer");
     b.say(

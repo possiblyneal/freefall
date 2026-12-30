@@ -314,7 +314,7 @@ impl Runtime {
                 let deciding = matches!(cmd, Command::Confirm { .. }) && self.confirmation.is_some();
                 if matches!(
                     cmd,
-                    Command::Prepare | Command::PanelHidden | Command::Key(Shortcut::Open)
+                    Command::Prepare | Command::PanelVisible | Command::PanelHidden | Command::Key(Shortcut::Open)
                 ) {
                     frame = Instant::now();
                 }
@@ -435,7 +435,7 @@ impl Runtime {
     ) -> Result<bool, String> {
         let cmd = match cmd {
             Command::Key(Shortcut::Talk(down)) => {
-                if down {
+                if down && !self.panel_open {
                     self.panel_field = c.editable_field();
                 }
                 Command::Ptt { down, pointer: None }
@@ -463,13 +463,19 @@ impl Runtime {
                 if !self.panel_open {
                     self.panel_field = c.editable_field();
                     self.panel_open = c.cfg.mode == Mode::Drive && self.hold.is_none();
-                    c.panel_transition();
+                    c.panel_transition()?;
                 }
                 emit(json!({"type":"open"}));
             }
+            Command::PanelVisible => {
+                // Already visible at connection time. No pre-panel field.
+                self.panel_field = None;
+                self.panel_open = c.cfg.mode == Mode::Drive && self.hold.is_none();
+                c.panel_transition()?;
+            }
             Command::PanelHidden => {
                 self.panel_open = false;
-                c.panel_transition();
+                c.panel_transition()?;
             }
             _ if self.stopping.load(Ordering::Acquire) > 0 || self.hold.is_some() => {}
             Command::Confirm { id, allow } if c.pending_confirmation_id() == Some(id.as_str()) => {

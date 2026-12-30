@@ -149,9 +149,11 @@ be verified, use **Copy** and paste manually. An uncertain result can
 mean input already arrived. Check the field before pasting.
 
 Dry-run simulates insertion. Guide and Background offer Copy only.
-The worker remembers the field locally. During a Drive request it
-pauses new screen frames while the command box is open and checks
-a fresh frame after the box closes. A sharing hold, Stop or
+The worker remembers the field locally. If the panel was already
+open when Drive connected, close it and focus the field before
+starting a request. Drive pauses screen updates for the open command
+box. Submitting text, releasing Talk or starting Live closes it so
+Drive can check the screen again. A sharing hold, Stop or
 disconnect cancels pending insertion. Reopening the panel during the
 delay cancels it too.
 
