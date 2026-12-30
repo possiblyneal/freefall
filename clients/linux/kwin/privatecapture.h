@@ -6,7 +6,12 @@
 #include <effect/effect.h>
 #include <opengl/glframebuffer.h>
 #include <opengl/gltexture.h>
+#if __has_include(<core/backendoutput.h>)
+#include <main.h>
+#include <opengl/eglcontext.h>
+#else
 #include <opengl/openglcontext.h>
+#endif
 #include <scene/itemrenderer.h>
 #include <scene/windowitem.h>
 #include <scene/workspacescene.h>
@@ -31,7 +36,11 @@ inline QByteArray readWindow(KWin::Window *window)
     if (size.isEmpty() || size.width() > 8192 || size.height() > 8192
         || size.width() * size.height() > 16000000)
         return {};
+#if __has_include(<core/backendoutput.h>)
+    auto *context = EglContext::currentContext();
+#else
     auto *context = OpenGlContext::currentContext();
+#endif
     if (!context || glIsEnabled(GL_SCISSOR_TEST))
         return {};
     GLint alignment = 0;
@@ -59,14 +68,26 @@ inline QByteArray readWindow(KWin::Window *window)
     if (!buffer.valid())
         return {};
     RenderTarget target(&buffer);
+#if __has_include(<core/backendoutput.h>)
+    RenderViewport viewport(rect, 1, target, QPoint());
+    auto *scene = kwinApp()->scene();
+#else
     RenderViewport viewport(rect, 1, target);
-    auto renderer = Compositor::self()->scene()->renderer();
+    auto *scene = Compositor::self()->scene();
+#endif
+    if (!scene || !scene->renderer())
+        return {};
+    auto *renderer = scene->renderer();
     QByteArray rgba(size.width() * size.height() * 4, 0);
     renderer->beginFrame(target, viewport);
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
     renderer->renderItem(target, viewport, window->windowItem(), Scene::PAINT_WINDOW_TRANSFORMED,
+#if __has_include(<core/backendoutput.h>)
+                         Region::infinite(), WindowPaintData{}, {}, {});
+#else
                          infiniteRegion(), WindowPaintData{});
+#endif
     context->glReadnPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_UNSIGNED_BYTE, rgba.size(), rgba.data());
     renderer->endFrame();
     if (glGetError() != GL_NO_ERROR)
