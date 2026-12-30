@@ -1,10 +1,12 @@
 # Freefall on KDE Wayland
 
-The KDE desktop client needs a matching KWin 6.3 plugin, AT-SPI, PipeWire
+The KDE desktop client needs a matching KWin plugin, AT-SPI, PipeWire
 and the KDE desktop portal. The plugin runs inside KWin. It is disabled by
 default. Installing it and enabling it in KWin are administrator and user
 choices. Freefall never loads it or changes accessibility settings.
 
+For a Debian package, follow the [desktop build guide](../DESKTOP.md#debian-package).
+The bridge supports the KWin 6.3 and 6.7 output and input APIs.
 Build against the exact installed KWin development headers. On Debian this
 uses kwin-dev, extra-cmake-modules, libxkbcommon-dev, libepoxy-dev, Qt 6 development files
 and CMake. Debian 13 omits a11ykeyboardmonitor.h from kwin-dev. Unpack
