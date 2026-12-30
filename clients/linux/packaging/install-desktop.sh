@@ -15,6 +15,18 @@ case ${1:---system-client} in
             /*) ;;
             *) exit 2 ;;
         esac
+        # These tests start a private bus and are ignored by ordinary cargo test.
+        # Require the Chromium case explicitly. Cargo accepts an empty filter.
+        results=$(cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux \
+            --features pipewire --lib atspi_dbus::privacy_tests:: -- --include-ignored --test-threads=1) || {
+            printf '%s\n' "$results" >&2
+            exit 1
+        }
+        printf '%s\n' "$results"
+        if ! printf '%s\n' "$results" | grep -Fxq 'test atspi_dbus::privacy_tests::chromium_frame_requires_unique_focus_and_exact_kwin_bounds ... ok'; then
+            echo "Missing Chromium password masking regression test" >&2
+            exit 1
+        fi
         cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
         install -Dm755 "${CARGO_TARGET_DIR:-clients/target}/release/freefall-linux" "$DESTDIR$client"
         exit 0 ;;

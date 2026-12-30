@@ -1,8 +1,11 @@
-// KWin 6.3 safety bridge. Never accepts input requests, reads typed
+// KWin safety bridge. Never accepts input requests, reads typed
 // characters, exports keystrokes, or changes the compositor's event flow.
 #include "echo.h"
 #include <plugin.h>
 #include <core/output.h>
+#if __has_include(<core/backendoutput.h>)
+#include <core/backendoutput.h>
+#endif
 #include <core/renderloop.h>
 #include <effect/effecthandler.h>
 #include <pointer_input.h>
@@ -21,6 +24,9 @@
 #include <QFileInfo>
 
 using namespace KWin;
+#if __has_include(<core/backendoutput.h>)
+using Output = KWin::LogicalOutput;
+#endif
 
 class Guard final : public Plugin, public InputEventSpy, protected QDBusContext {
     Q_OBJECT
@@ -30,6 +36,19 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
     quint64 generation = 0;
     quint64 scene = 0;
     quint64 layoutGeneration = 0;
+    static auto* backend(Output* output)
+    {
+#if __has_include(<core/backendoutput.h>)
+        return output && !output->isPlaceholder() ? output->backendOutput() : nullptr;
+#else
+        return output;
+#endif
+    }
+    static bool enabled(Output* output)
+    {
+        auto* device = backend(output);
+        return device && device->isEnabled();
+    }
     void layoutChanged() { ++layoutGeneration; }
     void trackOutput(Output* output)
     {
@@ -66,7 +85,7 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
         // and reject even partial overlap above it in the stacking order.
         const auto area = w->clientGeometry();
         auto* output = workspace()->activeOutput();
-        if (!output || !output->isEnabled() || area.isEmpty() || !QRectF(output->geometry()).contains(area)
+        if (!enabled(output) || area.isEmpty() || !QRectF(output->geometry()).contains(area)
             || input()->findToplevel(area.center()) != w)
             return false;
         const auto stack = workspace()->stackingOrder();
@@ -148,10 +167,17 @@ public:
     {
         observeInput(e->device, 3, e->orientation == Qt::Horizontal, e->delta);
     }
+#if __has_include(<core/backendoutput.h>)
+    void touchDown(TouchDownEvent*) override { ++activity; }
+    void touchMotion(TouchMotionEvent*) override { ++activity; }
+    void tabletToolAxisEvent(TabletToolAxisEvent*) override { ++activity; }
+    void tabletToolTipEvent(TabletToolTipEvent*) override { ++activity; }
+#else
     void touchDown(qint32, const QPointF&, std::chrono::microseconds) override { ++activity; }
     void touchMotion(qint32, const QPointF&, std::chrono::microseconds) override { ++activity; }
     void tabletToolAxisEvent(TabletEvent*) override { ++activity; }
     void tabletToolTipEvent(TabletEvent*) override { ++activity; }
+#endif
     void keyboardKey(KeyboardKeyEvent* e) override
     {
         pressed = released = 0;
@@ -241,7 +267,7 @@ public Q_SLOTS:
             return {};
         QStringList names;
         for (auto* output : workspace()->outputs()) {
-            if (output->isEnabled())
+            if (enabled(output))
                 names << output->name();
         }
         return names;
@@ -253,7 +279,7 @@ public Q_SLOTS:
             return {};
         QStringList boxes { QString::number(layoutGeneration) };
         for (auto* output : workspace()->outputs()) {
-            if (!output->isEnabled())
+            if (!enabled(output))
                 continue;
             auto r = output->geometry();
             boxes << QString::number(r.x()) << QString::number(r.y()) << QString::number(r.width())
@@ -281,15 +307,16 @@ public Q_SLOTS:
             return {};
         Output* output = nullptr;
         for (auto* candidate : workspace()->outputs()) {
-            if (candidate->isEnabled() && selected-- == 0) {
+            if (enabled(candidate) && selected-- == 0) {
                 output = candidate;
                 break;
             }
         }
-        if (!output || !output->isEnabled() || !output->renderLoop())
+        auto* device = backend(output);
+        if (!device || !device->isEnabled() || !device->renderLoop())
             return {};
         // KWin's OutputScreenCastSource uses this clock for SPA_META_Header.
-        const auto presented = output->renderLoop()->lastPresentationTimestamp().count();
+        const auto presented = device->renderLoop()->lastPresentationTimestamp().count();
         const auto client = front->clientGeometry().toRect();
         QStringList result { QString::number(client.x()), QString::number(client.y()),
             QString::number(client.width()), QString::number(client.height()), QString::number(scene), QString::number(presented),

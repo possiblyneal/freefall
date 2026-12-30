@@ -4,6 +4,31 @@ The Plasma session requires the matching [KWin safety plugin](kwin/README.md)
 and [PipeWire client](VOICE.md). The guard accepts only the system
 executable at `/usr/bin/freefall-linux` when built with prefix `/usr`.
 
+## Debian package
+
+Run `clients/linux/packaging/build-deb.sh VERSION` from the repository root
+in a clean amd64 Debian environment matching the target desktop. Choose a new
+Debian package version for each rebuild. The result in `dist/` includes
+the launcher, Python environment, client, guard and Stop rule.
+
+- Install the [guard build dependencies](kwin/README.md) and the PipeWire
+  and Rust tools in the [client guide](../README.md). On Debian 13, set
+  `KWIN_SOURCE_DIR` to the matching extracted source directory.
+- Use matching versions of `kwin-dev`, `libkwin6` and `kwin-wayland`.
+  Install `dbus-daemon` for the private masking tests.
+- Install `curl`, `qt6-svg-plugins`, `python3-pyside6.qtwidgets` and
+  `python3-pyside6.qtnetwork`. The package uses Debian Qt and bundles
+  the pinned AppImage Python for local transcription.
+
+Staging runs the AT-SPI privacy tests, including the Chromium focus case.
+The package requires the exact KWin library and compositor versions.
+APT may hold an upgrade or propose removing Freefall until a matching
+build is available. Rebuild for the new KWin version and upgrade together.
+Log out and back in to load the new guard. The package leaves user
+permissions and the Orca launcher unchanged.
+
+## Manual installation
+
 1. Package maintainers can stage the plugin, rule and client together. Follow the KWin
    build instructions with the system prefix. From the repository root
    run `DESTDIR="$PWD/tmp/stage" clients/linux/packaging/install-desktop.sh --stage-system`
@@ -33,7 +58,9 @@ paused when Freefall cannot verify the compositor or locate password
 fields safely.
 
 If Orca IDE exposes an empty accessibility tree, add
-`--force-renderer-accessibility` to its KDE launcher and restart Orca.
+`--force-renderer-accessibility` to its per-user KDE launcher and restart
+Orca. Keep the same desktop file name as the system launcher so KDE
+uses the override across package updates.
 Some Chromium apps omit the active flag on their window. In that case
 Freefall requires one visible frame matching the window with keyboard
 focus in KWin and one visible focused control. Ambiguous focus or missing
