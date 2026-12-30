@@ -1683,8 +1683,8 @@ impl<T: Transport> Client<T> {
     }
 
     fn open(&mut self, name: &str, activate: bool) -> Result<Value, String> {
-        if let Some(open) = self.b.input.opener() {
-            let binding = self.binding();
+        let binding = self.binding();
+        if let Some(open) = self.b.input.opener_for(binding, name) {
             if let Some(target) = binding {
                 if self.b.probe.start_time(target.pid) != Some(target.start_time) {
                     return Err("target_exited".into());

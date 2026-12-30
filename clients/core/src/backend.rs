@@ -184,6 +184,10 @@ pub trait Input {
     fn opener(&self) -> Option<Opener> {
         None
     }
+    /// An accessibility-only backend may offer a narrower route for a bound process.
+    fn opener_for(&self, _target: Option<TargetBinding>, _name: &str) -> Option<Opener> {
+        self.opener()
+    }
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     /// The read-back of the text the last `post` typed: `None` when it typed

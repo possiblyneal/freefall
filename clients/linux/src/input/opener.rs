@@ -7,6 +7,12 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+pub(crate) fn web_link(name: &str) -> bool {
+    name.trim()
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+}
+
 pub fn open(
     name: &str,
     mode: Mode,
@@ -42,13 +48,7 @@ pub fn open(
         .map_err(|_| "open_failed")?;
     drop(command);
     let mut request = format!("{}\0{}", name, previous.as_deref().unwrap_or_default());
-    let front = if target.is_none()
-        && mode != Mode::DryRun
-        && name
-            .trim()
-            .split_once(':')
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-    {
+    let front = if target.is_none() && mode != Mode::DryRun && web_link(name) {
         foreground()
     } else {
         None
@@ -125,6 +125,9 @@ fn wait_for_open(
                     if Instant::now() >= end {
                         break;
                     }
+                    if freefall_client_core::session::input_interrupted() {
+                        return Err("bad_command: input paused".into());
+                    }
                     pipe.write_all(if current { b"+" } else { b"0" })
                         .map_err(|_| "open_failed")?;
                     sent = true;
@@ -142,6 +145,32 @@ fn wait_for_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "sets the process-wide Stop flag, run serially"]
+    fn stop_during_foreground_probe_revokes_both_launch_choices() {
+        for current in [true, false] {
+            let (mut pipe, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(b"!").unwrap();
+            let mut child = Command::new("/usr/bin/sleep").arg("3").spawn().unwrap();
+            let result = wait_for_open(
+                &mut child,
+                &mut pipe,
+                &|front| {
+                    assert!(front);
+                    freefall_client_core::session::interrupt_input();
+                    Ok(current)
+                },
+                Duration::from_millis(500),
+            );
+            freefall_client_core::Client::<freefall_client_core::transport::WsTransport>::reset_input_interrupt();
+            let _ = child.kill();
+            child.wait().unwrap();
+            drop(pipe);
+            assert_eq!(result.unwrap_err(), "bad_command: input paused");
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
+    }
 
     #[test]
     fn stalled_or_cancelled_lookup_gets_no_permission() {

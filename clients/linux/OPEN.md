@@ -15,7 +15,9 @@ directory, or dispatches a validated HTTP, HTTPS or mail draft URI.
   prefers `org.freedesktop.Application.Open` and also supports
   `org.gtk.Application.Open` with an empty hint. A foreground request to
   open the bound application still requires the freedesktop `Activate`
-  method. Wrapper scripts, duplicate launchers and unsupported interfaces
+  method. Wayland Private Background rechecks its single accessible
+  window before dispatch and never requests app activation.
+  Wrapper scripts, duplicate launchers and unsupported interfaces
   can prevent verification. Private links never go to a substitute
   handler. Folders and drafts are refused.
 - For ordinary web links, Freefall prefers the last app opened in the
