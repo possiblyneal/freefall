@@ -102,8 +102,9 @@ key codes. The plugin never exports individual keystrokes.
 The optional visual mode needs OpenGL compositing and a native Wayland
 app. Check the executable and PID in the KWin prompt. Focus that app and
 press **Ctrl+Shift+F12** within 30 seconds to approve. Escape declines.
-The shortcut also reaches the focused application. Press Escape twice to
-revoke. Locking the desktop or disconnecting the client ends the grant.
+The shortcut also reaches the focused application. Press Escape twice
+within one second to revoke. Locking the desktop or disconnecting the
+client ends the grant.
 
 KWin renders each approved window separately for the requesting D-Bus
 connection. Freefall checks the process start time and matches each window

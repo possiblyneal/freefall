@@ -104,17 +104,7 @@ impl VisualCapture {
         if guard.read("requestWindows", &(owner.pid,))? != ["pending"] {
             return Err("KWin could not request Private window sharing.".into());
         }
-        let deadline = Instant::now() + Duration::from_secs(31);
-        loop {
-            let state = guard.read("sharedWindows", &())?;
-            if state.is_empty() || Instant::now() >= deadline || freefall_client_core::session::input_interrupted() {
-                return Err("KWin window sharing was declined or expired.".into());
-            }
-            if state != ["pending"] {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        Self::wait_for_approval(&guard, Instant::now() + Duration::from_secs(31))?;
         Ok(Self {
             guard,
             owner,
@@ -123,6 +113,19 @@ impl VisualCapture {
             layout: Layout::default(),
             held: true,
         })
+    }
+
+    fn wait_for_approval(guard: &Guard, deadline: Instant) -> Result<(), String> {
+        loop {
+            let state = guard.read("sharedWindows", &())?;
+            if state.is_empty() || Instant::now() >= deadline || freefall_client_core::session::input_interrupted() {
+                return Err("KWin window sharing was declined or expired.".into());
+            }
+            if state != ["pending"] {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn snapshot(&self) -> Option<VisualGrant> {
@@ -293,6 +296,44 @@ mod tests {
     use super::*;
     use crate::atspi::tests::{Alive, FakeBus, obj};
     use std::collections::HashMap;
+
+    struct Pending;
+    #[zbus::interface(name = "ai.freefall.Guard")]
+    impl Pending {
+        #[zbus(name = "sharedWindows")]
+        fn shared(&self) -> Vec<String> {
+            vec!["pending".into()]
+        }
+
+        #[zbus(name = "windowPixels")]
+        async fn pixels(&self, _epoch: u64, _id: &str) -> Vec<u8> {
+            async_io::Timer::after(Duration::from_secs(5)).await;
+            vec![1]
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn pending_approval_expires_and_silent_pixel_requests_time_out() {
+        let bus = crate::test_bus::TestBus::start();
+        let builder = bus.connection().serve_at("/FreefallGuard", Pending).unwrap();
+        let service = crate::bus::connect(builder, Duration::from_secs(5)).unwrap();
+        let owner = service.unique_name().unwrap().to_string();
+        let conn = crate::bus::connect(bus.connection(), Duration::from_millis(500)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let guard = Guard::fixture(conn, owner);
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let result = VisualCapture::wait_for_approval(&guard, deadline);
+            assert!(Instant::now() >= deadline);
+            assert!(result.unwrap_err().contains("expired"));
+            let start = Instant::now();
+            assert!(guard.window_pixels(1, "target").is_err());
+            assert!(start.elapsed() >= Duration::from_millis(450));
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(3)).expect("KWin request stalled");
+    }
 
     #[test]
     fn private_grant_maps_secure_fields_in_overlapping_dialogs_and_refuses_ambiguous_roots() {
