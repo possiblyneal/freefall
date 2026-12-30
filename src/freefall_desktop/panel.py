@@ -221,6 +221,7 @@ class Panel(QWidget):
         self.resize(max(360, self.minimumSizeHint().width()), 510)
         self.update_tasks(save=False)
         runtime.event.connect(self.receive)
+        p.memory.changed.connect(self.sync_memory)
 
     def refresh(self):
         p = self.p
@@ -483,6 +484,10 @@ class Panel(QWidget):
             self.steps.setText("\n".join(self.current["steps"]))
             self.tick()
 
+    def sync_memory(self):
+        if self.connected:
+            self.runtime.send("memory", text=self.p.memory.context if self.p["remember"] else "")
+
     def task(self, data):
         key = (self.connection, str(data["task_id"]))
         t = self.tasks.setdefault(key, dict(start=time(), steps=[], actions=[], mode=self.p.mode))
@@ -498,6 +503,10 @@ class Panel(QWidget):
         if t["state"] in ("done", "stopped"):
             t.setdefault("end", time())
         if t["state"] == "active":
+            if data.get("origin") == "user" and not t.get("remembered"):
+                t["remembered"] = True
+                if self.p["remember"]:
+                    self.p.memory.record(data["title"])
             self.current = t
             self.state("Working")
         elif self.current is t:
@@ -549,6 +558,8 @@ class Panel(QWidget):
             if not self.connected:
                 self.connection += 1
             self.connected = True
+            if self.p["remember"] and self.p.memory.context:
+                self.sync_memory()
             self.reconnecting = False
             self.local_voice = data.get("voice_local", self.local_voice)
             if data.get("missing_key_env"):

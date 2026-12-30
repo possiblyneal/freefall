@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QFormLayout,
     QLineEdit,
+    QPlainTextEdit,
     QListWidget,
     QListWidgetItem,
     QScrollArea,
@@ -123,6 +124,7 @@ class Settings(QWidget):
         "Safety": "security-high",
         "Shortcuts": "preferences-desktop-keyboard",
         "Privacy": "object-locked",
+        "Memory": "view-history",
         "About": "help-about",
     }
 
@@ -149,6 +151,7 @@ class Settings(QWidget):
         self.wallet_failed = False
         self.sidebar.setCurrentRow(0)
         self.p.selection_changed.connect(self.refresh_selection)
+        self.p.memory.changed.connect(self.refresh_memory)
 
     def open_page(self, page="General"):
         self.sidebar.setCurrentRow(list(self.pages).index(page))
@@ -261,6 +264,44 @@ class Settings(QWidget):
         )
 
         self.speech_models()
+
+    def memory(self):
+        self.remember = QCheckBox("Remember my recent tasks and preferences")
+        self.remember.setChecked(self.p["remember"])
+        self.column.addWidget(self.remember)
+        self.column.addWidget(
+            label(
+                "Freefall keeps memory in ~/.freefall/memory.json. When enabled, a short summary goes to the selected model for planning. Turning memory off keeps saved entries. Clearing it leaves History intact. Both stop the current session."
+            )
+        )
+        self.memory_list = QPlainTextEdit(readOnly=True)
+        self.memory_list.setAccessibleName("Stated preferences and recent tasks")
+        self.column.addWidget(self.memory_list, 1)
+        self.clear_memory = button("Clear memory", self.forget)
+        self.column.addWidget(self.clear_memory)
+        self.remember.clicked.connect(self.toggle_memory)
+        self.refresh_memory()
+
+    def refresh_memory(self):
+        if self.sidebar.currentItem().text() != "Memory":
+            return
+        store = self.p.memory
+        lines = [store.warning] if store.warning else []
+        for title, rows in (("Stated preferences", store.preferences), ("Recent tasks", store.tasks)):
+            if rows:
+                lines.extend([title, *rows, ""])
+        self.memory_list.setPlainText("\n".join(lines) or "Nothing remembered yet.")
+        self.clear_memory.setEnabled(bool(lines) and not store.unreadable)
+
+    def toggle_memory(self, enabled):
+        self.p.set("remember", enabled)
+        if not enabled:
+            self.p.memory.changed.emit()
+        self.changed()
+
+    def forget(self):
+        self.p.memory.clear()
+        self.changed()
 
     def privacy(self):
         f = self.group("What leaves your computer")

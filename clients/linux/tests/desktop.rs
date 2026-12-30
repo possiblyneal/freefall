@@ -593,3 +593,15 @@ fn history_replay_requires_dry_run_and_keeps_model_origin() {
     live.send(json!({"type":"replay","text":"Open Calendar"}));
     assert!(live.event("error")["message"].as_str().unwrap().contains("Dry-run"));
 }
+
+#[test]
+fn memory_sync_and_clear_precede_the_next_request() {
+    let mut d = Desktop::new();
+    let mut b = d.ready(false);
+    for text in ["I prefer Kate", ""] {
+        d.send(json!({"type":"memory","text":text}));
+        d.send(json!({"type":"text","text":"plan"}));
+        assert_eq!(b.expect("memory.set")["text"], text);
+        b.expect("input.text.append");
+    }
+}

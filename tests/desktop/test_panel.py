@@ -523,3 +523,31 @@ def test_history_single_note_and_typing_aliases(panel):
     assert "One note" in view.history.detail.toPlainText()
     view.task(dict(task_id="b", title='write "example"', state="done"))
     assert "example" not in view.archive.read_text()
+
+
+def test_memory_live_settings_and_clear(panel):
+    from freefall_desktop.settings import Settings
+
+    view, sent = panel
+    prefs = view.p
+    settings = Settings(prefs, lambda: None, lambda: None)
+    settings.open_page("Memory")
+    view.receive(dict(type="ready"))
+    for i, (origin, state) in enumerate([("model", "active"), ("user", "queued"), ("user", "done"), (None, "active")]):
+        view.task(dict(task_id=i, title="Always forget", state=state, origin=origin))
+    assert not sent
+    event = dict(task_id=4, title="I prefer Kate", state="active", origin="user")
+    view.task(event)
+    view.task(event)
+    assert len(sent) == 1 and "I prefer Kate" in sent[0]["text"]
+    assert "I prefer Kate" in settings.memory_list.toPlainText()
+    settings.remember.click()
+    assert sent[-1] == dict(type="memory", text="")
+    view.task(dict(event, task_id=5, title="Not remembered"))
+    settings.remember.click()
+    assert "Not remembered" not in sent[-1]["text"]
+    settings.clear_memory.click()
+    assert sent[-1] == dict(type="memory", text="") and not prefs.memory.path.exists()
+    view.task(event)
+    assert not prefs.memory.context
+    settings.close()

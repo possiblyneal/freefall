@@ -39,3 +39,22 @@ would lose the persistent session. Run `pytest tests/desktop/test_settings.py`
 with the desktop extra. The suite uses simulated wallet responses and
 temporary preferences. Verify actual wallet unlock prompts, browser login,
 model downloads and shortcut assignment in a Plasma session.
+
+## Memory
+
+**Memory** starts on, as on Mac. The sharing disclosure names this setting
+before the first session. Freefall keeps up to 12 active user requests
+and 12 stated preferences, newest first, at most 200 characters each.
+The planner can receive up to 1,500 characters after disclosure. Model
+tasks, History replay and requests that appear to contain credentials or
+typing instructions are excluded. Filtering cannot identify every secret.
+
+Turning Memory off retains the file but stops recording and sharing.
+**Clear memory** removes `~/.freefall/memory.json`. Both reset the session.
+History is independent. If Freefall cannot read the file, it pauses
+recording and preserves it. Back it up before repairing or moving it.
+
+The live list and retryable clear warning adapt
+[PR 1615](https://github.com/walidboulanouar/freefall/pull/1615).
+Preserving unreadable or newer files follows
+[PR 2087](https://github.com/walidboulanouar/freefall/pull/2087).

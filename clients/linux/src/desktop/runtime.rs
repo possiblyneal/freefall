@@ -389,6 +389,7 @@ impl Runtime {
                 self.stopping.fetch_sub(1, Ordering::AcqRel);
             }
             Command::Key(Shortcut::Changed) => self.voice.binding_changed(c)?,
+            Command::Memory { text } => c.set_memory(&text)?,
             Command::Key(Shortcut::Open) => emit(json!({"type":"open"})),
             _ if self.stopping.load(Ordering::Acquire) > 0 || self.hold.is_some() => {}
             Command::Confirm { id, allow } if c.pending_confirmation_id() == Some(id.as_str()) => {

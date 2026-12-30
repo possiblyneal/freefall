@@ -56,6 +56,10 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({"text":text,"replay":true}))
     }
 
+    pub fn set_memory(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::MEMORY_SET, &json!({"text":text}))
+    }
+
     pub fn send_audio(&mut self, seq: u32, pcm: &[u8]) -> Result<(), String> {
         if self.session.is_none() || self.stopped || pcm.is_empty() || pcm.len() % 2 != 0 {
             return Err("invalid recording or inactive session".into());
