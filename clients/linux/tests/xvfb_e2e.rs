@@ -137,7 +137,16 @@ fn qt_insert_text() {
     // One more insert checks the caret after the surrogate pair.
     let mut expected = String::new();
     for text in ["café", " 🙂!", " 李明"] {
-        assert_eq!(ax.act(target, &entry, &AxAction::Insert(text.into())), Ok("ax-insert"));
+        if !expected.is_empty() {
+            assert_eq!(
+                ax.act(target, &entry, &AxAction::Insert(text.into())),
+                Err("stale_target".into())
+            );
+        }
+        let tree = ax.tree(target, [0.0, 0.0, 1280.0, 800.0], [1280, 800]).unwrap();
+        let (current, _) = element_table(&tree, target, [1280, 800]);
+        let field = current.iter().find(|e| e.title.as_deref() == Some("Name")).unwrap();
+        assert_eq!(ax.act(target, field, &AxAction::Insert(text.into())), Ok("ax-insert"));
         let actual = wait_for_value("Qt text change", || {
             let status = status("FREEFALL_QT_STATUS");
             let name = status["name"].as_str().unwrap();
@@ -255,10 +264,16 @@ fn xvfb_end_to_end() {
     // Read back the entire field, including a further insert after the emoji.
     let mut name = String::new();
     for text in ["Ada", " 李明🙂", " é!"] {
-        assert_eq!(
-            ax.act(target, &el("Name"), &AxAction::Insert(text.into())),
-            Ok("ax-insert")
-        );
+        if !name.is_empty() {
+            assert_eq!(
+                ax.act(target, &el("Name"), &AxAction::Insert(text.into())),
+                Err("stale_target".into())
+            );
+        }
+        let tree = ax.tree(target, plan.region, size).unwrap();
+        let (current, _) = element_table(&tree, target, size);
+        let field = current.iter().find(|e| e.title.as_deref() == Some("Name")).unwrap();
+        assert_eq!(ax.act(target, field, &AxAction::Insert(text.into())), Ok("ax-insert"));
         name.push_str(text);
         wait_for(&format!("Name to contain exactly {name:?}"), || {
             status("FREEFALL_FIXTURE_STATUS")["name"] == name.as_str()

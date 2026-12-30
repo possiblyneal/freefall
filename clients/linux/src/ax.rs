@@ -53,7 +53,15 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         }
         let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
         self.registered = !apps.is_empty();
-        let (roots, listed) = atspi::read_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps)?;
+        let (roots, listed) = atspi::read_apps(
+            &mut self.src,
+            target,
+            self.probe.as_ref(),
+            region,
+            frame,
+            &apps,
+            self.window.as_ref().map(|w| &w.root),
+        )?;
         if let Some(window) = &self.window {
             window.check(&mut self.src, self.probe.as_ref())?;
         }
@@ -81,6 +89,8 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         if element.role != "field"
             || info.secure()
             || atspi::role(&info.role_name).0 != "field"
+            || !atspi::has_state(&info.states, atspi::state::EDITABLE)
+            || !atspi::has_state(&info.states, atspi::state::ENABLED)
             || !info.has("Text")
             || !info.has("EditableText")
             || element.enabled == Some(false)
@@ -126,7 +136,19 @@ impl<S: Source> Accessibility for AtspiAx<S> {
             // EditableText gets the call.
             AxAction::Insert(text) => match self.src.info(&found) {
                 Ok(info) if info.secure() => Err("stale_target".into()),
-                Ok(info) if info.has("EditableText") => self.src.insert_text(&found, text).map(|_| "ax-insert"),
+                Ok(info)
+                    if info.has("EditableText")
+                        && atspi::has_state(&info.states, atspi::state::EDITABLE)
+                        && atspi::has_state(&info.states, atspi::state::ENABLED) =>
+                {
+                    if self.src.pid(&found.bus) != Some(target.pid)
+                        || element.value.is_none()
+                        || self.src.text(&found, atspi::MAX_TEXT) != element.value
+                    {
+                        return Err("stale_target".into());
+                    }
+                    self.src.insert_text(&found, text).map(|_| "ax-insert")
+                }
                 Ok(_) => Err(INSERT_UNAVAILABLE.into()),
                 Err(_) => Err("stale_target".into()),
             },

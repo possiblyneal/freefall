@@ -2272,7 +2272,11 @@ fn screen_context_is_fresh_and_point_queries_never_fall_back_to_private_tables()
     assert_eq!(report["frontmost_bundle"], "editor");
     assert_eq!(report["frontmost_app"], "editor");
     assert_eq!(report["pointer_role"], "button");
-    assert_eq!(report["ax_focus"], json!({"role":"field","title":""}));
+    assert!(
+        report.get("ax_focus").is_none(),
+        "a role alone must never authorize Return"
+    );
+    assert_eq!(report["focus_role"], "field");
     assert!(!report.to_string().contains("local identity"));
     let _: brain::ClientState = serde_json::from_value(report).unwrap();
     brain.expect("media");
@@ -2284,10 +2288,19 @@ fn screen_context_is_fresh_and_point_queries_never_fall_back_to_private_tables()
         assert_eq!(result["hit"]["role"] == "button", valid);
         assert_eq!(result["elements"], json!([]));
     }
+    c.end_audio(Some(Point { x: 31., y: 42. })).unwrap();
+    brain.expect("client.state");
+    assert_eq!(brain.expect("input.audio.end")["pointer"], json!({"x":31.0,"y":42.0}));
     *h.focus.borrow_mut() = Some("different".into());
     c.send_text("hello").unwrap();
     let cleared = brain.expect("client.state");
-    for k in ["frontmost_app", "frontmost_bundle", "pointer_role", "ax_focus"] {
+    for k in [
+        "frontmost_app",
+        "frontmost_bundle",
+        "pointer_role",
+        "focus_role",
+        "ax_focus",
+    ] {
         assert!(cleared[k].is_null());
     }
     assert!(brain.expect("input.text.append").get("pointer").is_none());
@@ -2301,4 +2314,23 @@ fn screen_context_is_fresh_and_point_queries_never_fall_back_to_private_tables()
     let result = brain.expect("ax.result");
     assert_eq!(result["elements"], json!([]));
     assert!(result["hit"].is_null());
+}
+
+#[test]
+fn uncertain_background_result_is_never_retried_as_a_new_command() {
+    let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| cfg.platform = Some("linux".into()));
+    h.tree.borrow_mut().push(button("Save", [5, 5, 40, 30], true));
+    c.capture_once().unwrap();
+    while brain.within(Duration::from_millis(10)).is_some() {}
+    *h.action_error.borrow_mut() = Some("action_unverified: delivery".into());
+    let press = json!({"cmd_id":"one","line":"press #1","mode":"background","element":{"table":"t1","n":1}});
+    let r = command(&mut brain, &mut c, json!([press, press]));
+    assert_eq!(r[0]["observed"]["verified"], false);
+    assert_eq!(r[0]["observed"]["unverified"], "delivery");
+    assert_eq!(r[0]["ok"], false);
+    assert_eq!(r[1]["ok"], false);
+    *h.action_error.borrow_mut() = None;
+    let again = command(&mut brain, &mut c, json!([press]));
+    assert_eq!(again[0]["ok"], false);
+    assert_eq!(h.acted.borrow().len(), 1);
 }

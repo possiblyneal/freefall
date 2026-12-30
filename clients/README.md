@@ -121,7 +121,9 @@ again if the list changes. Freefall refuses ambiguous controls.
 an editable field locally, `press ctrl+a` to select its contents through
 AT-SPI, then `type #8 "new value"`. The client checks the complete value
 and selection before writing once. The window stays in the background.
-A secure field or a truncated value cannot be replaced this way.
+Replacement requires a nonempty value shown in full to the planner
+(up to 60 characters). Secure fields, hidden characters and whitespace
+that would be collapsed in the list prevent replacement.
 
 The local selection and refusal handling draw on Kyzcreig’s
 [#1667](https://github.com/walidboulanouar/freefall/pull/1667) and
@@ -220,8 +222,20 @@ timestamps prevent the image from being sent.
 Background mode on X11 uses the synchronous frame time for the control
 list. A fresh change to the targeted control can reach verification
 when pixels stay the same. A test fixture covers buffered images whose
-control lists have a separate read time. Wayland still refuses Private
-mode because the portal cannot verify the window owner.
+control lists have a separate read time. Wayland Private Background
+uses control lists without capturing any pixels.
+
+After posting an edit, Freefall polls the same field for the result.
+It never resends the edit during that wait. If delivery or readback is
+uncertain, it stops the batch and asks you to check the result. A
+confirmed edit suppresses a duplicate typing suggestion even when the
+frame stays blank. The task still needs separate completion evidence.
+
+This uses the existing early frame refresh from Theskr142’s
+[#549](https://github.com/walidboulanouar/freefall/pull/549).
+We compared recovery with chrisbull’s
+[#2934](https://github.com/walidboulanouar/freefall/pull/2934).
+A click alone cannot prove that the intended change occurred.
 
 #### Stream selection
 

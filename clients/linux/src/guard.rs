@@ -432,8 +432,8 @@ impl Guard {
             scene: desk.scene,
             presented: desk.presented,
             focus: format!(
-                "{}:{}:{started}:{}:{:?}",
-                front.id, front.pid, info.identity, front.rect
+                "{}:{}:{started}:{}:{:?}:{}",
+                front.id, front.pid, info.identity, front.rect, desk.scene
             ),
             editable,
             app,

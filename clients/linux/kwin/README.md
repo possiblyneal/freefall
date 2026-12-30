@@ -121,8 +121,8 @@ Its role-only answer cannot make an unnamed click safe.
 
 A missing owner, ambiguous focus, changed layout or secure focus clears
 the report. Private Background never sends another app's identity or a
-desktop pointer hit. The Insert check compares a local editable-field
-identity after the user returns. Drive also checks the activation
+desktop pointer hit. The Insert interface supplies a local editable-field
+identity for comparison after the user returns. Drive also checks the activation
 generation, so returning to an app cannot restore a previous approval.
 
 This adapts the state reporting in Rawson08’s

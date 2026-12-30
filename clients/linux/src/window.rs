@@ -17,7 +17,7 @@ const UNAVAILABLE: &str =
 #[derive(Clone, PartialEq)]
 pub(crate) struct Window {
     owner: TargetBinding,
-    root: ObjRef,
+    pub(crate) root: ObjRef,
     size: [u32; 2],
 }
 
@@ -159,6 +159,19 @@ mod tests {
         bus.nodes.get_mut(&root).unwrap().1.push(other.clone());
         assert!(Window::resolve(&mut bus, owner, &probe).is_err());
         bus.nodes.get_mut(&root).unwrap().1 = vec![other];
+        assert!(
+            crate::atspi::read_apps(
+                &mut bus,
+                owner,
+                &probe,
+                [0., 0., 400., 300.],
+                [400, 300],
+                &[root],
+                Some(&first.root)
+            )
+            .is_err()
+        );
+        assert!(bus.text_reads.is_empty());
         assert!(first.check(&mut bus, &probe).is_err());
     }
 }

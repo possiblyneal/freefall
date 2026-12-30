@@ -163,6 +163,7 @@ impl Capture for FakeCapture {
 #[derive(Default)]
 pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
+    pub action_error: Rc<RefCell<Option<String>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
     /// Every tree read fails with this error while it is set (a timeout, a
@@ -181,6 +182,9 @@ impl Accessibility for FakeAccessibility {
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let name = element.title.clone().or(element.label.clone()).unwrap_or_default();
         self.acted.borrow_mut().push((name, action.clone()));
+        if let Some(e) = self.action_error.borrow().clone() {
+            return Err(e);
+        }
         Ok(match action {
             AxAction::Press => "ax-press",
             AxAction::Focus => "ax-focus",
@@ -273,6 +277,7 @@ pub struct FakeHandles {
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
+    pub action_error: Rc<RefCell<Option<String>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub ax_fail: Rc<RefCell<Option<String>>>,
@@ -314,6 +319,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         windows: capture.windows.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
+        action_error: ax.action_error.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
         ax_fail: ax.fail.clone(),

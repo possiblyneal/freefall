@@ -1148,7 +1148,7 @@ impl<T: Transport> Client<T> {
             if self.previews_enabled() {
                 self.previews.push((result.ok, lines::preview(parsed)));
             }
-            let abort = !result.ok && self.linux_background();
+            let abort = !result.ok && (self.linux_background() || result.observed.is_some());
             self.finished.push(result);
             self.queue.pop_front();
             // A failed selection must never turn the rest of a batch into an append.
@@ -1194,6 +1194,21 @@ impl<T: Transport> Client<T> {
                 error: None,
                 observed: Some(observed),
             },
+            Err(error) if error.starts_with("action_unverified:") => {
+                self.record_action();
+                self.dispatched.insert(c.cmd_id.clone());
+                let why = match error.split_once(": ").map(|(_, why)| why) {
+                    Some("delivery") => "delivery",
+                    _ => "readback",
+                };
+                CommandResult {
+                    cmd_id: c.cmd_id.clone(),
+                    ok: false,
+                    at,
+                    error: Some(error),
+                    observed: Some(json!({"verified":false,"unverified":why,"confirm":"unconfirmed"})),
+                }
+            }
             Err(error) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
                 ok: false,
@@ -1212,6 +1227,9 @@ impl<T: Transport> Client<T> {
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
+        }
+        if self.linux_background() && self.dispatched.contains(&c.cmd_id) {
+            return Err("bad_command: action already attempted".into());
         }
         let target = self.binding();
         // An OS launcher needs no input target. All other Background actions still do.
@@ -1622,7 +1640,8 @@ impl<T: Transport> Client<T> {
         }
         self.secure_focus = secure;
         self.record_action();
-        Ok(json!({ "via": via, "element": read_back }))
+        let check = (self.linux_background() && via == "ax-insert").then_some(TypedCheck::Verified);
+        Ok(typed_observed(json!({ "via": via, "element": read_back }), check))
     }
 
     /// Feed one user input event from the OS monitor. Esc twice stops the
@@ -1714,15 +1733,14 @@ impl<T: Transport> Client<T> {
         }
         self.b.capture.desktop_context(identity, point)
     }
-    fn report_desktop(&mut self) -> Result<Option<Point>, String> {
+    fn report_desktop(&mut self) -> Result<(), String> {
         if !self.has_desktop_context() {
-            return Ok(None);
+            return Ok(());
         }
         let context = self.desktop_context(None);
         let pointer = context.as_ref().and_then(|c| c.pointer);
         let held = self.b.input.held();
-        self.send_context(held, pointer.unwrap_or(Point { x: 0., y: 0. }), None, context)?;
-        Ok(pointer)
+        self.send_context(held, pointer.unwrap_or(Point { x: 0., y: 0. }), None, context)
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the
@@ -1745,6 +1763,8 @@ impl<T: Transport> Client<T> {
         let app = context.as_ref().map(|c| c.app.clone());
         let state = ClientState {
             frontmost_bundle: app.clone(),
+            // A role with no name cannot prove what Return or Delete would do.
+            focus_role: context.as_ref().map(|c| c.role.clone()),
             pointer_role: context
                 .as_ref()
                 .and_then(|c| c.hit.as_ref())
@@ -1755,14 +1775,6 @@ impl<T: Transport> Client<T> {
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             ax_focus: if self.frames_held.is_some() {
                 None
-            } else if let Some(c) = context {
-                Some(AxFocus {
-                    role: c.role,
-                    title: String::new(),
-                    context: None,
-                    after_cmd: self.last_ran.clone(),
-                    bundle: None,
-                })
             } else {
                 self.reported_focus.clone()
             },

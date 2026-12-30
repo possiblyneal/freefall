@@ -286,6 +286,7 @@ pub fn target_apps(
 }
 
 struct Walk<'a> {
+    pinned: Option<&'a ObjRef>,
     src: &'a mut dyn Source,
     target: TargetBinding,
     probe: &'a dyn ProcessProbe,
@@ -331,6 +332,10 @@ impl Walk<'_> {
             return None;
         }
         if depth == 1 && self.src.window_relative() {
+            if self.pinned.is_some_and(|root| root != obj) {
+                self.incomplete_windows = true;
+                return None;
+            }
             // The portal may report physical pixels or omit its size.
             // Scale from the logical top-level allocation instead.
             self.windows += 1;
@@ -425,7 +430,7 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
-    read_apps(src, target, probe, region, frame, &apps)
+    read_apps(src, target, probe, region, frame, &apps, None)
 }
 
 pub(crate) fn read_apps(
@@ -435,9 +440,11 @@ pub(crate) fn read_apps(
     region: [f64; 4],
     frame: [u32; 2],
     apps: &[ObjRef],
+    pinned: Option<&ObjRef>,
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
+        pinned,
         src,
         target,
         probe,
@@ -732,7 +739,11 @@ pub mod tests {
                 states: if role_name == "application" {
                     vec![0, 0]
                 } else {
-                    showing()
+                    let mut flags = showing();
+                    if text.is_some() {
+                        flags[0] |= 1 << state::EDITABLE;
+                    }
+                    flags
                 },
                 interfaces,
                 extents: Some(ext),

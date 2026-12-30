@@ -2716,6 +2716,7 @@ class Brain:
         # A client refused typing into a password field the brain could not
         # name: Space and Return there ask until a line moves focus away.
         self._secure_focus = False
+        self._mutation_verified = False
         self._mutation_secure = False  # the last line that ran went to a password field
         self._releasing = False  # letting go of a held mouse button as a run ends: the stop checks let it through
         self._moving_back = False  # the let-go move back is out and has not finished
@@ -7725,6 +7726,17 @@ class Brain:
                 self._last_posted_client_t = res.posted_client_t
                 # A password field's pixels are blacked out in every frame, so
                 # text typed there shows no change: never judged by the screen.
+                # A verified field edit may be invisible in a capped control list.
+                # Suppress the retry hint only. Completion still needs its own proof.
+                self._mutation_verified = (
+                    self.cfg.background
+                    and self.cfg.platform == "linux"
+                    and cmd.verb == "el_type"
+                    and res.via in ("ax-insert", "ax-value")
+                    and isinstance(res.observed, dict)
+                    and res.observed.get("verified") is True
+                    and not res.unconfirmed
+                )
                 self._mutation_secure = secure_before or (
                     isinstance(res.observed, dict) and res.observed.get("focus_secure") == "true"
                 )
@@ -10401,7 +10413,7 @@ class Brain:
                 await self._hold_unlisted_click()
                 await self._hold_until_after_ack()
             moved = self._moved_since_mutation(self._last_posted_client_t)
-            if self._last_mutating_cmd is not None and (changed is not None or moved):
+            if self._last_mutating_cmd is not None and (changed is not None or moved or self._mutation_verified):
                 self._no_effect = None  # an action changed the screen
                 self._no_effect_refusals = 0
             if changed is None and not moved and self._last_mutating_cmd is not None and self._frames_held_now():
@@ -10420,6 +10432,7 @@ class Brain:
                 changed is None
                 and not moved
                 and self._last_mutating_cmd is not None
+                and not self._mutation_verified
                 and not await self._table_shows_effect()
             ):
                 cmd = self._last_mutating_cmd

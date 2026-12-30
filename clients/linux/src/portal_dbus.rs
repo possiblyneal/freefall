@@ -1043,25 +1043,34 @@ fn guarded_post(
     mut check: impl FnMut(&Op, &Held) -> Result<(), String>,
     mut notify: impl FnMut(Op) -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut attempted = false;
+    let outcome = |attempted, err: String| {
+        if attempted {
+            "action_unverified: delivery".to_owned()
+        } else {
+            err
+        }
+    };
     for event in events {
         let mut transient = None;
         for op in input::ops(std::slice::from_ref(event))? {
             if let Err(err) = check(&op, held) {
                 if let Some(up) = transient {
-                    notify(up)?;
+                    let _ = notify(up);
                 }
-                return Err(err);
+                return Err(outcome(attempted, err));
             }
             let up = match op {
                 Op::Key { keysym, .. } => Some(Op::Key { keysym, press: false }),
                 Op::Button { button, .. } => Some(Op::Button { button, press: false }),
                 _ => None,
             };
+            attempted |= matches!(op, Op::Key { .. } | Op::Button { .. } | Op::Scroll { .. });
             if let Err(err) = notify(op.clone()) {
                 if let Some(up) = up {
                     let _ = notify(up);
                 }
-                return Err(err);
+                return Err(outcome(attempted, err));
             }
             transient = if matches!(op, Op::Key { press: true, .. }) {
                 up
@@ -1127,7 +1136,10 @@ impl Input for RemoteInput {
             if failed {
                 self.session.abort();
             }
-            release?;
+            // A cleanup failure cannot turn uncertain delivery into a safe retry.
+            if !err.starts_with("action_unverified:") {
+                release?;
+            }
             return Err(err);
         }
         Ok("hid-events")
@@ -2098,7 +2110,7 @@ mod drive_tests {
                     }
                 },
             );
-            assert!(result.is_err());
+            assert!(result.unwrap_err().starts_with("action_unverified:"));
             assert_eq!(
                 posted,
                 [

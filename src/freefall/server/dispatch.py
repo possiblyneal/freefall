@@ -838,6 +838,8 @@ def refusal_reason(cmd, error, denied=None) -> str:
             why = f"the safety check refused it ({core}). Nothing was sent"
         return redact(f"{line} did not run: {why}")[:280]
     why = " ".join(str(error).split()) if isinstance(error, str) and error.strip() else "denied"
+    if error_code(why) == "action_unverified":
+        return f"{cmd.verb} may have taken effect. Check the result before continuing. Freefall stopped to avoid repeating it."
     if secret:
         why = why.split(":")[0].strip() or "denied"
     # The client sent the keys but the field does not show the text (public
@@ -1346,8 +1348,7 @@ class SessionBrain(Brain):
         shown = {k: v for k, v in state.items() if k not in ("ax_focus", "drive_consent")}
         if getattr(self.executor.s, "platform", None) == "linux":
             # Only normalized roles reach the planner. Keep app text in the gate.
-            focus = state.get("ax_focus")
-            role = focus.get("role") if isinstance(focus, dict) else None
+            role = shown.pop("focus_role", None)
             if role in ("field", "button", "checkbox", "combobox", "terminal", "link", "radio", "slider"):
                 shown["focus_role"] = role
             if "pointer_role" not in shown:

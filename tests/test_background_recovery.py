@@ -533,3 +533,39 @@ def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(m
     opened = [r for r in results if r.command.verb == "open"]
     assert len(opened) == 1 and opened[0].error is None
     assert opened[0].opened_app == ("Other" if mode == "drive" else None)
+
+
+def test_uncertain_delivery_stops_without_repeating_or_exposing_text(monkeypatch):
+    from freefall.server.dispatch import refusal_reason
+
+    as_brain_host(monkeypatch, "linux")
+    message = refusal_reason(parse_line('type "private edit"'), "action_unverified: readback")
+    assert "private edit" not in message and "did not run" not in message
+    assert "may have" in message and "Check" in message
+    seen = []
+    planner(monkeypatch, [["press ctrl+l", "press ctrl+l"], ["press ctrl+l"]], seen)
+
+    async def run():
+        async with client("background", platform="linux") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="open the location bar and search for kites")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await refuse(ws, c, "action_unverified: delivery")
+            await until(ws, "task.updated", state="stopped")
+
+    asyncio.run(run())
+    assert len(seen) == 1
+
+
+def test_uncertain_instant_does_not_claim_the_command_never_ran(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+
+    async def run():
+        async with client("background", platform="linux") as (ws, s):
+            await send(ws, "input.text.append", text="open the location bar")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await refuse(ws, c, "action_unverified: delivery")
+            message = (await until(ws, "error", code="instant"))["message"]
+            assert "may have" in message and "did not run" not in message
+
+    asyncio.run(run())

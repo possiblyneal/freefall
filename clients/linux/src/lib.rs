@@ -426,8 +426,15 @@ mod linux {
             }
             DisplayServer::Wayland => {
                 let (target, backends) = if let (Some(name), Some(mut src)) = (private, atspi) {
-                    let owner = target::resolve(name, &atspi_candidates(&mut src, &probe))?;
-                    if crate::proc::names(owner.pid).iter().any(|n| guard::manager(n)) {
+                    let candidates = atspi_candidates(&mut src, &probe);
+                    let owner = target::resolve(name, &candidates)?;
+                    if crate::proc::names(owner.pid).is_empty()
+                        || candidates
+                            .iter()
+                            .filter(|c| c.binding == owner)
+                            .flat_map(|c| &c.names)
+                            .any(|n| guard::manager(n))
+                    {
                         return Err("Private Background cannot control a password manager".into());
                     }
                     let window = crate::window::Window::resolve(&mut src, owner, &probe)?;

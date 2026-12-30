@@ -70,7 +70,7 @@ def test_kde_context_has_roles_only_and_clears_on_lost_ownership(monkeypatch):
     async def replay_kde():
         async with client(mode="dry-run", target=None, platform="linux") as (ws, s):
             for known in (True, False):
-                app = dict(frontmost_app="editor", frontmost_bundle="editor", pointer_role="button")
+                app = dict(frontmost_app="editor", frontmost_bundle="editor", pointer_role="button", focus_role="field")
                 if known:
                     app["ax_focus"] = dict(role="field", title="Private label")
                 await send(ws, "client.state", held=[], pointer=dict(x=2, y=3), **(app if known else {}))

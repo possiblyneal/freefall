@@ -1244,8 +1244,9 @@ class Session:
                 # The same for the front app's bundle id: a report without
                 # it (another app in front in Private mode) is unknown.
                 self.state.pop("frontmost_bundle", None)
-                if self.platform == "linux":
+                if resolve_platform(self.platform) == "linux":
                     self.state.pop("frontmost_app", None)
+                self.state.pop("focus_role", None)
                 self.state.pop("pointer_role", None)
                 # And for a hold: the model reads the state as a hint, and a
                 # window that is back is not away any more.
@@ -2171,6 +2172,7 @@ class Session:
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
+        "action_unverified": "The action may have taken effect. Check the result before continuing.",
         "open_scheme_refused": "only HTTP, HTTPS and mailto drafts are supported",
         "open_invalid_url": "check the link or mail address",
         "open_not_found": "no app or folder by that name",
@@ -2722,7 +2724,11 @@ class Session:
                         else self.open_not_found_hint(intent)
                     )
                 why = hint or self.INSTANT_ERRORS.get(code, why)
-                failure = ("instant", f"“{t.title[:80]}” did not run: {why}"[:300])
+                if code == "action_unverified":
+                    self.tasks.note(why, t.id)
+                    failure = ("instant", why)
+                else:
+                    failure = ("instant", f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
         except AgentActing as exc:

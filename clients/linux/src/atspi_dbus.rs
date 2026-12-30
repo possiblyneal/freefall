@@ -62,7 +62,55 @@ pub struct DbusSource {
     coordinates: u32,
 }
 
+// A toolkit may reply before it publishes the edit. Poll only its result.
+fn verify_readback(mut read: impl FnMut() -> Result<bool, String>, cancel: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    while !cancel() && std::time::Instant::now() < deadline {
+        match read() {
+            Ok(true) => return !cancel(),
+            Ok(false) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+// Keep in sync with PROMPT_VALUE_CHARS and whitespace folding in elements.py.
+fn fully_shown(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= 60
+        && value.split_whitespace().collect::<Vec<_>>().join(" ") == value
+        && value
+            .chars()
+            .all(|c| matches!(c, '\\' | '\'' | '"') || c.escape_debug().count() == 1)
+}
+
+fn check_stop() -> Result<(), String> {
+    if freefall_client_core::session::input_interrupted() {
+        return Err("stale_target".into());
+    }
+    Ok(())
+}
+
 impl DbusSource {
+    fn check_editable(&self, o: &ObjRef) -> Result<(), String> {
+        use crate::atspi::{has_state, state};
+        let (b, p) = (&o.bus, &o.path);
+        let flags: Vec<u32> = self.call(b, p, ACCESSIBLE, "GetState", &())?;
+        let role: u32 = self.call(b, p, ACCESSIBLE, "GetRole", &())?;
+        let name: String = self.call(b, p, ACCESSIBLE, "GetRoleName", &())?;
+        if role == 0
+            || role == crate::atspi::ROLE_PASSWORD_TEXT
+            || crate::atspi::role(&name) != ("field", false)
+            || ![state::EDITABLE, state::ENABLED, state::SHOWING]
+                .into_iter()
+                .all(|bit| has_state(&flags, bit))
+        {
+            return Err("stale_target".into());
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(conn: Connection) -> Self {
         Self {
@@ -239,7 +287,10 @@ impl Source for DbusSource {
         // element could do anything (delete, expand, open a menu).
         let index = press_action_index(count as usize, untranslated, localized, preferred)
             .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump, open or doDefault on a control)")?;
-        let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))?;
+        check_stop()?;
+        let ok: bool = self
+            .call(&o.bus, &o.path, ACTION, "DoAction", &(index,))
+            .map_err(|_| "action_unverified: delivery")?;
         if ok {
             Ok(())
         } else {
@@ -265,7 +316,10 @@ impl Source for DbusSource {
         use crate::ax::INSERT_UNAVAILABLE;
         use freefall_client_core::backend::FieldEdit;
         const SELECTION: &str = "selection_unverified";
-        const WRITE: &str = "replacement_unverified: check the field before continuing";
+        const WRITE: &str = "action_unverified: could not confirm replacement";
+        if !fully_shown(value) {
+            return Err(INSERT_UNAVAILABLE.into());
+        }
         let (b, p) = (o.bus.as_str(), o.path.as_str());
         let count = || self.prop::<i32>(b, p, TEXT, "CharacterCount");
         // A table value can be a prefix. Never select more than was shown.
@@ -274,11 +328,7 @@ impl Source for DbusSource {
             return Err(INSERT_UNAVAILABLE.into());
         }
         let matches_value = |expected: &str| -> Result<bool, String> {
-            let role: u32 = self.call(b, p, ACCESSIBLE, "GetRole", &())?;
-            let name: String = self.call(b, p, ACCESSIBLE, "GetRoleName", &())?;
-            if role == 0 || role == crate::atspi::ROLE_PASSWORD_TEXT || crate::atspi::role(&name) != ("field", false) {
-                return Ok(false);
-            }
+            self.check_editable(o)?;
             let n = count()?;
             if n < 0 || n as usize > expected.len() {
                 return Ok(false);
@@ -293,7 +343,9 @@ impl Source for DbusSource {
         }
         let selections = || self.call::<_, i32>(b, p, TEXT, "GetNSelections", &());
         if matches!(edit, FieldEdit::SelectAll) {
-            let result: Result<bool, _> = match selections() {
+            let n = selections();
+            check_stop()?;
+            let result: Result<bool, _> = match n {
                 Ok(0) => self.call(b, p, TEXT, "AddSelection", &(0i32, length)),
                 Ok(1) => self.call(b, p, TEXT, "SetSelection", &(0i32, 0i32, length)),
                 _ => return Err(SELECTION.into()),
@@ -314,7 +366,7 @@ impl Source for DbusSource {
             }
             // Never delete and then insert. A lost reply may follow a successful write.
             if self.call::<_, bool>(b, p, EDITABLE, "SetTextContents", &(text,)) != Ok(true)
-                || matches_value(text) != Ok(true)
+                || !verify_readback(|| matches_value(text), freefall_client_core::session::input_interrupted)
             {
                 return Err(WRITE.into());
             }
@@ -331,6 +383,8 @@ impl Source for DbusSource {
             return Err(crate::ax::INSERT_UNAVAILABLE.into());
         }
         let length = insert_length(text, || self.prop(&o.bus, ROOT, APPLICATION, "ToolkitName"))?;
+        self.check_editable(o)?;
+        check_stop()?;
         // A lost reply can follow a successful edit. Never suggest retrying it.
         let result = self
             .conn
@@ -342,7 +396,7 @@ impl Source for DbusSource {
                 &(position, text, length),
             )
             .and_then(|reply| reply.body().deserialize::<bool>());
-        const UNCONFIRMED: &str = "at-spi: could not confirm insertion. Check the field before trying again.";
+        const UNCONFIRMED: &str = "action_unverified: could not confirm insertion";
         match result {
             // Firefox can acknowledge InsertText without changing the field.
             // Check growth as well as the slice so existing text cannot pass.
@@ -353,16 +407,12 @@ impl Source for DbusSource {
                         return Ok(false);
                     }
                     // Never read back a field that has become a password.
-                    let role: u32 = self.call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())?;
-                    let name: String = self.call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())?;
-                    if role == crate::atspi::ROLE_PASSWORD_TEXT || crate::atspi::role(&name).1 {
-                        return Ok(false);
-                    }
+                    self.check_editable(o)?;
                     let end = position + (after - before);
                     let inserted: String = self.call(&o.bus, &o.path, TEXT, "GetText", &(position, end))?;
                     Ok(inserted == text)
                 };
-                if confirmed() == Ok(true) {
+                if verify_readback(confirmed, freefall_client_core::session::input_interrupted) {
                     Ok(())
                 } else {
                     Err(UNCONFIRMED.into())
@@ -388,6 +438,36 @@ impl Source for DbusSource {
 mod tests {
     use super::*;
 
+    #[test]
+    fn replacement_requires_the_entire_visible_value() {
+        assert!(fully_shown(&"é".repeat(60)));
+        assert!(!fully_shown(&"a".repeat(61)));
+        for value in ["", "a  b", "a\nb", "a\u{200b}b", "a "] {
+            assert!(!fully_shown(value));
+        }
+    }
+
+    #[test]
+    fn stop_or_a_changed_target_ends_readback() {
+        let reads = std::cell::Cell::new(0);
+        assert!(!verify_readback(
+            || {
+                reads.set(reads.get() + 1);
+                Ok(false)
+            },
+            || reads.get() > 0
+        ));
+        assert_eq!(reads.get(), 1);
+        assert!(!verify_readback(
+            || {
+                reads.set(reads.get() + 1);
+                Err("stale_target".into())
+            },
+            || false
+        ));
+        assert_eq!(reads.get(), 2);
+    }
+
     #[derive(Clone, Default)]
     struct Field(std::sync::Arc<std::sync::Mutex<String>>);
 
@@ -409,6 +489,10 @@ mod tests {
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl Accessible {
+        fn get_state(&self) -> Vec<u32> {
+            use crate::atspi::state;
+            vec![(1 << state::ENABLED) | (1 << state::EDITABLE) | (1 << state::SHOWING)]
+        }
         fn get_role(&self) -> u32 {
             60
         }
@@ -423,6 +507,14 @@ mod tests {
             match text {
                 "supported" => {
                     self.0.lock().unwrap().push_str(text);
+                    Ok(true)
+                }
+                "later" => {
+                    let value = self.0.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(60));
+                        value.lock().unwrap().push_str("later");
+                    });
                     Ok(true)
                 }
                 "silent" => {
@@ -445,6 +537,7 @@ mod tests {
         let widget = Field::default();
         app.object_server().at("/field", widget.clone()).unwrap();
         app.object_server().at("/field", Text(widget.clone())).unwrap();
+        app.object_server().at("/field", Accessible).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
             path: "/field".into(),
@@ -466,7 +559,7 @@ mod tests {
         let app = bus.connect();
         let widget = Field::default();
         app.object_server().at("/field", widget.clone()).unwrap();
-        app.object_server().at("/field", Text(widget)).unwrap();
+        app.object_server().at("/field", Text(widget.clone())).unwrap();
         app.object_server().at("/field", Accessible).unwrap();
         let field = ObjRef {
             bus: app.unique_name().unwrap().to_string(),
@@ -474,6 +567,8 @@ mod tests {
         };
         let mut src = DbusSource::fixture(bus.connect());
         assert_eq!(src.insert_text(&field, "supported"), Ok(()));
+        assert_eq!(src.insert_text(&field, "later"), Ok(()));
+        assert_eq!(*widget.0.lock().unwrap(), "supportedlater");
         assert!(
             src.insert_text(&field, "noop")
                 .unwrap_err()

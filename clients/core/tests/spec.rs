@@ -159,6 +159,7 @@ fn client_payloads_fit_the_spec() {
             held: vec![],
             frontmost_app: None,
             frontmost_bundle: Some("editor".into()),
+            focus_role: Some("field".into()),
             pointer_role: Some("button".into()),
             pointer: Point { x: 1.0, y: 2.0 },
             drive_consent: Some(false),
