@@ -3361,6 +3361,15 @@ class Brain:
         if getattr(v, "action", None) == "confirm" and (getattr(self.gate, "confirmations", True) or v.force):
             self._held_confirm = True
 
+    def _only_bound_field(self) -> bool:
+        # These receipts prepare a replacement inside the client. Neither
+        # one changes native focus or the desktop selection.
+        return (
+            self.cfg.background
+            and self.cfg.platform == "linux"
+            and self._last_mutating_via in ("ax-bind", "ax-bind-all")
+        )
+
     def _stepdone_guard(self) -> str | None:
         """select_all_wipe or move_never_ran on this task's record, for an
         early done step_done alone took (not the table's proof); None for
@@ -11283,6 +11292,7 @@ class Brain:
         self._reply_prose = []  # per run (done_plan)
         self._recover = recover.Recover(background=self.cfg.background)
         self._verified_edits.clear()
+        self._last_mutating_via = None
         self._mutation_verified = False
         self._admit_sent_back, self._admit_mark = False, len(self.acted)  # per run, as the send-back
         self._done_sent_back, self._sent_back_why = False, None  # per run
@@ -11359,6 +11369,7 @@ class Brain:
                 and not self._retyped  # typing the same text again is not progress (public #1313)
                 and not self._unchanged_since_no_effect()  # a click that changed nothing is not done (public #1297)
                 and not self._reworded_since_admit()  # sent back for admitting failure: nothing ran since
+                and not self._only_bound_field()
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
                 and not self.cfg.dry_run
@@ -11705,6 +11716,10 @@ class Brain:
                 # answers with a new request.
                 result.status, result.summary = "asked", self.said[-1]
                 self._log("asked", turn=turn, said=self.said[-1])
+                break
+            if self._done_summary is not None and self._only_bound_field():
+                result.status = "unverified"
+                result.error = "Background only prepared a field for replacement. Focus or select text manually."
                 break
             if self._done_summary is not None and self._skipped_whole_turn(result):
                 # The repeat guard skipped every action of the done turn, so

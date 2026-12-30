@@ -775,3 +775,31 @@ def test_notes_tab_keeps_exact_executable(prefs, typed):
     editor.add.click()
     assert editor.store.all() == {typed: ["Keep tabs"]}
     settings.close()
+
+
+def test_private_background_window_instructions(prefs):
+    from PySide6.QtWidgets import QLabel
+
+    app = QApplication.instance() or QApplication([])
+    prefs.set("provider", "openai")
+    prefs.set("private", True)
+    prefs.set("mode", "guide")
+    settings = Settings(prefs, lambda: None, lambda: None)
+    try:
+        settings.open_page("Privacy")
+        for mode in ("guide", "background", "guide"):
+            # The command box can switch modes without reopening this page.
+            prefs.set("mode", mode)
+            for width in (700, 850):
+                settings.resize(width, 520)
+                app.processEvents()
+                labels = [w for w in settings.findChildren(QLabel) if w.isVisible()]
+                text = " ".join(w.text() for w in labels)
+                assert "App to share" in text
+                assert "Background" in text and "one visible window" in text and "no screen pixels" in text
+                assert "portal cannot" in text and "Guide" in text
+                for field in labels:
+                    if field.wordWrap():
+                        assert field.height() >= field.heightForWidth(field.width()), field.text()
+    finally:
+        settings.close()

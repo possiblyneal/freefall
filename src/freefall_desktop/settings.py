@@ -453,12 +453,19 @@ class Settings(QWidget):
     def privacy(self):
         f = self.group("What leaves your computer")
         self.toggle(f, "Private mode: one app", "private", True)
-        f.addRow(
-            label(
-                "Private mode needs proof of the selected window’s owner. Plasma’s current portal cannot provide it. Freefall stops instead of sharing the whole screen."
-            )
-        )
         if self.p["private"]:
+            f.addRow(
+                label(
+                    "For Background, choose an app with one visible window. Freefall shares its accessible controls "
+                    "and text, including covered text, with no screen pixels."
+                )
+            )
+            f.addRow(
+                label(
+                    "Private Guide and Drive stop before sharing because Plasma’s portal cannot verify "
+                    "which app owns the window."
+                )
+            )
             names = applications()
             if self.p["app"] and self.p["app"] not in names:
                 names.append(self.p["app"])
@@ -466,7 +473,6 @@ class Settings(QWidget):
                 "App to share",
                 picker({"": "Pick an app", **{s: s for s in names}}, self.p["app"], lambda v: self.set("app", v)),
             )
-            f.addRow(label("Only that app's windows are sent. Freefall reads and acts in that app only."))
         else:
             f.addRow(
                 label(

@@ -368,24 +368,17 @@ impl Source for DbusSource {
         if matches!(edit, FieldEdit::Bind) {
             return Ok(());
         }
-        let selections = || self.call::<_, i32>(b, p, TEXT, "GetNSelections", &());
-        if matches!(edit, FieldEdit::SelectAll) {
-            let n = selections();
-            check_stop()?;
-            let result: Result<bool, _> = match n {
-                Ok(0) => self.call(b, p, TEXT, "AddSelection", &(0i32, length)),
-                Ok(1) => self.call(b, p, TEXT, "SetSelection", &(0i32, 0i32, length)),
-                _ => return Err(SELECTION.into()),
-            };
-            if result != Ok(true) {
-                return Err(SELECTION.into());
-            }
+        // SetSelection and AddSelection can take PRIMARY from the foreground
+        // app. Select the verified whole value in the client only. A partial
+        // or ambiguous native selection still rules out replacement.
+        match self.call::<_, i32>(b, p, TEXT, "GetNSelections", &()) {
+            Ok(0) => {}
+            Ok(1) if self.call::<_, (i32, i32)>(b, p, TEXT, "GetSelection", &(0i32,)) == Ok((0, length)) => {}
+            _ => return Err(SELECTION.into()),
         }
-        if selections() != Ok(1)
-            || self.call::<_, (i32, i32)>(b, p, TEXT, "GetSelection", &(0i32,)) != Ok((0, length))
-            || self.matches_value(o, value) != Ok(true)
-        {
-            return Err(SELECTION.into());
+        check_stop()?;
+        if self.matches_value(o, value) != Ok(true) {
+            return Err("stale_target".into());
         }
         if let FieldEdit::Replace(text) = edit {
             if freefall_client_core::session::input_interrupted() {
@@ -528,6 +521,14 @@ mod tests {
             if *value == "AB" { 0 } else { value.len() as i32 }
         }
 
+        fn get_n_selections(&self) -> i32 {
+            1
+        }
+
+        fn get_selection(&self, _index: i32) -> (i32, i32) {
+            (0, 2)
+        }
+
         async fn get_text(&self, start: i32, end: i32) -> String {
             let slice = self.0.0.lock().unwrap()[start as usize..end as usize].to_owned();
             if slice.ends_with("stalled") {
@@ -579,6 +580,33 @@ mod tests {
                 _ => Err(zbus::fdo::Error::Failed("unknown outcome".into())),
             }
         }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn local_selection_requires_a_compatible_native_range() {
+        use freefall_client_core::backend::FieldEdit;
+        let bus = crate::test_bus::TestBus::start();
+        let app = bus.connect();
+        let widget = Field::default();
+        app.object_server().at("/field", Text(widget.clone())).unwrap();
+        app.object_server().at("/field", Accessible).unwrap();
+        let field = ObjRef {
+            bus: app.unique_name().unwrap().to_string(),
+            path: "/field".into(),
+        };
+        let mut src = DbusSource::fixture(bus.connect());
+        // Only the first two characters are selected. No selection setters.
+        *widget.0.lock().unwrap() = "ABC".into();
+        for edit in [FieldEdit::SelectAll, FieldEdit::Replace("new")] {
+            assert_eq!(src.edit_field(&field, "ABC", edit), Err("selection_unverified".into()));
+        }
+        *widget.0.lock().unwrap() = "AB".into();
+        assert_eq!(src.edit_field(&field, "AB", FieldEdit::SelectAll), Ok(()));
+        assert_eq!(
+            src.edit_field(&field, "ABC", FieldEdit::Replace("new")),
+            Err("stale_target".into())
+        );
     }
 
     #[test]

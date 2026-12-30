@@ -64,7 +64,16 @@ fn background_replace(target: TargetBinding, status_file: &str) {
             .map(|w| w.id)
             .collect::<Vec<_>>()
     };
-    let before = (stack(), x.pointer().unwrap());
+    // A toolkit selection can take PRIMARY even without a FocusOut.
+    let primary = || {
+        conn.get_selection_owner(x11rb::protocol::xproto::AtomEnum::PRIMARY.into())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .owner
+    };
+    wait_for("foreground selection", || primary() != x11rb::NONE);
+    let before = (stack(), x.pointer().unwrap(), primary());
     let (mut b, h) = fakes::backends(Some(target));
     h.windows.borrow_mut()[0].rect = [0., 0., 1280., 800.];
     b.ax = Box::new(AtspiAx::new(DbusSource::connect().unwrap(), Box::new(ProcProbe)));
@@ -111,7 +120,7 @@ fn background_replace(target: TargetBinding, status_file: &str) {
     while let Some(event) = conn.poll_for_event().unwrap() {
         assert!(!matches!(event, x11rb::protocol::Event::FocusOut(_)), "lost focus");
     }
-    assert_eq!((stack(), x.pointer().unwrap()), before);
+    assert_eq!((stack(), x.pointer().unwrap(), primary()), before);
 }
 
 fn enabled() -> bool {
@@ -317,7 +326,7 @@ fn xvfb_end_to_end() {
         });
     }
     background_replace(target, "FREEFALL_FIXTURE_STATUS");
-    assert_eq!(status("FREEFALL_OTHER_STATUS")["name"], "");
+    assert_eq!(status("FREEFALL_OTHER_STATUS")["name"], "Working in another app");
     assert_eq!(
         status("FREEFALL_OTHER_STATUS")["pressed"],
         0,

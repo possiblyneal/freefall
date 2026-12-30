@@ -190,7 +190,8 @@ LINUX_BACKGROUND_HINT = (
     "Mode: background on Linux. You act inside app windows while the user keeps their own pointer and "
     "keyboard focus. Use press #N on controls and type #N to insert in a field. To replace the entire "
     "value of an editable field, write focus #N, press ctrl+a, then type #N on consecutive lines for "
-    "the same field. This targets the field locally without activating the window. "
+    "the same field. Focus and Select All only prepare a replacement locally. "
+    "For standalone focus or selection, ask the user to do it manually. "
     "Coordinates, clicks and other keys (including "
     "Return) are unavailable. If the task needs one, ask the user with say."
 )

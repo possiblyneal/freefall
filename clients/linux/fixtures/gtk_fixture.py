@@ -71,6 +71,8 @@ def main():
         save()
 
     def focused(widget, _event, label):
+        if a.name == "freefall-other" and widget is name:
+            name.select_region(0, -1)
         state["focus"] = label
         save()
         return False
@@ -82,6 +84,8 @@ def main():
     for w in (name, password, button, counter):
         box.pack_start(w, False, False, 0)
     win.connect("destroy", Gtk.main_quit)
+    if a.name == "freefall-other":
+        name.set_text("Working in another app")
     win.show_all()
     save()
     print("READY", flush=True)
