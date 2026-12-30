@@ -490,6 +490,7 @@ impl Runtime {
                 if active && c.cfg.mode == Mode::Drive {
                     for cmd in &batch.cmds {
                         if cmd.mode.is_none_or(|mode| mode == Mode::Drive)
+                            && completed(&c.results, &cmd.cmd_id)
                             && let Some((x, y)) = freefall_client_core::lines::parse(&cmd.line)
                                 .ok()
                                 .and_then(|line| line.point())
@@ -571,6 +572,11 @@ impl Runtime {
 
 // A privacy hold waits for recovery. A compositor that cannot deliver
 // its first buffer must not strand a new session or its queued requests.
+fn completed(results: &[freefall_client_core::protocol::CommandResult], id: &str) -> bool {
+    let mut matching = results.iter().filter(|r| r.cmd_id == id);
+    matching.next().is_some_and(|r| r.ok) && matching.next().is_none()
+}
+
 fn first_frame(hold: Option<&str>, elapsed: Duration) -> Result<bool, &'static str> {
     match hold {
         None | Some(crate::portal_dbus::WAITING_FOR_FRAME) if elapsed >= crate::portal::FIRST_FRAME_TIMEOUT => {
@@ -599,6 +605,22 @@ fn insert_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_successful_drive_result_can_mark_the_target() {
+        let mut result = freefall_client_core::protocol::CommandResult {
+            cmd_id: "click".into(),
+            ok: false,
+            at: 0.,
+            error: Some("off_target_window".into()),
+            observed: None,
+        };
+        assert!(!completed(std::slice::from_ref(&result), "click"));
+        result.ok = true;
+        result.error = None;
+        assert!(!completed(std::slice::from_ref(&result), "other"));
+        assert!(completed(std::slice::from_ref(&result), "click"));
+    }
+
     #[test]
     fn first_frame_timeout_keeps_privacy_holds_resumable() {
         let limit = crate::portal::FIRST_FRAME_TIMEOUT;

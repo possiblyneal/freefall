@@ -197,6 +197,7 @@ class Panel(QWidget):
         self.answer.hide()
         area.addWidget(self.answer)
         self.direction = label()
+        self.direction.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self.direction.setAccessibleName("Guide directions")
         self.direction.hide()
         area.addWidget(self.direction)
@@ -424,9 +425,7 @@ class Panel(QWidget):
             status = "Paused"
         self.last_status += 1
         sequence = self.last_status
-        if status in ("Error", "Paused", "Thinking", "Listening") or (
-            self.p.mode != "guide" and status in ("Done", "Ready")
-        ):
+        if status in ("Error", "Paused", "Thinking") or (self.p.mode != "guide" and status in ("Done", "Ready")):
             self.clear_visuals()
         self.status.setText(status)
         self.update_activity()
@@ -475,7 +474,8 @@ class Panel(QWidget):
             self.activity.cancel()
             if t["state"] != "done":
                 self.clear_visuals()
-            self.state({"done": "Done", "failed": "Error"}.get(t["state"], "Ready"))
+            if self.status.text() != "Error":
+                self.state({"done": "Done", "failed": "Error"}.get(t["state"], "Ready"))
         finished = [k for k, v in self.tasks.items() if v["state"] != "active"]
         for old in finished[:-200]:
             del self.tasks[old]
@@ -578,8 +578,9 @@ class Panel(QWidget):
             self.clear_visuals()
         elif kind == "guide" and self.p.mode == "guide" and self.connected and not self.held:
             if "region" not in event:
-                self.clear_visuals()
-            self.direction.setText(event["direction"])
+                self.layers.clear()
+            lines = self.direction.text().splitlines()
+            self.direction.setText("\n".join([*lines[-5:], event["direction"]]))
             self.direction.show()
             self.layers.guide(event)
         elif kind == "companion":
@@ -598,6 +599,10 @@ class Panel(QWidget):
             self.task(data)
         elif kind == "computer.label.updated":
             status = data.get("label")
+            # The brain publishes Listening after task completion even with
+            # the microphone closed. Only local audio events start listening.
+            if status == "Listening" and self.meter.isHidden():
+                status = None if self.status.text() in ("Done", "Error") else "Ready"
             if status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error", "Ready", "Listening"):
                 if status != self.status.text():
                     self.activity.cancel()
@@ -644,8 +649,10 @@ class Panel(QWidget):
         elif kind == "live.activity":
             self.detail.setText("Speaking" if data["who"] == "agent" and data["active"] else "Listening and watching")
         elif kind == "microphone":
+            if data["on"] and self.meter.isHidden():
+                self.clear_visuals()
             self.microphone(data["on"], data.get("live"), data.get("level", 0))
-            if not data.get("live") and not self.current:
+            if not self.current and (data["on"] or self.status.text() == "Listening"):
                 status = "Listening" if data["on"] else "Ready"
                 if status != self.status.text():
                     self.state(status)

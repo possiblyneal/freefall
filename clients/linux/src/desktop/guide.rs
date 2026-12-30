@@ -85,6 +85,13 @@ mod tests {
             frame: [1800, 1200],
         };
         let event = |s| instruction(guide(s).unwrap(), Some((map, vec![])));
+        assert_eq!(event("point 40, 18: 'Here'")["label"], "Here");
+        for length in [120, 121] {
+            assert_eq!(
+                guide(&format!("point 40 18 '{}'", "a".repeat(length))).is_some(),
+                length == 120
+            );
+        }
         let point = event("point 100 200 \"Find file\"");
         assert_eq!(point["coords"], json!(map.to_global(100, 200).unwrap()));
         assert_eq!(point["label"], "Find file");

@@ -346,13 +346,13 @@ pub fn guide(line: &str) -> Option<Guide> {
     let line = line.trim();
     let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let (numbers, label) = rest.split_at(rest.find(['"', '\'']).unwrap_or(rest.len()));
-    let mut coords = tokens(numbers);
+    let mut coords = tokens(numbers.trim_end().strip_suffix(':').unwrap_or(numbers));
     let mut next = || int(coords.next()).ok().filter(|v| *v >= 0);
     let mark = match verb.to_ascii_lowercase().as_str() {
         "point" => {
             let text = unquote(label).ok()?;
             if (!label.is_empty() && !is_quoted(label))
-                || text.chars().count() > 96
+                || text.chars().count() > 120
                 || text
                     .chars()
                     .any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))

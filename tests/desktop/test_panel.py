@@ -466,6 +466,8 @@ def test_companion_tracks_session_and_hiding_keeps_stop(panel):
     view.receive(dict(type="ready"))
     buddy = view.activity.buddy
     for status in ("Ready", "Listening", "Thinking", "Working", "Paused", "Error", "Done"):
+        if status == "Listening":
+            view.receive(dict(type="microphone", on=True))
         view.receive(dict(type="computer.label.updated", label=status))
         assert buddy.isVisible() and status in buddy.accessibleName()
         assert buddy.focusPolicy() == Qt.NoFocus and buddy.testAttribute(Qt.WA_TransparentForMouseEvents)
@@ -502,3 +504,26 @@ def test_guide_text_stays_through_done_and_clears_on_stop_hold_disconnect(panel)
         assert view.direction.text().startswith("Look for Search") and not view.direction.isHidden()
         view.receive(end)
         assert view.direction.isHidden() and not view.direction.text()
+
+
+def test_resting_label_does_not_interrupt_guide_completion_or_error(panel):
+    view, sent = panel
+    view.p.set("mode", "guide")
+    view.receive(dict(type="ready"))
+    task = dict(type="task.updated", task_id=4, title="Guide")
+    view.receive(dict(task, state="active"))
+    view.receive(dict(type="guide", direction="Look for File"))
+    view.receive(dict(type="guide", direction="Look for Save"))
+    view.receive(dict(task, state="done"))
+    view.receive(dict(type="computer.label.updated", label="Listening"))
+    assert view.activity.buddy.status == "Done"
+    assert view.direction.text() == "Look for File\nLook for Save"
+    view.receive(dict(type="microphone", on=True, live=True))
+    assert view.activity.buddy.status == "Listening" and not view.direction.text()
+    view.receive(dict(type="microphone", on=False, live=True))
+    assert view.activity.buddy.status == "Ready"
+    view.receive(dict(task, state="active"))
+    view.receive(dict(type="error", message="Stopped"))
+    view.receive(dict(task, state="done"))
+    view.receive(dict(type="computer.label.updated", label="Listening"))
+    assert view.activity.buddy.status == "Error"
