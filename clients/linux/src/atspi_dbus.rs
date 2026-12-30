@@ -449,6 +449,9 @@ impl DbusSource {
             return Err("stale_target".into());
         }
         let expected = format!("{prefix}{text}{suffix}");
+        // A portal and focus check can take several bus round trips. The
+        // application may have moved its caret or selected text meanwhile.
+        verify()?;
         if value.is_none() {
             // Drive cannot safely emulate replacing a selection with two edits.
             if caret < 0
@@ -459,7 +462,6 @@ impl DbusSource {
                 return Err("stale_target".into());
             }
         }
-        verify()?;
         check_stop()?;
         // A lost reply can follow a successful edit. Never suggest retrying it.
         let result = self
@@ -541,7 +543,10 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Field(std::sync::Arc<std::sync::Mutex<String>>);
+    struct Field(
+        std::sync::Arc<std::sync::Mutex<String>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
 
     struct Text(Field);
 
@@ -559,7 +564,7 @@ mod tests {
         }
 
         fn get_n_selections(&self) -> i32 {
-            i32::from(!self.0.0.lock().unwrap().is_empty())
+            i32::from(!self.0.1.load(std::sync::atomic::Ordering::Relaxed) && !self.0.0.lock().unwrap().is_empty())
         }
 
         fn get_selection(&self, _index: i32) -> (i32, i32) {
@@ -685,6 +690,14 @@ mod tests {
         assert!(src.type_text(&field, "unsupported", || Ok(())).is_err());
         assert!(widget.0.lock().unwrap().is_empty());
         assert_eq!(src.type_text(&field, "supported", || Ok(())), Ok(()));
+        // The app selects text without changing focus during the guard walk.
+        widget.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = src.type_text(&field, "supported", || {
+            widget.1.store(false, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(*widget.0.lock().unwrap(), "supported");
+        assert_eq!(result, Err("stale_target".into()));
         // A native selection must prevent a second write.
         assert!(src.type_text(&field, "supported", || Ok(())).is_err());
         assert_eq!(*widget.0.lock().unwrap(), "supported");

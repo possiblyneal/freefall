@@ -72,7 +72,9 @@ If a character is missing, Drive sends the entire printable string once
 through AT-SPI to the verified focused field. It checks the exact result
 locally. The clipboard, PRIMARY selection and keyboard layout stay untouched.
 
-Use a visible editable field with a caret and no selection. Password
+Release held keys and buttons first. Use a visible editable field with a
+caret and no selection. The field must contain fewer than 500 characters
+before insertion (Qt counts UTF-16 code units). Password
 fields, unsupported controls and changed focus block the edit. If Freefall
 cannot confirm delivery, check the field before asking it to type again.
 
