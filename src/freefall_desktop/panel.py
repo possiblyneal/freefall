@@ -20,6 +20,7 @@ from freefall import accounts, __version__
 from freefall.redact import redact
 from freefall.commands import MAX_TYPE_CHARS
 from freefall.server.session import insert_text
+from .visuals import Buddy, Layers
 from .config import MODES, KEYS, PROVIDERS
 from .settings import label, row, button, modes, display
 
@@ -42,7 +43,10 @@ class Activity(QWidget):
         self.pill = None
         self.layout_box = QVBoxLayout(self)
         self.status = label()
-        self.basic = row(self.status, StopButton(stop) if StopButton else button("Stop", stop, "process-stop"))
+        self.buddy = Buddy()
+        self.basic = row(
+            self.buddy, self.status, StopButton(stop) if StopButton else button("Stop", stop, "process-stop")
+        )
         self.layout_box.addWidget(self.basic)
 
     def cancel(self):
@@ -80,10 +84,15 @@ class Activity(QWidget):
         self.raise_()
         self.adjustSize()
 
-    def change(self, status, drive):
+    def change(self, status, drive, companion):
+        self.buddy.change(status)
+        self.buddy.setVisible(companion)
         self.status.setText(status)
         self.setVisible(
-            drive or self.pill is not None or status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error")
+            drive
+            or companion
+            or self.pill is not None
+            or status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error")
         )
         self.adjustSize()
 
@@ -99,6 +108,7 @@ class Panel(QWidget):
         self.setWindowTitle("Freefall")
         self.setAccessibleName("Freefall command box")
         self.p, self.runtime, self.settings, self.changed, self.retry = p, runtime, settings, changed, retry
+        self.layers = Layers(self)
         self.activity = Activity(self.stop, runtime.send)
         self.connected = False
         self.local_voice = False
@@ -214,7 +224,15 @@ class Panel(QWidget):
         self.resize(max(360, self.minimumSizeHint().width()), 510)
         runtime.event.connect(self.receive)
 
+    def update_activity(self):
+        if not self.connected or self.held or not self.p["companion"]:
+            self.layers.clear()
+        self.activity.change(
+            self.status.text(), self.connected and self.p.mode == "drive", self.connected and self.p["companion"]
+        )
+
     def refresh(self):
+        self.update_activity()
         p = self.p
         talk = display(p["talk_shortcut"]) if self.bound_talk is None else self.bound_talk
         self.hint.setText(f"Hold {talk} to talk from any app" if talk else "Talk shortcut unavailable")
@@ -369,6 +387,7 @@ class Panel(QWidget):
         self.runtime.send("cancel")
 
     def reset_task(self):
+        self.layers.clear()
         self.activity.cancel()
         if self.consent:
             self.consent.reject()
@@ -394,8 +413,10 @@ class Panel(QWidget):
             status = "Paused"
         self.last_status += 1
         sequence = self.last_status
+        if status in ("Error", "Paused", "Done", "Ready"):
+            self.layers.clear()
         self.status.setText(status)
-        self.activity.change(status, self.connected and self.p.mode == "drive")
+        self.update_activity()
         if status in ("Done", "Error"):
             QTimer.singleShot(
                 2000, lambda: self.state("Ready") if self.last_status == sequence and self.connected else None
@@ -538,7 +559,17 @@ class Panel(QWidget):
             self.refresh()
             self.message.setText(message or "")
             self.state("Working" if self.current else "Ready")
+        elif kind == "companion":
+            if (
+                self.connected
+                and not self.held
+                and self.p["companion"]
+                and self.p.mode == "drive"
+                and not self.activity.pill
+            ):
+                self.layers.target(event)
         elif kind == "confirm":
+            self.layers.clear()
             self.activity.confirm(event, self.p["countdown_s"])
         elif kind == "task.updated":
             self.task(data)

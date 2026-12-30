@@ -664,6 +664,10 @@ impl Capture for PortalCapture {
     fn user_press(&self) -> Option<u64> {
         self.guard.counters().ok().map(|a| if a[4] == 1 { a[2] } else { 0 })
     }
+    fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
+        self.session.active().ok()?;
+        self.guard.visual_context()
+    }
     fn frame_focus_identity(&self) -> Option<String> {
         self.guard.frame.borrow().as_ref().map(|e| e.focus.clone())
     }

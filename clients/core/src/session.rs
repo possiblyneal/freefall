@@ -609,6 +609,23 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// Local desktop IPC only. A Private crop is not proof of a window's
+    /// global position. Never project it onto the underlying monitor.
+    pub fn visual_frame(&self, seq: u32) -> Option<(Mapping, Vec<[f64; 4]>)> {
+        if self.stopped
+            || self.pending.is_some()
+            || self.binding().is_some()
+            || self.frames_held.is_some()
+            || self.b.capture.privacy_hold().is_some()
+        {
+            return None;
+        }
+        let (_, map) = self.frames.iter().find(|(s, _)| *s == seq)?;
+        let (_, original) = self.frame_focus.iter().find(|(s, _)| *s == seq)?;
+        let (focus, reserved) = self.b.capture.visual_context()?;
+        (original == &focus).then_some((*map, reserved))
+    }
+
     fn invalidate_mappings(&mut self) {
         self.frames.clear();
         self.frame_focus.clear();

@@ -460,6 +460,14 @@ impl Guard {
         Ok((fresh.focus, desktop))
     }
 
+    pub fn visual_context(&self) -> Option<(String, Vec<Rect>)> {
+        let (fresh, _) = self.checked_probe(None).ok()?;
+        if fresh.secure {
+            return None;
+        }
+        Some((fresh.focus.clone(), fresh.masks(true, false)))
+    }
+
     pub fn verify(&self) -> Result<String, &'static str> {
         self.verified(None).map(|(focus, _)| focus)
     }

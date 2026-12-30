@@ -192,6 +192,7 @@ class Settings(QWidget):
 
     def general(self):
         f = self.group("Behaviour")
+        self.toggle(f, "Show the Freefall companion", "companion")
         f.addRow("Input mode", modes(self.p, lambda v: self.set("mode", v)))
         speed = picker({0: "Careful", 1: "Normal", 2: "Fast"}, self.p["speed"], lambda _: None)
         speed.setEnabled(False)

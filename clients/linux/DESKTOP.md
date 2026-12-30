@@ -46,6 +46,20 @@ The tray also opens History and [Settings](SETTINGS.md). History is kept
 in memory for this run. Quit before removing the environment, application
 entry and icon. Turn off **Open Freefall at login** before uninstalling.
 
+## Companion
+
+The Drop in **Freefall Controls** shows the session status beside Stop.
+Turn it off under **Settings → General → Show the Freefall companion**.
+Drive keeps Stop available with the companion hidden. A separate
+click-through Drop marks a verified Drive target if there is room beside
+it. The Drop stays still for reduced motion and uses the Plasma palette.
+
+For on-screen markers install Debian’s matching Qt packages
+`python3-pyside6.qtquick`, `qml6-module-qtquick`,
+`qml6-module-qtqml-workerscript` and `qml6-module-org-kde-layershell`.
+Without the layer module, controls still show status. Freefall masks its
+own surfaces unless **Let the model see Freefall** is enabled.
+
 ## Session boundary
 
 Qt owns one local brain when automatic startup is on. It starts the

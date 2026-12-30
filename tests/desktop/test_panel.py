@@ -459,3 +459,23 @@ def test_missing_disclosure_id_cannot_authorize(panel):
     view.receive(dict(type="consent", message="Unknown"))
     assert not view.consent and sent == [dict(type="stop")]
     assert "disclosure" in view.message.text()
+
+
+def test_companion_tracks_session_and_hiding_keeps_stop(panel):
+    view, sent = panel
+    view.receive(dict(type="ready"))
+    buddy = view.activity.buddy
+    for status in ("Ready", "Listening", "Thinking", "Working", "Paused", "Error", "Done"):
+        view.receive(dict(type="computer.label.updated", label=status))
+        assert buddy.isVisible() and status in buddy.accessibleName()
+        assert buddy.focusPolicy() == Qt.NoFocus and buddy.testAttribute(Qt.WA_TransparentForMouseEvents)
+    view.p.set("companion", False)
+    view.refresh()
+    assert buddy.isHidden() and view.activity.basic.isVisible()
+    view.receive(dict(type="cancelled"))
+    assert not view.activity.isVisible()
+    view.p.set("companion", True)
+    view.refresh()
+    view.receive(dict(type="reconnecting"))
+    assert not buddy.isVisible()
+    assert not sent

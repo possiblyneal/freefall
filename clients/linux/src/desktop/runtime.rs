@@ -462,6 +462,20 @@ impl Runtime {
                 {
                     self.insert = Some(cmd.cmd_id.clone());
                 }
+                if !self.halted && self.stopping.load(Ordering::Acquire) == 0 && c.cfg.mode == Mode::Drive {
+                    for cmd in &batch.cmds {
+                        if cmd.mode.is_none_or(|mode| mode == Mode::Drive)
+                            && let Some((x, y)) = freefall_client_core::lines::parse(&cmd.line)
+                                .ok()
+                                .and_then(|line| line.point())
+                            && let Some((map, avoid)) = cmd.frame_seq.or(cmd.seq).and_then(|seq| c.visual_frame(seq))
+                            && let Ok(point) = map.to_global(x, y)
+                        {
+                            emit(json!({"type":"companion","region":map.region,"avoid":avoid,"point":point}));
+                            break;
+                        }
+                    }
+                }
                 // The panel's progress list needs verbs only. Never hand it
                 // typed values, shortcuts, app names or arbitrary input.
                 let steps: Vec<_> = batch

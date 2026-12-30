@@ -2235,3 +2235,18 @@ fn static_screen_gets_fresh_damage_on_a_new_desktop_connection() {
         backends = c.into_backends();
     }
 }
+
+#[test]
+fn visual_targets_require_the_original_focus_and_shared_frame() {
+    let (mut c, mut brain, h) = session(Mode::Guide, false);
+    *h.focus.borrow_mut() = Some("editor".into());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let (map, _) = c.visual_frame(1).unwrap();
+    assert_eq!(map.to_global(7, 5).unwrap(), (7.5, 5.5));
+    assert!(c.visual_frame(2).is_none());
+    *h.focus.borrow_mut() = Some("moved".into());
+    assert!(c.visual_frame(1).is_none());
+    assert!(h.posted.borrow().is_empty());
+}
