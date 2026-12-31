@@ -40,6 +40,7 @@ DEFAULTS = dict(
     remember=True,
     drive_step=False,
     private=False,
+    private_pixels=False,
     app="",
     auto=True,
     brain="ws://127.0.0.1:8765/v1/session",
@@ -63,6 +64,7 @@ DEFAULTS = dict(
     share="",
     speed=1,
     see_freefall=False,
+    see_drawings=False,
     companion=True,
 )
 
@@ -290,7 +292,11 @@ class Preferences(QObject):
         return dict(
             type="start",
             mode=self.mode,
+            see_drawings=self.mode == "guide" and not private and self["see_drawings"],
             private=private,
+            private_pixels=bool(
+                private and (self.mode in ("guide", "drive") or (self["private_pixels"] and self.mode == "background"))
+            ),
             microphone=self["microphone"] if self["microphone"] in self.devices else None,
             voice_local=self.voice_local,
             speak=False,
@@ -303,7 +309,13 @@ class Preferences(QObject):
         scope += " and app controls"
         if self["private"] and self.mode == "background":
             scope = f"Only {self['app']}’s accessible controls (one window, no screen pixels)"
+            if self["private_pixels"]:
+                scope = f"After KWin approval, pixels and controls of {self['app']}’s windows and dialogs"
+        elif self["private"] and self.mode in ("guide", "drive"):
+            scope = f"After KWin approval, pixels of {self['app']}’s windows and dialogs"
         summary = f"{scope}, including covered text, can be sent to the brain."
+        if self["private"] and self.mode in ("guide", "drive"):
+            summary += " Focus the app and press Ctrl+Shift+F12 to approve this session. Press Esc twice to stop."
         if not (self.remote and self.voice_local):
             summary += " Your voice is shared while you talk or use Live."
         summary += "\n\n"
@@ -319,7 +331,12 @@ class Preferences(QObject):
             summary += "\nMemory is on. Recent requests, results and stated preferences may reach the selected model. Change this in Settings > Memory."
         if not self["hide_password_managers"]:
             summary += "\nPassword manager windows are visible."
-        if self["see_freefall"]:
+        if self.mode == "guide":
+            if self["private"] or not self["see_drawings"]:
+                summary += "\nGuide drawings and Freefall windows stay hidden."
+            else:
+                summary += "\nGuide drawings can appear on the shared screen."
+        if self["see_freefall"] and not self["private"] and (self.mode != "guide" or self["see_drawings"]):
             summary += "\nFreefall windows are visible."
         if self.voice_local:
             summary += (

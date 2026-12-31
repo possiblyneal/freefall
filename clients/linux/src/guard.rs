@@ -3,12 +3,13 @@
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-use freefall_client_core::privacy::{ProcessProbe, is_password_manager};
+use freefall_client_core::privacy::{ProcessProbe, TargetBinding, is_password_manager};
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 use freefall_client_core::session::input_interrupted;
 use zbus::blocking::Connection;
 
 use crate::portal::{SOURCE_MONITOR, Stream};
+use crate::window::VisualGrant;
 use crate::{atspi_dbus::DbusSource, input::Op, monitor, proc};
 
 pub const UNKNOWN: &str = "Freefall can't check the focused field for a password. Click into the app to continue.";
@@ -27,6 +28,7 @@ struct Window {
     own: bool,
     launcher: bool,
     indicator: bool,
+    drawing: bool,
 }
 
 pub(crate) fn manager(name: &str) -> bool {
@@ -67,6 +69,20 @@ struct Desktop {
     cursor: (f64, f64),
     modifiers: u32,
     windows: Vec<Window>,
+}
+
+// Private text goes through the verified AT-SPI field. Permit navigation
+// and editing keys, but never a desktop modifier or a raw typing fallback.
+fn private_key(keysym: u32, editable: bool, modifiers: u32) -> bool {
+    if modifiers & 0x04000000 != 0 {
+        // Ctrl+Esc and similar combinations belong to the desktop.
+        return editable && matches!(keysym, 0x61 | 0x63 | 0x76 | 0x78 | 0x79 | 0x7a);
+    }
+    match keysym {
+        0xff09 | 0xff0d | 0xff1b | 0xff50..=0xff57 | 0xffe1..=0xffe4 => true,
+        0xff08 | 0xffff | 0x20..=0x7e => editable,
+        _ => false,
+    }
 }
 
 impl Desktop {
@@ -125,6 +141,7 @@ impl Desktop {
                 rect,
                 own,
                 launcher: pid == parent && class == "ai.freefall.app" && app == "ai.freefall.app",
+                drawing: pid == parent && ind == "2",
                 indicator: pid == parent && ind == "1",
                 vault: manager(class) || manager(app) || names.iter().any(|s| manager(s)),
             });
@@ -181,6 +198,43 @@ impl Desktop {
         Some(freefall_client_core::privacy::TargetBinding { pid, start_time })
     }
 
+    // The drawing layer itself belongs to our desktop parent. A new
+    // obstruction, even without a focus change, invalidates the old mark.
+    fn guide_context(&self, parent: u32, fields: &[Rect]) -> String {
+        let above: Vec<_> = self
+            .windows
+            .iter()
+            .rev()
+            .take_while(|w| w.id != self.front)
+            .filter(|w| w.pid != parent || w.indicator)
+            .map(|w| (&w.id, w.rect))
+            .collect();
+        format!(":{}:{above:?}:{fields:?}", self.activity)
+    }
+
+    fn check_private(&self, output: [i32; 4], grant: &VisualGrant, op: Option<&Op>) -> Result<(), &'static str> {
+        if self.foreground_process(output) != Some(grant.owner)
+            || !grant.windows.iter().any(|(id, rect)| {
+                self.front
+                    .strip_prefix(id)
+                    .is_some_and(|suffix| id.ends_with('}') && suffix.parse::<u64>().is_ok())
+                    && rect.map(f64::from) == self.client
+            })
+        {
+            return Err(OFF_TARGET);
+        }
+        let (x, y) = match op {
+            Some(Op::Motion { x, y }) => (*x, *y),
+            Some(Op::Button { .. } | Op::Scroll { .. }) => self.cursor,
+            _ => return Ok(()),
+        };
+        let [left, top, w, h] = self.client;
+        if self.hit != self.front || !(x >= left && x < left + w && y >= top && y < top + h) {
+            return Err(OFF_TARGET);
+        }
+        Ok(())
+    }
+
     fn check_action(&self, output: [i32; 4], baseline: [u64; 5], modifiers: u32) -> Result<(), &'static str> {
         if self.activity != baseline[0] || self.stop != baseline[1] || input_interrupted() {
             return Err(INTERRUPT);
@@ -219,6 +273,13 @@ pub struct Evidence {
     pub fields: Vec<Rect>,
     pub managers: Vec<Rect>,
     pub own: Vec<Rect>,
+    pub drawings: Vec<Rect>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Visibility {
+    pub controls: bool,
+    pub drawings: bool,
 }
 
 impl Evidence {
@@ -233,12 +294,15 @@ impl Evidence {
         self.same_target(frame) && frame.is_some_and(|f| f.scene == self.scene)
     }
 
-    pub fn masks(&self, hide_managers: bool, see: bool) -> Vec<Rect> {
+    pub fn masks(&self, hide_managers: bool, see: Visibility) -> Vec<Rect> {
         let mut masks = self.fields.clone();
         if hide_managers {
             masks.extend(&self.managers);
         }
-        if !see {
+        if !see.drawings {
+            masks.extend(&self.drawings);
+        }
+        if !see.controls {
             masks.extend(&self.own);
         }
         masks
@@ -279,6 +343,11 @@ pub struct Guard {
     bus: RefCell<DbusSource>,
     last: Cell<[u64; 5]>,
     pub frame: RefCell<Option<Evidence>>,
+    pub(crate) private: Option<TargetBinding>,
+    guide: bool,
+    pub(crate) grant: RefCell<Option<VisualGrant>>,
+    pub(crate) private_client: Cell<Option<Rect>>,
+    pub(crate) motion_origin: Cell<Option<(f64, f64)>>,
 }
 
 // Debian's kwin_wayland has CAP_SYS_NICE. The kernel denies even
@@ -324,6 +393,11 @@ impl Guard {
             parent: 0,
             last: Cell::default(),
             frame: RefCell::default(),
+            private: None,
+            guide: false,
+            grant: RefCell::default(),
+            private_client: Cell::default(),
+            motion_origin: Cell::default(),
         }
     }
 
@@ -376,6 +450,11 @@ impl Guard {
             bus: RefCell::new(DbusSource::without_enabling().map_err(|_| UNAVAILABLE)?),
             last: Cell::default(),
             frame: RefCell::default(),
+            private: None,
+            guide: false,
+            grant: RefCell::default(),
+            private_client: Cell::default(),
+            motion_origin: Cell::default(),
         };
         guard.last.set(
             guard
@@ -386,7 +465,22 @@ impl Guard {
         Ok(guard)
     }
 
-    fn read(
+    pub(crate) fn window_pixels(&self, epoch: u64, id: &str) -> Result<Vec<u8>, &'static str> {
+        self.conn
+            .call_method(
+                Some(self.owner.as_str()),
+                "/FreefallGuard",
+                Some("ai.freefall.Guard"),
+                "windowPixels",
+                &(epoch, id),
+            )
+            .map_err(|_| UNAVAILABLE)?
+            .body()
+            .deserialize()
+            .map_err(|_| UNAVAILABLE)
+    }
+
+    pub(crate) fn read(
         &self,
         method: &str,
         body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
@@ -421,6 +515,16 @@ impl Guard {
             .map(|n| n.parse().map_err(|_| UNAVAILABLE))
             .collect::<Result<_, _>>()?;
         Ok((generation.parse().map_err(|_| UNAVAILABLE)?, layout))
+    }
+
+    pub fn bind_private(&mut self, owner: TargetBinding, guide: bool) -> Result<(), &'static str> {
+        if self.display.len() != 4 {
+            return Err("Private Guide and Drive need one display.");
+        }
+        self.selected.set(Some(0));
+        self.private = Some(owner);
+        self.guide = guide;
+        Ok(())
     }
 
     pub fn bind(&self, stream: &mut Stream, output: &str) -> Result<(), &'static str> {
@@ -538,6 +642,7 @@ impl Guard {
                     .map(|w| w.rect)
                     .collect(),
                 managers,
+                drawings: Vec::new(),
                 own: desk
                     .windows
                     .iter()
@@ -595,7 +700,13 @@ impl Guard {
             secure: info.secure,
             fields: info.masks,
             managers,
-            own: desk.windows.iter().filter(|w| w.own).map(|w| w.rect).collect(),
+            drawings: desk.windows.iter().filter(|w| w.drawing).map(|w| w.rect).collect(),
+            own: desk
+                .windows
+                .iter()
+                .filter(|w| w.own && !w.drawing)
+                .map(|w| w.rect)
+                .collect(),
         })
     }
 
@@ -603,6 +714,13 @@ impl Guard {
     // generation and window bounds after the walk, immediately before use.
     fn checked_probe(&self, op: Option<&Op>) -> Result<(Evidence, Desktop), &'static str> {
         let before = self.desktop(None)?;
+        if self.private.is_some() {
+            before.check_private(
+                self.selected_rect()?,
+                self.grant.borrow().as_ref().ok_or(OFF_TARGET)?,
+                None,
+            )?;
+        }
         let mut evidence = self.inspect(&before, None)?;
         let after = self.desktop(op)?;
         if before.scene != after.scene
@@ -611,6 +729,24 @@ impl Guard {
             || before.windows != after.windows
         {
             return Err(UNKNOWN);
+        }
+        if let Some(owner) = self.private {
+            let grant = self.grant.borrow();
+            let pinned = grant.as_ref().ok_or(OFF_TARGET)?;
+            let fresh = VisualGrant::read(self, owner).ok_or(OFF_TARGET)?;
+            if fresh.windows != pinned.windows || evidence.app.is_none() || evidence.secure {
+                return Err(OFF_TARGET);
+            }
+            after.check_private(self.selected_rect()?, pinned, op)?;
+            // Include every window in the crop. A sibling move can shift
+            // frame coordinates even with an unchanged active client.
+            evidence.focus.push_str(&format!(":{:?}", pinned.windows));
+            if self.guide {
+                evidence
+                    .focus
+                    .push_str(&after.guide_context(self.parent, &evidence.fields));
+            }
+            self.private_client.set(Some(after.client));
         }
         evidence.presented = after.presented;
         Ok((evidence, after))
@@ -629,7 +765,9 @@ impl Guard {
 
     fn verified(&self, op: Option<&Op>) -> Result<(String, Desktop), &'static str> {
         let (fresh, desktop) = self.checked_probe(op)?;
-        if !fresh.same_target(self.frame.borrow().as_ref()) {
+        if !fresh.same_target(self.frame.borrow().as_ref())
+            || (self.private.is_some() && self.frame.borrow().as_ref().is_none_or(|f| f.field != fresh.field))
+        {
             return Err(OFF_TARGET);
         }
         Ok((fresh.focus, desktop))
@@ -689,7 +827,25 @@ impl Guard {
         if fresh.secure {
             return None;
         }
-        Some((fresh.focus.clone(), fresh.masks(true, false)))
+        let mut masks = fresh.masks(
+            true,
+            Visibility {
+                controls: false,
+                drawings: true,
+            },
+        );
+        if self.private.is_some() {
+            // snapshotV3 lists surfaces from back to front.
+            masks.extend(
+                desk.windows
+                    .iter()
+                    .rev()
+                    .take_while(|w| w.id != desk.front)
+                    .filter(|w| !w.drawing)
+                    .map(|w| w.rect),
+            );
+        }
+        Some((fresh.focus, masks))
     }
 
     pub fn verify(&self) -> Result<String, &'static str> {
@@ -721,6 +877,16 @@ impl Guard {
 
     pub fn before(&self, op: &Op, held: &freefall_client_core::plan::Held) -> Result<(), &'static str> {
         let (_, desk) = self.verified(Some(op))?;
+        if self.private.is_some()
+            && let Op::Key { keysym, press: true } = op
+            && !private_key(
+                *keysym,
+                self.frame.borrow().as_ref().is_some_and(|e| e.field.is_some()),
+                desk.modifiers,
+            )
+        {
+            return Err(OFF_TARGET);
+        }
         let modifiers = held
             .keys()
             .iter()
@@ -736,6 +902,7 @@ impl Guard {
             });
         desk.check(self.selected_rect()?, self.last.get(), op, modifiers)?;
         if let Op::Motion { x, y } = op {
+            self.motion_origin.set(Some(desk.cursor));
             self.pointer.set(Some((*x, *y)));
         }
         Ok(())
@@ -824,7 +991,7 @@ mod tests {
         assert!(!debian_kwin(
             status,
             848,
-            std::path::Path::new("/home/kwin_wayland_wrapper"),
+            std::path::Path::new("/opt/untrusted/kwin_wayland_wrapper"),
             1000,
             peer
         ));
@@ -914,13 +1081,109 @@ mod tests {
         let evidence = guard.inspect(&desk, None).unwrap();
         assert!(evidence.launcher && evidence.secure);
         assert!(evidence.editable.is_none() && evidence.app.is_none() && evidence.field.is_none());
-        assert_eq!(evidence.masks(false, true), [[0., 0., 40., 40.], [50., 20., 30., 15.]]);
+        assert_eq!(
+            evidence.masks(
+                false,
+                Visibility {
+                    controls: true,
+                    drawings: true
+                }
+            ),
+            [[0., 0., 40., 40.], [50., 20., 30., 15.]]
+        );
         assert_eq!(desk.check_action([0, 0, 100, 100], [3, 0, 0, 0, 0], 0), Err(OFF_TARGET));
         // Neither the app ID alone nor a terminal that started the CLI qualifies.
         let unrelated = Desktop::parse(&raw, 0).unwrap();
         assert!(guard.inspect(&unrelated, None).is_err());
         let terminal = Desktop::parse(&raw.map(|v| if v == id { "terminal".into() } else { v }), parent).unwrap();
         assert!(guard.inspect(&terminal, None).is_err());
+    }
+
+    #[test]
+    fn private_keys_require_the_field_and_exclude_desktop_modifiers() {
+        assert!(!private_key(crate::keysyms::keysym("esc").unwrap(), true, 0x04000000));
+        assert!(private_key(crate::keysyms::keysym("a").unwrap(), true, 0x04000000));
+        for key in ["a", "space", "del"] {
+            let sym = crate::keysyms::keysym(key).unwrap();
+            assert!(!private_key(sym, false, 0));
+            assert!(private_key(sym, true, 0));
+        }
+        for key in ["cmd", "super", "option", "alt", "rightwin", "mute", "f12"] {
+            assert!(!private_key(crate::keysyms::keysym(key).unwrap(), true, 0));
+        }
+        assert!(private_key(crate::keysyms::keysym("tab").unwrap(), false, 0));
+    }
+
+    #[test]
+    fn only_parent_osd_surfaces_are_drawing_layers() {
+        let pid = std::process::id();
+        let id = pid.to_string();
+        let mut raw = [
+            "10", "15", "40", "30", "7", "12", "0", "3", "0", "{a}5", "{a}5", "0", "12", "19", "{a}5", &id, "freefall",
+            "freefall", "8", "0", "44", "46", "2",
+        ]
+        .map(str::to_owned);
+        assert!(Desktop::parse(&raw, pid).unwrap().windows[0].drawing);
+        assert!(!Desktop::parse(&raw, 0).unwrap().windows[0].drawing);
+        for role in ["0", "1"] {
+            *raw.last_mut().unwrap() = role.into();
+            assert!(!Desktop::parse(&raw, pid).unwrap().windows[0].drawing);
+        }
+    }
+
+    #[test]
+    fn private_needs_live_owner_window_client_and_topmost_hit() {
+        let pid = std::process::id().to_string();
+        let raw = [
+            "10", "15", "40", "30", "7", "12", "0", "3", "0", "{a}5", "{a}5", "0", "12", "19", "{a}5", &pid, "editor",
+            "editor", "8", "0", "44", "46", "0",
+        ]
+        .map(str::to_owned);
+        let mut desk = Desktop::parse(&raw, 0).unwrap();
+        desk.windows[0].own = false;
+        let output = [0, 0, 100, 100];
+        let owner = desk.foreground_process(output).unwrap();
+        let mut grant = VisualGrant::fixture(owner, "{a}", [10, 15, 40, 30]);
+        let motion = Op::Motion { x: 20., y: 20. };
+        let click = Op::Button {
+            button: freefall_client_core::lines::Button::Left,
+            press: true,
+        };
+        assert!(desk.check_private(output, &grant, Some(&motion)).is_ok());
+        assert!(desk.check_private(output, &grant, Some(&click)).is_ok());
+        assert!(
+            desk.check_private(output, &grant, Some(&Op::Motion { x: 20., y: 14. }))
+                .is_err()
+        );
+        grant.owner.start_time += 1;
+        assert!(desk.check_private(output, &grant, None).is_err());
+        grant.owner = owner;
+        grant.windows[0].0 = "{b}".into();
+        assert!(desk.check_private(output, &grant, None).is_err());
+        grant.windows[0].0 = "{a}".into();
+        desk.client[0] += 1.;
+        assert!(desk.check_private(output, &grant, None).is_err());
+        desk.client[0] -= 1.;
+        let visible = desk.guide_context(0, &[]);
+        assert_ne!(visible, desk.guide_context(0, &[[20., 20., 10., 10.]]));
+        desk.activity += 1;
+        assert_ne!(visible, desk.guide_context(0, &[]));
+        desk.activity -= 1;
+        desk.hit = "overlay".into();
+        desk.windows.push(Window {
+            id: "overlay".into(),
+            pid: 9,
+            rect: [10., 15., 20., 20.],
+            own: false,
+            indicator: false,
+            drawing: false,
+            launcher: false,
+            vault: false,
+        });
+        assert_ne!(visible, desk.guide_context(0, &[]));
+        assert_eq!(visible, desk.guide_context(9, &[]));
+        assert!(desk.check_private(output, &grant, Some(&motion)).is_err());
+        assert!(desk.check_private(output, &grant, Some(&click)).is_err());
     }
 
     #[test]

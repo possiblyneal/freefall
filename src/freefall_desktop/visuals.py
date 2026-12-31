@@ -49,9 +49,9 @@ class Buddy(QWidget):
             drop(painter, self.palette(), self.status)
 
 
-def beside(screen, point, avoid, width, height):
-    for dx in (12, -12 - width):
-        for dy in (12, -12 - height):
+def beside(screen, point, avoid, width, height, gap=12):
+    for dx in (gap, -gap - width):
+        for dy in (gap, -gap - height):
             box = QRectF(round(point.x() + dx), round(point.y() + dy), width, height)
             if screen.contains(box) and not any(box.intersects(area) for area in avoid):
                 return box
@@ -106,13 +106,16 @@ class Layers(QObject):
             window.deleteLater()
         self.windows.clear()
 
-    def show(self, region, box, draw, duration):
-        if not box or not region.contains(box):
+    def dismiss(self, identity):
+        for window in self.windows.copy():
+            if window.property("drawingId") == identity:
+                self.windows.remove(window)
+                window.hide()
+                window.deleteLater()
+
+    def supported(self):
+        if QApplication.platformName() not in ("wayland", "offscreen"):
             return False
-        screens = [s for s in QApplication.screens() if QRectF(s.geometry()) == region]
-        if len(screens) != 1 or QApplication.platformName() not in ("wayland", "offscreen"):
-            return False
-        screen = screens[0]
         if self.component is None:
             try:
                 from PySide6.QtQml import QQmlComponent, QQmlEngine
@@ -122,7 +125,20 @@ class Layers(QObject):
             self.engine = QQmlEngine(self)
             self.component = QQmlComponent(self.engine, self)
             self.component.setData(_LAYER, QUrl())
-        if not self.component.isReady():
+        return self.component.isReady()
+
+    def show(self, region, box, draw, duration, *, private=False, identity=None):
+        if not box or not region.contains(box):
+            return False
+        screens = [
+            s
+            for s in QApplication.screens()
+            if (QRectF(s.geometry()).contains(region) if private else QRectF(s.geometry()) == region)
+        ]
+        if len(screens) != 1 or QApplication.platformName() not in ("wayland", "offscreen"):
+            return False
+        screen = screens[0]
+        if not self.supported():
             return False
         scale = screen.devicePixelRatio()
         size = box.size().toSize()
@@ -140,8 +156,8 @@ class Layers(QObject):
             return False
         window = self.component.createWithInitialProperties(
             dict(
-                offsetX=round(box.x() - region.x()),
-                offsetY=round(box.y() - region.y()),
+                offsetX=round(box.x() - screen.geometry().x()),
+                offsetY=round(box.y() - screen.geometry().y()),
                 picture=QUrl("data:image/png;base64," + bytes(buffer.data().toBase64()).decode()),
                 width=size.width(),
                 height=size.height(),
@@ -149,6 +165,8 @@ class Layers(QObject):
         )
         if window is None:
             return False
+        if identity:
+            window.setProperty("drawingId", identity)
         window.setScreen(screen)
         self.windows.append(window)
         window.show()
@@ -166,6 +184,9 @@ class Layers(QObject):
         return self.show(region, box, lambda p, palette: drop(p, palette, "Working"), 1200)
 
     def guide(self, event):
+        identity = event.get("id")
+        if identity:
+            self.dismiss(identity)
         if len(self.windows) >= 6 or "region" not in event:
             return False
         region = QRectF(*event["region"])
@@ -175,12 +196,38 @@ class Layers(QObject):
         shape = event["shape"]
         path = QPainterPath()
         label = None
-        if shape == "point":
+        text = event["label"]
+        metrics = QFontMetrics(QApplication.font())
+        flags = Qt.AlignCenter | Qt.TextWrapAnywhere
+        if shape in ("answer", "card", "label"):
+            # Keep full text in the scrollable panel even when only a
+            # short preview fits beside the requested point.
+            width = min(320, int(region.width()) - 24)
+            if width < 60:
+                return False
+            text = metrics.elidedText(" ".join(text.splitlines()), Qt.ElideRight, width * 3)
+            size = metrics.boundingRect(0, 0, width, 0, flags, text)
+            w, h = size.width() + 20, size.height() + 12
+            if shape == "answer":
+                for left in (region.right() - w - 8, region.left() + 8):
+                    for top in (region.top() + 8, region.bottom() - h - 8):
+                        candidate = QRectF(round(left), round(top), w, h)
+                        if region.contains(candidate) and not any(candidate.intersects(r) for r in avoid):
+                            label = candidate
+                            break
+                    if label:
+                        break
+            else:
+                if not region.contains(start) or any(r.contains(start) for r in avoid):
+                    return False
+                label = beside(region, start, avoid, w, h)
+            if not label:
+                return False
+        elif shape == "step":
+            radius = max(metrics.height(), metrics.horizontalAdvance(str(event["number"]))) / 2 + 6
+            path.addEllipse(start, radius, radius)
+        elif shape == "point":
             path.addEllipse(start, 9, 9)
-            if event["label"]:
-                metrics = QFontMetrics(QApplication.font())
-                text = metrics.elidedText(event["label"], Qt.ElideRight, 240)
-                label = beside(region, start, avoid, metrics.horizontalAdvance(text) + 20, metrics.height() + 10)
         elif shape == "highlight":
             path.addRoundedRect(QRectF(x, y, *args), 4, 4)
         elif shape == "circle":
@@ -199,9 +246,23 @@ class Layers(QObject):
         else:
             return False
 
-        bounds = path.boundingRect().adjusted(-4, -4, 4, 4)
+        if text and not label:
+            text = metrics.elidedText(text, Qt.ElideRight, 240)
+            anchor = tip if shape == "arrow" else start
+            label = beside(
+                region,
+                anchor,
+                avoid,
+                metrics.horizontalAdvance(text) + 20,
+                metrics.height() + 10,
+                radius + 6 if shape == "step" else 12,
+            )
+        bounds = QRectF() if path.isEmpty() else path.boundingRect().adjusted(-4, -4, 4, 4)
         if label:
             bounds = bounds.united(label)
+        private = event.get("private", False)
+        if not path.isEmpty() and (private or shape == "step") and not region.contains(path.boundingRect()):
+            return False
         box = QRectF(bounds.toAlignedRect()).intersected(region)
         if box.isEmpty() or any(box.intersects(r) for r in avoid):
             return False
@@ -212,10 +273,14 @@ class Layers(QObject):
             for color, width in ((palette.highlightedText(), 7), (palette.highlight(), 3)):
                 p.setPen(QPen(color, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
                 p.drawPath(path)
+            if shape == "step":
+                p.fillPath(path, palette.highlight())
+                p.setPen(QPen(palette.highlightedText(), 1))
+                p.drawText(path.boundingRect(), Qt.AlignCenter, str(event["number"]))
             if label:
                 p.setBrush(palette.highlight())
                 p.setPen(QPen(palette.highlightedText(), 1))
                 p.drawRoundedRect(label, 6, 6)
-                p.drawText(label, Qt.AlignCenter, text)
+                p.drawText(label.adjusted(6, 2, -6, -2), flags, text)
 
-        return self.show(region, box, draw, 8000)
+        return self.show(region, box, draw, 8000, private=private, identity=identity)

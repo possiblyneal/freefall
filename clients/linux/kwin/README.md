@@ -1,12 +1,14 @@
 # Freefall on KDE Wayland
 
-The KDE desktop client needs a matching KWin 6.3 plugin, AT-SPI, PipeWire
+The KDE desktop client needs a matching KWin plugin, AT-SPI, PipeWire
 and the KDE desktop portal. The plugin runs inside KWin. It is disabled by
 default. Installing it and enabling it in KWin are administrator and user
 choices. Freefall never loads it or changes accessibility settings.
 
+For a Debian package, follow the [desktop build guide](../DESKTOP.md#debian-package).
+The bridge supports the KWin 6.3 and 6.7 output and input APIs.
 Build against the exact installed KWin development headers. On Debian this
-uses kwin-dev, extra-cmake-modules, libxkbcommon-dev, Qt 6 development files
+uses kwin-dev, extra-cmake-modules, libxkbcommon-dev, libepoxy-dev, Qt 6 development files
 and CMake. Debian 13 omits a11ykeyboardmonitor.h from kwin-dev. Unpack
 the matching KWin source package under tmp/ with apt-get source kwin.
 The example assumes version 6.3.6.
@@ -49,9 +51,9 @@ bus. A process name alone cannot establish identity.
 
 ## Sharing and interruption
 
-For Guide and full-screen Background, choose one full monitor in the KDE picker.
+For full-screen Guide and Background, choose one full monitor in the KDE picker.
 If Plasma reuses a previous choice, see [Choosing a display](../DESKTOP.md#choosing-a-display).
-For Drive with several monitors, choose the display in Freefall before
+For full-screen Drive with several monitors, choose the display in Freefall before
 granting remote control. KDE grants desktop-wide control and provides
 one node per output. Freefall reads node metadata to identify the choice
 and connects video only for that display. Keep the focused target window
@@ -68,11 +70,11 @@ and reads presentation time from the shared monitor on every snapshot.
 Frame coordinates use the encoded image size. The client maps pixel centers
 through the capture region into global logical points, then subtracts the
 output origin for portal input. Changing a crop, visible Private regions or
-frame dimensions invalidates retained coordinates. Private Background uses
+frame dimensions invalidates retained coordinates. Private Background defaults to
 [accessible controls](../../README.md#background-controls) without screen
-pixels. Other Private requests stop before the picker
-because the KDE window stream lacks owner evidence. It never falls back
-to a monitor. Other compositors cannot supply the required KWin checks.
+pixels. Private Guide and Drive require the window grant below.
+No Private mode falls back to a monitor. Other compositors cannot
+supply the required KWin checks.
 
 ### Frame freshness and password fields
 
@@ -113,6 +115,23 @@ focus generation and activity counters over the local session bus. These
 stay local. The authorized client receives the keyboard layout and its
 key codes. The plugin never exports individual keystrokes.
 
+### Private window sharing
+
+Private window capture needs OpenGL compositing and a native Wayland
+app. Check the executable and PID in the KWin prompt. Focus that app and
+press **Ctrl+Shift+F12** within 30 seconds to approve. Escape declines.
+The shortcut also reaches the focused application. Press Escape twice
+within one second to revoke. Locking the desktop or disconnecting the
+client ends the grant.
+
+KWin renders each approved window separately for the requesting D-Bus
+connection. Freefall checks the process start time and matches each window
+to an accessible root by its unique size. Freefall masks password fields
+before encoding. Sharing pauses if windows have identical sizes, another
+Wayland connection owns a window of the same process, a window changes
+during capture, or field geometry cannot be verified. Close ambiguous
+windows or return to controls-only sharing.
+
 ### Stop and physical takeover
 
 The Qt launcher must start the client directly. Its nonactivating Stop
@@ -130,6 +149,25 @@ event type and coordinates, button, scroll or key code with the client's
 request. Unknown or unexpected input interrupts Drive. KDE can multiplex
 remote sessions on one device. An identical simultaneous event cannot
 be attributed to a particular remote session. Any extra event interrupts.
+
+### Private Guide and Drive
+
+Use a single display. Both modes check the same KWin connection for
+the approved window list, stacking order, active window ID, client
+geometry and process lifetime. Keep the selected app focused. Some
+apps report only window-relative control positions. Additional windows
+can make the focused field ambiguous and pause sharing.
+
+Guide uses the crop origin and scale for projection. Only the active
+client area can host ink. Masked fields and windows above the client
+reserve space. Opening the panel invalidates old coordinates.
+
+Private Drive requests keyboard and pointer devices without a portal
+screen source. It computes relative motion from KWin’s current cursor
+position and checks the actual surface again before pressing. A change
+of owner, window, field or geometry invalidates pending input. Text
+insertion requires the same editable AT-SPI object. Portal delivery
+and verification remain separate operations.
 
 ### Action approvals
 
@@ -160,8 +198,11 @@ first. Use only an isolated Plasma Wayland VM for the following checks.
 - **Consent** — cancel sharing, then start again and grant keyboard,
   pointer and monitor access. With Private Background, select a single
   visible editor. Check for a blank frame and accessible controls without
-  a screen picker or input grant. Other Private modes must stop before
-  the picker.
+  a screen picker or input grant. With Private Guide, decline KWin
+  approval, then approve a new session. Check marks before and after
+  moving or covering the editor. With Private Drive, grant devices
+  only. Switch fields before typing, cover the click destination and
+  revoke sharing. Verify no stale action reaches either app.
 - **Privacy** — use the default privacy settings and a mock manager with
   the app ID `org.keepassxc.KeePassXC`. Compare a synthetic editor with
   the captured JPEG. Check that the ordinary field stays visible

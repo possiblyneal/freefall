@@ -28,6 +28,8 @@ type Session = Client<WsTransport>;
 struct Settings {
     mode: Mode,
     private: Option<String>,
+    #[serde(default)]
+    private_pixels: bool,
     drive_output: Option<String>,
     microphone: Option<String>,
     live_provider: Option<String>,
@@ -40,6 +42,10 @@ struct Settings {
     voice_local: bool,
     #[serde(default)]
     see_freefall: bool,
+    #[serde(default)]
+    guide_layer: bool,
+    #[serde(default)]
+    see_drawings: bool,
     hide_password_managers: Option<bool>,
     confirm_risky: Option<bool>,
 }
@@ -48,6 +54,10 @@ struct Settings {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Command {
     Start(Settings),
+    Drawing {
+        event: String,
+        ids: Vec<String>,
+    },
     Consent {
         id: String,
         allow: bool,
@@ -213,7 +223,7 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let stdin = events.clone();
     std::thread::spawn(move || read_commands(stdin));
-    let settings = match rx.recv().map_err(|e| e.to_string())?.1 {
+    let mut settings = match rx.recv().map_err(|e| e.to_string())?.1 {
         Command::Start(s) => s,
         Command::Stop => return Ok(()),
         _ => return Err("Expected start".into()),
@@ -257,8 +267,17 @@ fn run(args: &[String]) -> Result<(), String> {
                 .unwrap_or_else(|| monitor::STOP_SHORTCUT_TRIGGER.into()),
             events,
         };
-        let mut real = crate::linux::build(cfg.mode, private, Some(shortcuts), settings.drive_output.as_deref())?;
-        real.backends.capture.set_see_freefall(settings.see_freefall);
+        let mut real = crate::linux::build(
+            cfg.mode,
+            private,
+            Some(shortcuts),
+            settings.drive_output.as_deref(),
+            settings.private_pixels,
+        )?;
+        let drawings =
+            cfg.mode == Mode::Guide && settings.private.is_none() && settings.guide_layer && settings.see_drawings;
+        let controls = settings.see_freefall && (cfg.mode != Mode::Guide || drawings);
+        settings.see_drawings = real.backends.capture.set_visibility(controls, drawings);
         if real.stops.shortcut.is_none() {
             shortcut_error(&real.stops.missing.join(". "));
             if cfg.mode == Mode::Drive {

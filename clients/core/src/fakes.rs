@@ -22,9 +22,11 @@ pub type PostedLog = Rc<RefCell<Vec<(Mode, PlannedEvent)>>>;
 type BufferedFrame = Rc<RefCell<Option<(Instant, Vec<u8>)>>>;
 
 pub struct FakeCapture {
+    pub revoked: Rc<std::cell::Cell<bool>>,
     pub display: DisplayInfo,
     pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
+    pub private_client: Rc<std::cell::Cell<Option<[f64; 4]>>>,
     pub editable: Rc<RefCell<Option<String>>>,
     pub secure: Rc<std::cell::Cell<bool>>,
     pub press: Rc<std::cell::Cell<u64>>,
@@ -54,6 +56,7 @@ pub struct FakeCapture {
 impl FakeCapture {
     pub fn new() -> Self {
         FakeCapture {
+            revoked: Rc::default(),
             display: DisplayInfo {
                 id: 1,
                 width_pt: 1280.0,
@@ -63,6 +66,7 @@ impl FakeCapture {
             },
             context: Rc::default(),
             focus: Rc::default(),
+            private_client: Rc::default(),
             editable: Rc::default(),
             secure: Rc::default(),
             press: Rc::default(),
@@ -88,6 +92,10 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn privacy_hold(&self) -> Option<&'static str> {
+        self.revoked.get().then_some("grant revoked")
+    }
+
     fn supports_context(&self) -> bool {
         self.context.borrow().is_some()
     }
@@ -102,6 +110,9 @@ impl Capture for FakeCapture {
         self.context.borrow().clone()
     }
 
+    fn private_visual_bounds(&self) -> Option<[f64; 4]> {
+        self.private_client.get()
+    }
     fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
         Some((self.frame_focus_identity()?, Vec::new()))
     }
@@ -176,6 +187,8 @@ impl Capture for FakeCapture {
 
 #[derive(Default)]
 pub struct FakeAccessibility {
+    pub revoke_on_read: Rc<std::cell::Cell<bool>>,
+    pub revoked: Rc<std::cell::Cell<bool>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub action_error: Rc<RefCell<Option<String>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
@@ -186,8 +199,15 @@ pub struct FakeAccessibility {
 }
 
 impl Accessibility for FakeAccessibility {
+    fn identity(&self, element: &AxElement) -> Option<String> {
+        element.id.clone()
+    }
+
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
+        if self.revoke_on_read.get() {
+            self.revoked.set(true);
+        }
         if let Some(e) = self.fail.borrow().clone() {
             return Err(e);
         }
@@ -285,8 +305,10 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub revoke_on_read: Rc<std::cell::Cell<bool>>,
     pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
+    pub private_client: Rc<std::cell::Cell<Option<[f64; 4]>>>,
     pub editable: Rc<RefCell<Option<String>>>,
     pub secure: Rc<std::cell::Cell<bool>>,
     pub press: Rc<std::cell::Cell<u64>>,
@@ -325,12 +347,17 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         });
         probe.alive.borrow_mut().insert(t.pid, t.start_time);
     }
-    let ax = FakeAccessibility::default();
+    let ax = FakeAccessibility {
+        revoked: capture.revoked.clone(),
+        ..Default::default()
+    };
     let input = FakeInput::default();
     capture.posted = Some(input.posted.clone());
     let handles = FakeHandles {
+        revoke_on_read: ax.revoke_on_read.clone(),
         context: capture.context.clone(),
         focus: capture.focus.clone(),
+        private_client: capture.private_client.clone(),
         editable: capture.editable.clone(),
         secure: capture.secure.clone(),
         press: capture.press.clone(),

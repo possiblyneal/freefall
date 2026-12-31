@@ -104,3 +104,79 @@ def test_drive_picker_uses_a_unique_connector_even_for_equal_sizes(app, monkeypa
     runtime.event.connect(failures.append)
     runtime.launch()
     assert len(starts) == 1 and "cancelled" in failures[0]["message"]
+
+
+def test_private_guide_anchors_crop_to_screen_and_stays_in_verified_window(app, monkeypatch):
+    from freefall_desktop import visuals
+
+    if not os.getenv("FREEFALL_TEST_LAYER"):
+        # Exercise Qt positioning without requiring the compositor layer plugin.
+        monkeypatch.setattr(
+            visuals,
+            "_LAYER",
+            b"""
+    import QtQuick
+    Window {
+        property int offsetX
+        property int offsetY
+        property url picture
+    }
+    """,
+        )
+    layers = Layers(app)
+    event = dict(shape="point", coords=[210, 180], label="", region=[140, 100, 300, 200], avoid=[], private=True)
+    assert layers.guide(event)
+    (mark,) = layers.windows
+    assert mark.property("offsetX") == 197
+    assert mark.property("offsetY") == 167
+    assert not layers.guide(dict(event, shape="arrow", coords=[210, 180, 450, 180]))
+    # The neighboring window begins at x=300. Even the halo must stay clear.
+    for scale in (1.25, 1.5):
+        neighbor = dict(event, avoid=[[300, 100, 140, 200]])
+        assert layers.guide(dict(neighbor, coords=[287 - 0.5 / scale, 180]))
+        assert not layers.guide(dict(neighbor, coords=[287 + 0.5 / scale, 180]))
+        assert not layers.guide(dict(neighbor, coords=[300 + 0.5 / scale, 180]))
+    assert not layers.guide(dict(event, private=False))
+    layers.clear()
+
+
+def test_extended_marks_are_individually_dismissible_without_accepting_input(app):
+    if not os.getenv("FREEFALL_TEST_LAYER"):
+        pytest.skip("requires the Debian LayerShellQt QML module")
+    layers = Layers(app)
+    screen = app.primaryScreen().geometry()
+    assert layers.supported()
+    for shape in ["step", "card", "answer", "label"]:
+        mark = dict(
+            region=screen.getRect(), coords=[110, 110], shape=shape, number=2, label="Next step", id=shape, avoid=[]
+        )
+        assert not layers.guide(dict(mark, avoid=[screen.getRect()]))
+        assert layers.guide(mark)
+        assert layers.windows[-1].flags() & Qt.WindowTransparentForInput
+    badge, card, answer, tag = layers.windows
+    assert badge.width() > 60
+    assert badge.property("offsetX") <= 110 <= badge.property("offsetX") + badge.width()
+    layers.dismiss("card")
+    assert not card.isVisible() and layers.windows == [badge, answer, tag]
+    assert layers.guide(mark)
+    assert not tag.isVisible() and len(layers.windows) == 3
+    layers.clear()
+    assert not layers.windows
+
+
+def test_missing_layer_keeps_guide_on_basic_directions(app, monkeypatch):
+    from freefall_desktop import visuals
+    from freefall_desktop.runtime import Runtime
+
+    class Prefs(dict):
+        def start(self):
+            return dict(mode="guide", private=None)
+
+    monkeypatch.setattr(visuals, "_LAYER", b"import MissingFreefallLayer 1.0\nWindow {}")
+    layers = Layers(app)
+    runtime = Runtime(app, Prefs(auto=False, brain="ws://127.0.0.1:8765/v1/session"))
+    runtime.guide_supported = layers.supported
+    starts = []
+    runtime.run_client = lambda: starts.append(runtime.start.copy())
+    runtime.launch()
+    assert not starts[0]["guide_layer"] and not layers.windows

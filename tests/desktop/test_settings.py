@@ -800,12 +800,38 @@ def test_private_background_window_instructions(prefs):
                 text = " ".join(w.text() for w in labels)
                 assert "App to share" in text
                 assert "Background" in text and "one visible window" in text and "no screen pixels" in text
-                assert "portal cannot" in text and "Guide" in text
+                assert "KWin" in text and "Guide" in text and "Ctrl+Shift+F12" in text
                 for field in labels:
                     if field.wordWrap():
                         assert field.height() >= field.heightForWidth(field.width()), field.text()
     finally:
         settings.close()
+
+
+def test_private_foreground_modes_use_new_kwin_approval(prefs):
+    prefs.set("provider", "openai")
+    prefs.set("private", True)
+    prefs.set("app", "Editor")
+    prefs.set("drive_consent", True)
+    for mode in ("guide", "drive"):
+        prefs.set("mode", mode)
+        assert prefs.start()["private_pixels"]
+        summary = prefs.consent_summary()
+        assert all(word in summary for word in ("KWin", "Editor", "dialogs", "Ctrl+Shift+F12"))
+    prefs.set("mode", "background")
+    assert not prefs.start()["private_pixels"]
+
+
+def test_private_window_pixels_require_explicit_choice(prefs):
+    prefs.set("provider", "openai")
+    prefs.set("private", True)
+    prefs.set("app", "Editor")
+    assert not prefs.start()["private_pixels"]
+    prefs.set("private_pixels", True)
+    assert prefs.start()["private_pixels"]
+    assert "KWin" in prefs.consent_summary() and "dialogs" in prefs.consent_summary()
+    prefs.set("private", False)
+    assert not prefs.start()["private_pixels"]
 
 
 def test_manual_remote_brain_is_distinct_from_provider(monkeypatch, prefs):
@@ -841,3 +867,14 @@ def test_manual_remote_brain_is_distinct_from_provider(monkeypatch, prefs):
 def test_invalid_remote_brain(host):
     with pytest.raises(ValueError):
         endpoint(f"wss://{host}/v1/session", False)
+
+
+def test_drawing_visibility_is_opt_in_and_never_enables_private_sharing(prefs):
+    prefs.set("mode", "guide")
+    assert not prefs.start()["see_drawings"]
+    prefs.set("see_drawings", True)
+    assert prefs.start()["see_drawings"] and not prefs.start()["see_freefall"]
+    prefs.set("private", True)
+    prefs.set("app", "kate")
+    assert not prefs.start()["see_drawings"]
+    assert "drawings" in prefs.consent_summary()

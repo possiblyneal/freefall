@@ -4,6 +4,31 @@ The Plasma session requires the matching [KWin safety plugin](kwin/README.md)
 and [PipeWire client](VOICE.md). The guard accepts only the system
 executable at `/usr/bin/freefall-linux` when built with prefix `/usr`.
 
+## Debian package
+
+Run `clients/linux/packaging/build-deb.sh VERSION` from the repository root
+in a clean amd64 Debian environment matching the target desktop. Choose a new
+Debian package version for each rebuild. The result in `dist/` includes
+the launcher, Python environment, client, guard and Stop rule.
+
+- Install the [guard build dependencies](kwin/README.md) and the PipeWire
+  and Rust tools in the [client guide](../README.md). On Debian 13, set
+  `KWIN_SOURCE_DIR` to the matching extracted source directory.
+- Use matching versions of `kwin-dev`, `libkwin6` and `kwin-wayland`.
+  Install `dbus-daemon` for the private masking tests.
+- Install `curl`, `qt6-svg-plugins`, `python3-pyside6.qtwidgets` and
+  `python3-pyside6.qtnetwork`. The package uses Debian Qt and bundles
+  the pinned AppImage Python for local transcription.
+
+Staging runs the AT-SPI privacy tests, including the Chromium focus case.
+The package requires the exact KWin library and compositor versions.
+APT may hold an upgrade or propose removing Freefall until a matching
+build is available. Rebuild for the new KWin version and upgrade together.
+Log out and back in to load the new guard. The package leaves user
+permissions and the Orca launcher unchanged.
+
+## Manual installation
+
 1. Package maintainers can stage the plugin, rule and client together. Follow the KWin
    build instructions with the system prefix. From the repository root
    run `DESTDIR="$PWD/tmp/stage" clients/linux/packaging/install-desktop.sh --stage-system`
@@ -32,6 +57,15 @@ requires one visible window and matching client bounds. Sharing stays
 paused when Freefall cannot verify the compositor or locate password
 fields safely.
 
+If Orca IDE exposes an empty accessibility tree, add
+`--force-renderer-accessibility` to its per-user KDE launcher and restart
+Orca. Keep the same desktop file name as the system launcher so KDE
+uses the override across package updates.
+Some Chromium apps omit the active flag on their window. In that case
+Freefall requires one visible frame matching the window with keyboard
+focus in KWin and one visible focused control. Ambiguous focus or missing
+field bounds keep sharing paused.
+
 Use the Rust and PipeWire build dependencies in the
 [client guide](../README.md), Python with venv, `python3-gi`,
 `libsecret-tools`, a Secret Service provider, `pulseaudio-utils` for
@@ -50,16 +84,38 @@ entry and icon. Turn off **Open Freefall at login** before uninstalling.
 
 ## Choosing a display
 
-For Private Background, choose the app under **App to share** and keep
-exactly one accessible window visible.
-This skips the Plasma screen picker.
+For Private Background, choose the app under **App to share**. By default,
+keep one accessible window visible. Only its controls and text are shared.
+
+To include the app’s windows and dialogs, turn on **Share window pixels in
+Background** under Privacy. Covered content can appear. Each session needs
+a fresh [KWin approval](kwin/README.md#private-window-sharing). Neither
+option uses a monitor stream. Freefall refuses coordinate clicks and
+scrolls where app windows overlap. Both ends of a slider drag must
+lie in an unobstructed part of the same app window. Opening web links
+requires a single verified window even when pixels are shared.
+
+For **Private Guide or Drive**, choose one native Wayland app with
+accessibility enabled. Use one display. Check the app and process in
+[KWin’s prompt](kwin/README.md#private-window-sharing), focus that app
+and press **Ctrl+Shift+F12** for this session. Sharing includes the app’s
+covered content and dialogs. Reconnect to request a new grant. Press
+Escape twice to stop.
+
+Guide can mark only the active verified app window. The panel hides
+when you submit a request so the app can regain focus. Reopen it to
+read the answer. Drive also requires your permission, a bound Stop
+shortcut and visible Controls. Approve keyboard and pointer access
+only. If asked to share a display, cancel. Keep the app in front and
+the target unobstructed. If sharing pauses, check focus and close
+ambiguous dialogs.
 
 For Chromium, Freefall reports ordinary keyboard focus only when the
 top-level window is active. Password fields still get the same protection
 when the window loses focus. This follows the
 [COSMIC fork’s focus fix](https://github.com/karma-git/freefall/commit/fa14999eedc4214c95734b85f2eb9402c126a823).
 
-For Dry-run, Guide or full-screen Background, select an existing monitor in
+For full-screen Dry-run, Guide or Background, select an existing monitor in
 the Plasma picker. **New virtual screen** creates a separate display that
 Freefall cannot use. If Plasma restores a virtual screen, Freefall drops
 that saved choice and opens the picker once more.
@@ -68,7 +124,7 @@ Plasma may reuse a saved monitor without showing the picker. To choose
 again, quit Freefall, remove only the saved screen choice at
 `~/.freefall/portal-restore/screencast-monitor.token` and reconnect.
 
-For Drive on multiple monitors, select a connector in Freefall before
+For full-screen Drive on multiple monitors, select a connector in Freefall before
 approving KDE’s desktop-wide remote control request. Freefall uses one
 video stream and requires the focused window to fit within that display
 for input. Reconnect to switch displays in Drive. After a layout change,
@@ -76,7 +132,12 @@ reconnect in any mode to verify the new geometry.
 
 ## Typing in Drive
 
-Shortcuts and text available on the active layout use portal key events.
+Private Drive sends plain text through AT-SPI to the verified focused
+field, including text available on the keyboard. It limits key events
+to navigation and editing, blocks desktop modifiers such as Alt and
+Super, and cannot launch another app.
+
+In full-screen Drive, shortcuts and text available on the active layout use portal key events.
 If a character is missing, Drive sends the entire printable string once
 through AT-SPI to the verified focused field. It checks the exact result
 locally. The clipboard, PRIMARY selection and keyboard layout stay untouched.
@@ -103,16 +164,29 @@ own surfaces unless **Let the model see Freefall** is enabled.
 
 ## Guide
 
-Guide never sends input. The panel shows the answer and a plain text
-direction. On a verified shared display, the client can also show a
-labeled pointer, arrow, highlight or circle. It keeps the original v1
-command set and does not request the extended drawing protocol. The
-companion preference controls the Drop independently of Guide.
+Guide never sends input. On a verified display, Guide can show numbered
+steps, labels, notes and a written answer alongside pointers, arrows,
+highlights and circles. Open the panel to read a long answer in full.
+Choose **Dismiss** in Freefall Controls to remove one direction and its
+mark. Press Escape once to clear them all. Press Escape twice within one
+second to stop the session.
 
-Marks expire together after eight seconds without new ink. Stop,
-a sharing pause, loss of the source or disconnect clears them. An
-unverified frame gets no placement. If a mark would cover Stop or
-the layer module is unavailable, follow the direction in the panel.
+Marks expire together after eight seconds without new ink. Opening the
+panel or losing the source frame removes placements while preserving
+the written directions. Stop, a sharing pause or disconnect clears both.
+If a mark would cover Stop, follow the direction in the panel.
+Without LayerShellQt the brain gets the original Guide command set.
+
+Under **Settings → Privacy**, enable **Show Guide drawings to the model
+on shared screens** to let the model see its marks. The KWin plugin
+identifies Freefall's on-screen display layers separately from its
+controls. With the setting off, Guide hides Freefall windows too,
+because the panel repeats the drawing text. Private always captures
+only approved app windows. The drawing setting never expands that grant.
+
+The automated checks use offscreen Qt, synthetic frames and a scripted
+brain. They do not exercise live Plasma layer placement, physical Escape
+or compositor capture of the marks.
 
 The design adapts upstream Freefall ideas for
 [vector marks](https://github.com/walidboulanouar/freefall/pull/3022),

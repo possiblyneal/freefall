@@ -1,8 +1,11 @@
-// KWin 6.3 safety bridge. Never accepts input requests, reads typed
+// KWin safety bridge. Never accepts input requests, reads typed
 // characters, exports keystrokes, or changes the compositor's event flow.
 #include "echo.h"
 #include <plugin.h>
 #include <core/output.h>
+#if __has_include(<core/backendoutput.h>)
+#include <core/backendoutput.h>
+#endif
 #include <core/renderloop.h>
 #include <effect/effecthandler.h>
 #include <pointer_input.h>
@@ -20,7 +23,11 @@
 #include <QDBusMessage>
 #include <QFileInfo>
 
+#include "privatecapture.h"
 using namespace KWin;
+#if __has_include(<core/backendoutput.h>)
+using Output = KWin::LogicalOutput;
+#endif
 
 class Guard final : public Plugin, public InputEventSpy, protected QDBusContext {
     Q_OBJECT
@@ -30,6 +37,19 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
     quint64 generation = 0;
     quint64 scene = 0;
     quint64 layoutGeneration = 0;
+    static auto* backend(Output* output)
+    {
+#if __has_include(<core/backendoutput.h>)
+        return output && !output->isPlaceholder() ? output->backendOutput() : nullptr;
+#else
+        return output;
+#endif
+    }
+    static bool enabled(Output* output)
+    {
+        auto* device = backend(output);
+        return device && device->isEnabled();
+    }
     void layoutChanged() { ++layoutGeneration; }
     void trackOutput(Output* output)
     {
@@ -42,6 +62,10 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
     void observe(Window* w)
     {
         changed();
+        connect(w, &Window::damaged, this, [this, w] {
+            if (sharing && shared(w))
+                ++privateDamage;
+        });
         connect(w, &Window::clientGeometryChanged, this, &Guard::changed);
         connect(w, &Window::frameGeometryChanged, this, &Guard::changed);
         connect(w, &Window::windowClassChanged, this, &Guard::changed);
@@ -66,7 +90,7 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
         // and reject even partial overlap above it in the stacking order.
         const auto area = w->clientGeometry();
         auto* output = workspace()->activeOutput();
-        if (!output || !output->isEnabled() || area.isEmpty() || !QRectF(output->geometry()).contains(area)
+        if (!enabled(output) || area.isEmpty() || !QRectF(output->geometry()).contains(area)
             || input()->findToplevel(area.center()) != w)
             return false;
         const auto stack = workspace()->stackingOrder();
@@ -90,6 +114,28 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
             && QFileInfo(QString("/proc/%1/exe").arg(pid.value())).symLinkTarget() == FREEFALL_CLIENT;
     }
 
+    quint64 privateDamage = 0;
+    QPointer<ClientConnection> sharing;
+    QDBusServiceWatcher watcher;
+    QTimer expiry;
+    QString recipient;
+    bool allowed = false;
+    bool shared(Window *w) const
+    {
+        return !w->isDeleted() && w->isShown() && w->isOnCurrentDesktop() && w->isOnCurrentActivity()
+            && w->surface() && w->surface()->client() == sharing;
+    }
+    void revoke()
+    {
+        if (!recipient.isEmpty() && !allowed && effects)
+            effects->hideOnScreenMessage();
+        watcher.setWatchedServices({});
+        expiry.stop();
+        recipient.clear();
+        sharing.clear();
+        allowed = false;
+    }
+
     ExpectedInput expected;
     QString controller;
     void observeInput(InputDevice* device, uint kind, double a, double b)
@@ -102,6 +148,13 @@ class Guard final : public Plugin, public InputEventSpy, protected QDBusContext 
 public:
     Guard()
     {
+        watcher.setConnection(QDBusConnection::sessionBus());
+        watcher.setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
+        connect(&watcher, &QDBusServiceWatcher::serviceUnregistered, this, &Guard::revoke);
+        expiry.setSingleShot(true);
+        connect(&expiry, &QTimer::timeout, this, &Guard::revoke);
+        if (waylandServer())
+            connect(waylandServer(), &WaylandServer::lockStateChanged, this, &Guard::revoke);
         connect(workspace(), &Workspace::windowActivated, this, [this] { ++generation; });
         connect(workspace(), &Workspace::outputAdded, this, &Guard::trackOutput);
         connect(workspace(), &Workspace::outputRemoved, this, &Guard::layoutChanged);
@@ -148,10 +201,17 @@ public:
     {
         observeInput(e->device, 3, e->orientation == Qt::Horizontal, e->delta);
     }
+#if __has_include(<core/backendoutput.h>)
+    void touchDown(TouchDownEvent*) override { ++activity; }
+    void touchMotion(TouchMotionEvent*) override { ++activity; }
+    void tabletToolAxisEvent(TabletToolAxisEvent*) override { ++activity; }
+    void tabletToolTipEvent(TabletToolTipEvent*) override { ++activity; }
+#else
     void touchDown(qint32, const QPointF&, std::chrono::microseconds) override { ++activity; }
     void touchMotion(qint32, const QPointF&, std::chrono::microseconds) override { ++activity; }
     void tabletToolAxisEvent(TabletEvent*) override { ++activity; }
     void tabletToolTipEvent(TabletEvent*) override { ++activity; }
+#endif
     void keyboardKey(KeyboardKeyEvent* e) override
     {
         pressed = released = 0;
@@ -159,11 +219,23 @@ public:
         observeInput(e->device, 4, e->nativeScanCode, e->state == KeyboardKeyState::Pressed);
         if (activity == last)
             return;
+        if (sharing && !allowed && genuine(e->device) && e->state == KeyboardKeyState::Pressed) {
+            auto *front = workspace()->activeWindow();
+            if (e->key == Qt::Key_F12 && e->modifiers == (Qt::ControlModifier | Qt::ShiftModifier)
+                && front && shared(front) && !waylandServer()->isScreenLocked()) {
+                allowed = true;
+                expiry.stop();
+                effects->hideOnScreenMessage();
+            } else if (e->key == Qt::Key_Escape) {
+                revoke();
+            }
+        }
         if (e->key != Qt::Key_Escape || e->state != KeyboardKeyState::Pressed)
             return;
         ++escapeCount;
         if (armed && e->timestamp >= escape && e->timestamp - escape <= std::chrono::seconds(1)) {
             ++stop;
+            revoke();
             armed = false;
         } else {
             escape = e->timestamp;
@@ -172,6 +244,67 @@ public:
     }
 
 public Q_SLOTS:
+    Q_SCRIPTABLE QStringList requestWindows(uint pid)
+    {
+        if (!authorized() || !pid || !effects || !recipient.isEmpty())
+            return {};
+        for (auto *w : workspace()->stackingOrder()) {
+            if (!w->isShown() || !w->surface() || w->surface()->client()->processId() != int(pid))
+                continue;
+            const auto name = QFileInfo(QString("/proc/%1/exe").arg(pid)).symLinkTarget();
+            if (name.isEmpty() || !effects->isOpenGLCompositing())
+                return {};
+            sharing = w->surface()->client();
+            connect(sharing, &QObject::destroyed, this, [this] {
+                if (!sharing)
+                    revoke();
+            });
+            recipient = message().service();
+            watcher.setWatchedServices({recipient});
+            allowed = false;
+            expiry.start(30000);
+            effects->showOnScreenMessage(
+                QStringLiteral("Share %1 (PID %2) windows and dialogs with Freefall, including covered content?\n"
+                               "Focus the app and press Ctrl+Shift+F12 to allow this session or Escape to cancel.")
+                    .arg(name.toHtmlEscaped()).arg(pid));
+            return {QStringLiteral("pending")};
+        }
+        return {};
+    }
+
+    Q_SCRIPTABLE QStringList sharedWindows()
+    {
+        if (!authorized() || !sharing || recipient != message().service())
+            return {};
+        if (!allowed)
+            return {QStringLiteral("pending")};
+        QStringList result{QString::number(scene + privateDamage)};
+        for (auto *w : workspace()->stackingOrder()) {
+            if (!w->surface() || w->surface()->client()->processId() != sharing->processId())
+                continue;
+            if (!shared(w))
+                return {};
+            const QRect r = w->clientGeometry().toRect();
+            if (r.isEmpty() || QRectF(r) != w->clientGeometry())
+                return {};
+            result << w->internalId().toString() << QString::number(r.x()) << QString::number(r.y())
+                   << QString::number(r.width()) << QString::number(r.height())
+                   << w->resourceClass() << w->desktopFileName();
+        }
+        return result;
+    }
+
+    Q_SCRIPTABLE QByteArray windowPixels(qulonglong epoch, const QString &id)
+    {
+        if (!authorized() || !sharing || !allowed || recipient != message().service() || epoch != scene + privateDamage)
+            return {};
+        for (auto *w : workspace()->stackingOrder()) {
+            if (shared(w) && w->internalId().toString() == id)
+                return Freefall::readWindow(w);
+        }
+        return {};
+    }
+
     Q_SCRIPTABLE QStringList expect(uint kind, double a, double b, qulonglong baseline)
     {
         if (!authorized() || baseline != activity
@@ -241,7 +374,7 @@ public Q_SLOTS:
             return {};
         QStringList names;
         for (auto* output : workspace()->outputs()) {
-            if (output->isEnabled())
+            if (enabled(output))
                 names << output->name();
         }
         return names;
@@ -253,13 +386,20 @@ public Q_SLOTS:
             return {};
         QStringList boxes { QString::number(layoutGeneration) };
         for (auto* output : workspace()->outputs()) {
-            if (!output->isEnabled())
+            if (!enabled(output))
                 continue;
             auto r = output->geometry();
             boxes << QString::number(r.x()) << QString::number(r.y()) << QString::number(r.width())
                   << QString::number(r.height());
         }
         return boxes;
+    }
+
+    // The desktop uses the on-screen-display layer only for its
+    // click-through marks. Older guards cannot separate them from controls.
+    Q_SCRIPTABLE QStringList drawingLayers()
+    {
+        return authorized() ? QStringList{QStringLiteral("osd")} : QStringList{};
     }
 
     Q_SCRIPTABLE QStringList snapshotV3(double x, double y, uint kind, uint selected, quint64 layout)
@@ -281,15 +421,16 @@ public Q_SLOTS:
             return {};
         Output* output = nullptr;
         for (auto* candidate : workspace()->outputs()) {
-            if (candidate->isEnabled() && selected-- == 0) {
+            if (enabled(candidate) && selected-- == 0) {
                 output = candidate;
                 break;
             }
         }
-        if (!output || !output->isEnabled() || !output->renderLoop())
+        auto* device = backend(output);
+        if (!device || !device->isEnabled() || !device->renderLoop())
             return {};
         // KWin's OutputScreenCastSource uses this clock for SPA_META_Header.
-        const auto presented = output->renderLoop()->lastPresentationTimestamp().count();
+        const auto presented = device->renderLoop()->lastPresentationTimestamp().count();
         const auto client = front->clientGeometry().toRect();
         QStringList result { QString::number(client.x()), QString::number(client.y()),
             QString::number(client.width()), QString::number(client.height()), QString::number(scene), QString::number(presented),
@@ -307,7 +448,7 @@ public Q_SLOTS:
             result << w->internalId().toString() + QString::number(generation) << QString::number(w->pid())
                    << w->resourceClass() << w->desktopFileName() << QString::number(box.x())
                    << QString::number(box.y()) << QString::number(box.width()) << QString::number(box.height())
-                   << QString::number(indicator);
+                   << QString::number(indicator ? 1 : (w->isOnScreenDisplay() ? 2 : 0));
         }
         return result;
     }

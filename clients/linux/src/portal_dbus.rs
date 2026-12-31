@@ -23,7 +23,7 @@ use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::desktop::{Shortcut, Shortcuts};
-use crate::guard::{Evidence, Guard, UNKNOWN};
+use crate::guard::{Evidence, Guard, UNKNOWN, Visibility};
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
@@ -159,11 +159,38 @@ impl Portal {
         Self::session_handle(&r)
     }
 
-    /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). `private` is the `--private` name in Private mode (a window
-    /// source), None for full screen. Only screen-only grants may reuse
-    /// a saved token (public #2608, `restore`).
-    pub fn start(self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+    /// Private Drive asks for devices alone. Full-screen Drive requests
+    /// a screencast and devices together. Only screen-only grants may
+    /// reuse a saved token (public #2608, `restore`).
+    pub fn start(mut self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+        if remote && private.is_some() {
+            // KWin alone provides Private pixels. Never request a portal source.
+            self.require_remote_desktop()?;
+            self.picker_until = Some(Instant::now() + portal::PICKER_TIMEOUT);
+            let session = PortalSession {
+                conn: self.conn.clone(),
+                handle: self.create_session(RD)?,
+                stream: Stream::default(),
+                #[cfg(feature = "pipewire")]
+                others: vec![],
+                fd: None,
+            };
+            let handle = ObjectPath::from(&session.handle);
+            self.select_devices(&handle)?;
+            let token = self.token();
+            let options = Options::from([("handle_token", Value::from(token.as_str()))]);
+            let result = self.request(RD, "Start", &token, &(&handle, "", options))?;
+            if result.get("devices").and_then(|v| u32::try_from(v).ok())
+                != Some(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER)
+                || result
+                    .get("streams")
+                    .is_some_and(|v| !matches!(&**v, Value::Array(a) if a.is_empty()))
+            {
+                return Err("Private Drive needs keyboard and pointer access only.".into());
+            }
+            session.active()?;
+            return Ok(session);
+        }
         let key = restore::Key::new(remote, private);
         // Drive always goes through a new compositor consent dialog.
         let store = if remote { None } else { restore::store_for(&key) };
@@ -233,6 +260,16 @@ impl Portal {
         ))
     }
 
+    fn select_devices(&mut self, handle: &ObjectPath<'_>) -> Result<(), String> {
+        let token = self.token();
+        let mut o = Options::new();
+        o.insert("handle_token", Value::from(token.as_str()));
+        o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
+
+        self.request(RD, "SelectDevices", &token, &(handle, o))?;
+        Ok(())
+    }
+
     fn select_and_start(
         &mut self,
         session: &OwnedObjectPath,
@@ -242,12 +279,7 @@ impl Portal {
     ) -> Result<(Vec<Stream>, OwnedFd, Option<String>), String> {
         let handle = ObjectPath::from(session);
         if remote {
-            let token = self.token();
-            let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
-
-            self.request(RD, "SelectDevices", &token, &(&handle, o))?;
+            self.select_devices(&handle)?;
         }
         // SelectSources is allowed only once per session. An unsupported
         // cursor mode closes it, so check first and let older portals default.
@@ -467,7 +499,7 @@ impl PortalSession {
         streams
     }
 
-    fn active(&self) -> Result<(), String> {
+    pub(crate) fn active(&self) -> Result<(), String> {
         let reply = crate::bus::with_timeout(
             Duration::from_millis(200),
             self.conn.inner().call_method(
@@ -541,7 +573,7 @@ pub struct PortalCapture {
     guard: Rc<Guard>,
     before: Option<Evidence>,
     hold: Option<&'static str>,
-    see: bool,
+    see: Visibility,
     session: Rc<PortalSession>,
     frames: Box<dyn FrameSource>,
     /// Private mode: the app instance the user picked the window for.
@@ -577,7 +609,7 @@ impl PortalCapture {
             guard,
             before: initial,
             hold: Some(UNKNOWN),
-            see: false,
+            see: Visibility::default(),
             session,
             frames,
             target,
@@ -612,6 +644,7 @@ fn same_scene(before: &Evidence, after: &Evidence) -> bool {
     before.scene == after.scene
         && before.managers == after.managers
         && before.own == after.own
+        && before.drawings == after.drawings
         && before.fields == after.fields
         && before.focus == after.focus
         && before.launcher == after.launcher
@@ -620,14 +653,15 @@ fn same_scene(before: &Evidence, after: &Evidence) -> bool {
 
 // Showing or hiding a pause warning changes the launcher's own masks.
 // Discard the triggering frame and require fresh, stable evidence again.
-fn retry_overlay(before: &Evidence, after: &Evidence, retries: u8) -> bool {
+fn retry_layer_change(before: &Evidence, after: &Evidence, retries: u8) -> bool {
     if retries >= 2 || before.focus != after.focus {
         return false;
     }
     if before.launcher && after.launcher {
         return before.fields != after.fields || before.scene != after.scene || retries > 0;
     }
-    !after.secure && (before.own != after.own || (retries > 0 && same_scene(before, after)))
+    !after.secure
+        && (before.own != after.own || before.drawings != after.drawings || (retries > 0 && same_scene(before, after)))
 }
 
 // KWin stamps the buffer at submission with the last completed presentation.
@@ -644,7 +678,7 @@ fn retry_baseline(before: Evidence, after: Evidence) -> Evidence {
 fn mask(
     canvas: &mut Canvas,
     plan: &CapturePlan,
-    see: bool,
+    see: Visibility,
     before: &Evidence,
     after: &Evidence,
     previous: Option<&Evidence>,
@@ -719,8 +753,15 @@ impl Capture for PortalCapture {
         self.guard.foreground_process()
     }
 
-    fn set_see_freefall(&mut self, see: bool) {
-        self.see = see;
+    fn set_visibility(&mut self, controls: bool, drawings: bool) -> bool {
+        // A legacy guard reports both surfaces as ordinary windows.
+        // Never unmask all windows to satisfy a drawing request.
+        if drawings && !self.guard.read("drawingLayers", &()).is_ok_and(|v| v == ["osd"]) {
+            self.see = Visibility::default();
+            return false;
+        }
+        self.see = Visibility { controls, drawings };
+        drawings
     }
     fn request_fresh_frame(&mut self) {
         // Start a new verification interval. The next refresh discards
@@ -968,7 +1009,10 @@ impl PortalCapture {
             previous.as_ref(),
             presented,
         ) {
-            let retry = retry_overlay(&before, &after, retries);
+            // Mapping a Freefall layer changes KWin's scene. Discard that
+            // buffer and allow a repaint and a page flip before pausing.
+            // Every replacement still needs two stable probes and masking.
+            let retry = retry_layer_change(&before, &after, retries);
             let before_stamp = before.presented;
             self.before = Some(retry_baseline(before, after));
             self.hold = Some(if presented <= before_stamp {
@@ -1160,6 +1204,17 @@ fn post_checked(session: &PortalSession, keyboard: &Keyboard, guard: &Guard, op:
         Op::Key { keysym, press } => (4, f64::from(keyboard.key(keysym)?.0), f64::from(press)),
         Op::Sleep { .. } => return notify_op(session, keyboard, op),
     };
+    let relative = if let Op::Motion { x, y } = op
+        && guard.private.is_some()
+    {
+        let (cx, cy) = guard.motion_origin.take().ok_or("off_target_window")?;
+        if (x, y) == (cx, cy) {
+            return Ok(());
+        }
+        Some((x - cx, y - cy))
+    } else {
+        None
+    };
     if let Err(err) = guard.expect(kind, a, b) {
         // Key/button up must still be attempted after a mid-gesture stop.
         if matches!(op, Op::Key { press: false, .. } | Op::Button { press: false, .. }) {
@@ -1167,7 +1222,16 @@ fn post_checked(session: &PortalSession, keyboard: &Keyboard, guard: &Guard, op:
         }
         return Err(err);
     }
-    notify_op(session, keyboard, op)?;
+    if let Some((dx, dy)) = relative {
+        // Absolute motion requires a ScreenCast node. KWin verifies the
+        // destination, then checks actual pointer focus again for the press.
+        session.notify(
+            "NotifyPointerMotion",
+            &(&ObjectPath::from(&session.handle), Options::new(), dx, dy),
+        )?;
+    } else {
+        notify_op(session, keyboard, op)?;
+    }
     guard.delivered()
 }
 
@@ -1254,7 +1318,7 @@ impl Input for RemoteInput {
 
     #[cfg(target_os = "linux")]
     fn opener(&self) -> Option<freefall_client_core::backend::Opener> {
-        Some(crate::input::opener::open)
+        self.guard.private.is_none().then_some(crate::input::opener::open)
     }
 
     fn name(&self) -> &'static str {
@@ -1270,13 +1334,24 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
+        if target != self.guard.private {
+            return Err("off_target_window".into());
+        }
         if self.held.is_empty() {
             self.held_since = self.guard.activity();
         }
-        if let Some(text) = self.keyboard.direct_text(events, &self.held) {
-            if target.is_some() {
+        let direct = if target.is_some() && events.iter().any(|e| matches!(e, PlannedEvent::Unicode { .. })) {
+            let [PlannedEvent::Unicode { text }] = events else {
                 return Err("off_target_window".into());
+            };
+            if !self.held.is_empty() || text.chars().any(char::is_control) {
+                return Err("bad_command: type plain text in a focused editable field".into());
             }
+            Some(text.as_str())
+        } else {
+            self.keyboard.direct_text(events, &self.held)
+        };
+        if let Some(text) = direct {
             self.verify_drive()?;
             self.guard.type_text(text, || self.session.active())?;
             return Ok("ax-insert");
@@ -1288,9 +1363,6 @@ impl Input for RemoteInput {
                 &mut self.held,
                 &prepared,
                 |op, held| {
-                    if target.is_some() {
-                        return Err("off_target_window".into());
-                    }
                     session.active()?;
                     if matches!(op, Op::Key { .. }) && self.guard.layout()? != self.keyboard.layout {
                         return Err("bad_command: keyboard layout changed".into());
@@ -2110,6 +2182,7 @@ mod guarded_tests {
             secure: true,
             fields: vec![[15., 5., 10., 10.]],
             managers: vec![[25., 5., 10., 10.]],
+            drawings: vec![],
             own: vec![[45., 5., 10., 10.]],
         };
         let mut panel = before.clone();
@@ -2117,12 +2190,12 @@ mod guarded_tests {
         let mut warning = panel.clone();
         warning.scene += 1;
         warning.fields[0][3] += 38.;
-        assert!(retry_overlay(&panel, &warning, 0));
-        assert!(retry_overlay(&warning, &panel, 0));
-        assert!(!retry_overlay(&panel, &warning, 2));
-        assert!(!retry_overlay(&before, &warning, 0));
+        assert!(retry_layer_change(&panel, &warning, 0));
+        assert!(retry_layer_change(&warning, &panel, 0));
+        assert!(!retry_layer_change(&panel, &warning, 2));
+        assert!(!retry_layer_change(&before, &warning, 0));
         warning.focus = "other".into();
-        assert!(!retry_overlay(&panel, &warning, 0));
+        assert!(!retry_layer_change(&panel, &warning, 0));
         let mut after = before.clone();
         after.presented = 15;
         let plan = CapturePlan {
@@ -2136,38 +2209,107 @@ mod guarded_tests {
         // A queued image can show the vault between the sampled positions.
         // Neither endpoint alone covers those pixels.
         after.managers[0][0] = 65.;
-        assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
+        assert!(mask(&mut pixels, &plan, Visibility::default(), &before, &after, None, 14).is_err());
         after.managers = before.managers.clone();
         let mut previous = before.clone();
         previous.managers[0][0] = 35.;
         for stale in [0, 11, 12, 16] {
-            assert!(mask(&mut pixels, &plan, false, &before, &after, None, stale).is_err());
+            assert!(mask(&mut pixels, &plan, Visibility::default(), &before, &after, None, stale).is_err());
         }
         // The first damage after idle is stamped *before* page flip.
         // Its replacement must still be newer than the original probe.
         let retry = retry_baseline(before.clone(), after.clone());
-        assert!(mask(&mut pixels, &plan, false, &retry, &after, None, 12).is_err());
-        mask(&mut pixels, &plan, false, &retry, &after, None, 15).unwrap();
+        assert!(mask(&mut pixels, &plan, Visibility::default(), &retry, &after, None, 12).is_err());
+        mask(&mut pixels, &plan, Visibility::default(), &retry, &after, None, 15).unwrap();
         after.scene += 1;
         assert!(after.same_target(Some(&before)));
         assert!(!after.matches_frame(Some(&before)));
         assert_eq!(retry_baseline(before.clone(), after.clone()), after);
-        assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
+        assert!(mask(&mut pixels, &plan, Visibility::default(), &before, &after, None, 14).is_err());
         after.scene = before.scene;
-        mask(&mut pixels, &plan, false, &before, &after, Some(&previous), 14).unwrap();
+        mask(
+            &mut pixels,
+            &plan,
+            Visibility::default(),
+            &before,
+            &after,
+            Some(&previous),
+            14,
+        )
+        .unwrap();
         for x in [12, 32, 52, 72] {
             assert_eq!(pixels.rgb[(200 * 12 + x) * 3], 0);
         }
         assert_eq!(pixels.rgb[(200 * 12 + 94) * 3], 255);
         let jpeg = pixels.jpeg(pixels::JPEG_QUALITY).unwrap();
         assert!(!jpeg.windows(10).any(|s| s == b"only local"));
+        let mut layer = before.clone();
+        layer.drawings = vec![[55., 5., 10., 10.]];
+        let mut idle = before.clone();
+        idle.secure = false;
+        let mut marked = layer.clone();
+        marked.secure = false;
+        assert!(!retry_layer_change(&idle, &layer, 0));
+        assert!(retry_layer_change(&idle, &marked, 0));
+        assert!(retry_layer_change(&marked, &idle, 0));
+        assert!(!retry_layer_change(&idle, &marked, 2));
+        let mut later = layer.clone();
+        later.presented = 15;
+        for visible in [true, false] {
+            pixels.rgb.fill(255);
+            mask(
+                &mut pixels,
+                &plan,
+                Visibility {
+                    controls: false,
+                    drawings: visible,
+                },
+                &layer,
+                &later,
+                None,
+                15,
+            )
+            .unwrap();
+            assert_eq!(pixels.rgb[(200 * 12 + 92) * 3], if visible { 255 } else { 0 });
+            for x in [12, 32, 72] {
+                assert_eq!(pixels.rgb[(200 * 12 + x) * 3], 0);
+            }
+        }
         after.focus = "new".into();
         assert!(!after.same_target(Some(&before)));
-        assert!(mask(&mut pixels, &plan, true, &before, &after, None, 14).is_err());
+        assert!(
+            mask(
+                &mut pixels,
+                &plan,
+                Visibility {
+                    controls: true,
+                    drawings: false
+                },
+                &before,
+                &after,
+                None,
+                14
+            )
+            .is_err()
+        );
         after = before.clone();
         after.presented = 15;
         after.fields.clear();
-        assert!(mask(&mut pixels, &plan, true, &before, &after, None, 14).is_err());
+        assert!(
+            mask(
+                &mut pixels,
+                &plan,
+                Visibility {
+                    controls: true,
+                    drawings: false
+                },
+                &before,
+                &after,
+                None,
+                14
+            )
+            .is_err()
+        );
     }
 }
 
@@ -2176,9 +2318,137 @@ mod drive_tests {
     use super::*;
     use freefall_client_core::lines::Button;
     use std::sync::{Arc, Mutex};
+    struct DevicesOnly {
+        selected: std::sync::atomic::AtomicBool,
+        devices: u32,
+        unexpected_stream: bool,
+    }
+
+    async fn respond(
+        header: zbus::message::Header<'_>,
+        conn: &zbus::Connection,
+        options: HashMap<String, OwnedValue>,
+        results: Options<'_>,
+    ) -> OwnedObjectPath {
+        assert!(!options.contains_key("restore_token") && !options.contains_key("persist_mode"));
+        let token = <&str>::try_from(&options["handle_token"]).unwrap();
+        let path = portal::request_path(header.sender().unwrap().as_str(), token);
+        conn.emit_signal(
+            None::<&str>,
+            path.as_str(),
+            "org.freedesktop.portal.Request",
+            "Response",
+            &(0u32, results),
+        )
+        .await
+        .unwrap();
+        OwnedObjectPath::try_from(path).unwrap()
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
+    impl DevicesOnly {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            2
+        }
+
+        async fn create_session(
+            &self,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            respond(
+                header,
+                conn,
+                options,
+                Options::from([("session_handle", Value::from("/grant"))]),
+            )
+            .await
+        }
+
+        async fn select_devices(
+            &self,
+            handle: OwnedObjectPath,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            assert_eq!(handle.as_str(), "/grant");
+            assert_eq!(
+                u32::try_from(&options["types"]).unwrap(),
+                portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER
+            );
+            self.selected.store(true, std::sync::atomic::Ordering::Relaxed);
+            respond(header, conn, options, Options::new()).await
+        }
+
+        async fn start(
+            &self,
+            handle: OwnedObjectPath,
+            _parent: &str,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            assert_eq!(handle.as_str(), "/grant");
+            assert!(self.selected.load(std::sync::atomic::Ordering::Relaxed));
+            let mut results = Options::from([("devices", Value::from(self.devices))]);
+            if self.unexpected_stream {
+                results.insert("streams", Value::from(vec![(42u32, Options::new())]));
+            }
+            respond(header, conn, options, results).await
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn private_drive_requests_only_devices() {
+        // There is no ScreenCast interface on this bus.
+        for (devices, unexpected_stream, allowed) in [
+            (3, false, true),
+            (1, false, false),
+            (2, false, false),
+            (3, true, false),
+            (7, false, false),
+        ] {
+            let bus = crate::test_bus::TestBus::start();
+            let service = bus.connect();
+            service
+                .object_server()
+                .at(
+                    OBJECT,
+                    DevicesOnly {
+                        selected: Default::default(),
+                        devices,
+                        unexpected_stream,
+                    },
+                )
+                .unwrap();
+            service.object_server().at("/grant", Grant).unwrap();
+            service.request_name(DESTINATION).unwrap();
+            let portal = Portal {
+                conn: bus.connect(),
+                tokens: 0,
+                picker_until: Some(Instant::now() + Duration::from_secs(3)),
+            };
+            let result = portal.start(Some("Editor"), true);
+            assert_eq!(result.is_ok(), allowed, "{:?}", result.as_ref().err());
+            if let Ok(session) = result {
+                assert!(session.fd.is_none());
+                session.active().unwrap();
+                service.object_server().remove::<Grant, _>("/grant").unwrap();
+                assert!(session.active().is_err());
+            }
+        }
+    }
+
     struct FakePortal(Arc<Mutex<Vec<String>>>);
     #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
     impl FakePortal {
+        fn notify_pointer_motion(&self, _h: OwnedObjectPath, _o: HashMap<String, OwnedValue>, dx: f64, dy: f64) {
+            self.0.lock().unwrap().push(format!("relative {dx},{dy}"));
+        }
         fn notify_pointer_motion_absolute(
             &self,
             _h: OwnedObjectPath,
@@ -2329,6 +2599,16 @@ mod drive_tests {
                 "delivered"
             ]
         );
+        let mut guard = Guard::fixture(bus.connect(), service.unique_name().unwrap().to_string());
+        guard.private = Some(TargetBinding { pid: 2, start_time: 1 });
+        let destination = Op::Motion { x: -90., y: 15. };
+        guard.motion_origin.set(Some((-90., 15.)));
+        post_checked(s, keyboard, &guard, destination.clone()).unwrap();
+        assert_eq!(*posted.lock().unwrap(), actual);
+        guard.motion_origin.set(Some((-80., 10.)));
+        post_checked(s, keyboard, &guard, destination).unwrap();
+        let actual = posted.lock().unwrap().clone();
+        assert_eq!(&actual[16..], ["expect 1 -90 15", "relative -10,5", "delivered"]);
         service.object_server().remove::<Grant, _>("/grant").unwrap();
         assert!(guarded_post(&mut held, &events, |_, _| s.active(), |op| notify_op(s, keyboard, op)).is_err());
         assert_eq!(*posted.lock().unwrap(), actual);

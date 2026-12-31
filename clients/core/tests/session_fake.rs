@@ -2563,6 +2563,44 @@ fn visual_targets_require_the_original_focus_and_shared_frame() {
 }
 
 #[test]
+fn private_guide_drops_marks_on_focus_change_panel_and_revocation() {
+    let (mut c, mut brain, h) = session(Mode::Guide, true);
+    h.private_client.set(Some(h.windows.borrow()[0].rect));
+    *h.focus.borrow_mut() = Some("editor".into());
+    assert!(c.capture_once().unwrap());
+    let (map, _) = c.visual_frame(1).unwrap();
+    assert_eq!(map.region, [92., 92., 816., 516.]);
+    assert_eq!(c.private_visual_bounds(), Some(h.windows.borrow()[0].rect));
+    assert!(c.visual_current(1));
+    assert_eq!(c.guide_sources(), [1]);
+    *h.focus.borrow_mut() = Some("other".into());
+    assert!(c.guide_sources().is_empty());
+    assert!(!c.visual_current(1));
+    while !brain.idle() {}
+    c.panel_transition().unwrap();
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+    *h.focus.borrow_mut() = Some("editor".into());
+    assert!(!c.visual_current(1));
+    assert!(c.capture_once().unwrap());
+    assert!(c.visual_current(2));
+    h.revoke_on_read.set(true);
+    assert!(!c.capture_once().unwrap());
+    assert!(!c.visual_current(2));
+    assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
+}
+
+#[test]
+fn private_crop_without_verified_position_cannot_keep_a_mark() {
+    let (mut c, _brain, h) = session(Mode::Guide, true);
+    *h.focus.borrow_mut() = Some("editor".into());
+    assert!(c.capture_once().unwrap());
+    assert!(c.visual_frame(1).is_none());
+    assert!(!c.visual_current(1));
+    assert!(h.posted.borrow().is_empty());
+    assert!(h.acted.borrow().is_empty());
+}
+
+#[test]
 fn answer_insertion_rechecks_the_original_field_and_is_single_use() {
     let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
     c.enable_interactive_confirmations();
@@ -2689,6 +2727,73 @@ fn insert_approval_revalidates_the_field_on_a_new_frame() {
 }
 
 #[test]
+fn private_grant_revoked_during_tree_read_blocks_press_and_query() {
+    for query in [false, true] {
+        let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| cfg.platform = Some("linux".into()));
+        h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        h.revoke_on_read.set(true);
+        if query {
+            brain.say("ax.query", json!({"query_id":"q1"}));
+            c.pump(T).unwrap();
+            let r = brain.expect("ax.result");
+            assert!(r["elements"].as_array().unwrap().is_empty());
+            assert!(r["app"].is_null());
+        } else {
+            let r = command(
+                &mut brain,
+                &mut c,
+                json!([{"cmd_id":"c1","line":"press #1","frame_seq":1,"mode":"background","element":{"table":"t1","n":1}}]),
+            );
+            assert_eq!(r[0]["error"], "bad_command: input paused");
+            assert!(h.acted.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+fn private_grant_revoked_during_first_table_holds_the_session() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.revoke_on_read.set(true);
+    assert!(!c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+}
+
+#[test]
+fn private_background_click_cannot_reach_through_blank_dialog_space() {
+    for covered in [false, true] {
+        let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| cfg.platform = Some("linux".into()));
+        if covered {
+            h.windows.borrow_mut().push(WindowInfo {
+                owner: APP,
+                rect: [400., 250., 200., 200.],
+                on_screen: true,
+            });
+        }
+        let mut control = button("Search", [600, 380, 80, 40], true);
+        control.id = Some("search".into());
+        h.tree.borrow_mut().push(control);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"c1","line":"click 640 400","frame_seq":1,"mode":"background"}]),
+        );
+        assert_eq!(result[0]["ok"], !covered, "{result:?}");
+        assert_eq!(h.acted.borrow().is_empty(), covered);
+        assert!(h.posted.borrow().is_empty());
+    }
+}
+
+#[test]
 fn private_executable_is_rechecked_before_history_replay() {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -2763,4 +2868,62 @@ fn private_executable_is_rechecked_before_history_replay() {
     assert!(!c.capture_once().unwrap());
     let hold = brain.expect("client.state");
     assert!(hold["frames_held"].is_string() && hold.get("private_executable").is_none());
+}
+
+#[test]
+fn desktop_guide_negotiates_only_available_layers_and_never_private_visibility() {
+    for (mode, private, layer, extended, visible) in [
+        (Mode::Guide, false, None, false, false),
+        (Mode::Guide, false, Some(true), true, true),
+        (Mode::Guide, false, Some(false), true, false),
+        (Mode::Guide, true, Some(true), true, false),
+        (Mode::DryRun, false, Some(true), false, false),
+    ] {
+        let (client_end, brain_end) = mem_pair();
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
+        let mut cfg = ClientConfig::new("freefall-linux/0.1");
+        cfg.mode = mode;
+        if private {
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "Editor".into(),
+            };
+        }
+        let (b, h) = fakes::backends(private.then_some(APP));
+        let mut c = Client::new(cfg, client_end, b);
+        c.guide_layer(layer);
+        c.start_desktop(true, || false).unwrap();
+        let create = brain.expect("session.create");
+        let caps = create["capabilities"].as_array().unwrap();
+        assert_eq!(caps.contains(&json!("draw.guide")), extended);
+        assert_eq!(caps.contains(&json!("draw.visible")), visible);
+        assert!(!caps.contains(&json!("draw")));
+        if extended {
+            *h.focus.borrow_mut() = Some("editor".into());
+            if private {
+                h.private_client.set(Some(h.windows.borrow()[0].rect));
+            }
+            assert!(c.capture_once().unwrap());
+            while !brain.idle() {}
+            let results = command(
+                &mut brain,
+                &mut c,
+                json!([{"cmd_id":"c1","line":"step 2 40 50 'go'","frame_seq":1},{"cmd_id":"expired","line":"answer 'old'","frame_seq":999}]),
+            );
+            assert_eq!(results[1]["error"], "no_frame_mapping");
+            assert_eq!(results[0]["observed"]["via"], "overlay");
+            assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
+            c.on_user_event(UserEvent {
+                kind: UserEventKind::KeyDown { escape: true },
+                t: 3.,
+                tag: 0,
+            })
+            .unwrap();
+            assert!(c.take_guide_escape() && !c.take_guide_escape());
+            c.drawing_event("cleared", &[]).unwrap();
+            assert_eq!(brain.expect("draw.event")["kind"], "cleared");
+        }
+    }
 }

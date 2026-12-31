@@ -45,7 +45,10 @@ pub trait Capture {
         None
     }
 
-    fn set_see_freefall(&mut self, _see: bool) {}
+    /// Return whether the capture backend can include the drawing layer.
+    fn set_visibility(&mut self, _controls: bool, _drawings: bool) -> bool {
+        false
+    }
     /// A capture privacy check failed. Send no frame, table or input until recovery.
     fn privacy_hold(&self) -> Option<&'static str> {
         None
@@ -59,6 +62,10 @@ pub trait Capture {
     /// Verified current focus and areas reserved for controls or masked content.
     /// A backend without compositor evidence cannot place an overlay.
     fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
+        None
+    }
+    /// Global bounds of the verified active client for Private Guide.
+    fn private_visual_bounds(&self) -> Option<[f64; 4]> {
         None
     }
     /// Local-only focus identity associated with the last masked frame.

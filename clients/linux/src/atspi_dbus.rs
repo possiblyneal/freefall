@@ -1157,39 +1157,65 @@ impl DbusSource {
             Ok(())
         };
         check()?;
+        const ROLE_FRAME: u32 = 23;
         let mut budget: usize = 1500;
         let mut active = None;
         let mut others = Vec::new();
-        let states = |s: &Self, o: &ObjRef| {
+        let mut owners = Vec::new();
+        let mut top_count = 0;
+        let mut frame_visible = false;
+        let states = |s: &Self, o: &ObjRef| -> Result<Vec<u32>, &'static str> {
             check()?;
             async_io::block_on(s.mask_state(o))
         };
-        for app in self.apps().map_err(|_| UNKNOWN)? {
+        let apps = self.apps().map_err(|_| UNKNOWN)?;
+        for app in &apps {
             check()?;
             if self.pid(&app.bus) != Some(pid) {
                 continue;
             }
+            owners.push(app.clone());
             check()?;
             // Monitor sharing uses a separate connection from the Private tree.
             // Ask Chromium for focus updates before checking the active window.
-            self.focus_requires_active_window(&app);
+            self.focus_requires_active_window(app);
             check()?;
-            for top in self.children(&app).map_err(|_| UNKNOWN)? {
+            for top in self.children(app).map_err(|_| UNKNOWN)? {
                 if top.bus != app.bus || budget == 0 {
                     return Err(UNKNOWN);
                 }
                 budget -= 1;
+                top_count += 1;
                 let flags = states(self, &top)?;
                 if has_state(&flags, state::ACTIVE) {
                     if active.replace(top).is_some() {
                         return Err(UNKNOWN);
                     }
                 } else if has_state(&flags, state::SHOWING) {
+                    frame_visible = has_state(&flags, state::VISIBLE);
                     others.push(top);
                 }
             }
         }
-        let root = active.ok_or(UNKNOWN)?;
+        // Chromium can expose a focused entry without marking its frame
+        // ACTIVE. KWin independently verifies keyboard focus before and
+        // after this walk. Only accept one exact, visible frame in this case.
+        let (root, chromium_owner) = if let Some(root) = active {
+            (root, None)
+        } else {
+            let [app] = owners.as_slice() else { return Err(UNKNOWN) };
+            if !siblings.is_empty()
+                || top_count != 1
+                || !frame_visible
+                || self
+                    .prop::<String>(&app.bus, &app.path, APPLICATION, "ToolkitName")
+                    .as_deref()
+                    != Ok("Chromium")
+            {
+                return Err(UNKNOWN);
+            }
+            (others.pop().ok_or(UNKNOWN)?, Some(app))
+        };
         check()?;
         // On Qt Wayland SCREEN can be window-relative. Require an
         // unambiguous sole window, matching KWin client size (without
@@ -1204,7 +1230,8 @@ impl DbusSource {
         let rect = extents(self, &root, COORD_SCREEN)?;
         let local = rect != window;
         if local
-            && (!siblings.is_empty()
+            && (chromium_owner.is_some()
+                || !siblings.is_empty()
                 || !others.is_empty()
                 || rect != [0., 0., client[2], client[3]]
                 || extents(self, &root, COORD_WINDOW)? != rect)
@@ -1270,6 +1297,15 @@ impl DbusSource {
             {
                 check()?;
                 let focused = has_state(&flags, state::FOCUSED);
+                if chromium_owner.is_some()
+                    && o == root
+                    && (role != ROLE_FRAME
+                        || name != "frame"
+                        || !has_state(&flags, state::SHOWING)
+                        || !has_state(&flags, state::VISIBLE))
+                {
+                    return Err(UNKNOWN);
+                }
                 let kind = crate::atspi::role(&name).0;
                 let rect = if secure || focused || (point.is_some() && o != root) {
                     check()?;
@@ -1280,6 +1316,7 @@ impl DbusSource {
                 if focused {
                     if !primary
                         || o == root
+                        || (chromium_owner.is_some() && !has_state(&flags, state::VISIBLE))
                         || rect.is_none()
                         || matches!(name.as_str(), "document web" | "document frame" | "web area")
                         || focus.is_some()
@@ -1354,11 +1391,29 @@ impl DbusSource {
         });
         let (field, number, name, flags, bounds, identity, role, secure, editable) = focus.ok_or(UNKNOWN)?;
         // Focus can move between controls without a KWin activation.
-        if !has_state(&states(self, &root)?, state::ACTIVE)
-            || role_of(self, &field)? != (number, name)
+        let root_flags = states(self, &root)?;
+        if let Some(app) = chromium_owner {
+            if !has_state(&root_flags, state::SHOWING)
+                || !has_state(&root_flags, state::VISIBLE)
+                || role_of(self, &root)? != (ROLE_FRAME, "frame".into())
+                || self.children(app).map_err(|_| UNKNOWN)?.as_slice() != std::slice::from_ref(&root)
+                || extents(self, &root, COORD_SCREEN)? != window
+            {
+                return Err(UNKNOWN);
+            }
+        } else if !has_state(&root_flags, state::ACTIVE) {
+            return Err(UNKNOWN);
+        }
+        if role_of(self, &field)? != (number, name)
             || mapped_rect(self, &field, if local { client } else { window }) != bounds
             || states(self, &field)? != flags
         {
+            return Err(UNKNOWN);
+        }
+        check()?;
+        // D-Bus unique names are stable. A registry change could add a
+        // second owner for this PID, even if the first frame did not move.
+        if chromium_owner.is_some() && self.apps().map_err(|_| UNKNOWN)? != apps {
             return Err(UNKNOWN);
         }
         check()?;
@@ -1419,10 +1474,24 @@ mod privacy_tests {
                 .collect()
         }
         fn get_state(&mut self) -> Vec<u32> {
+            // A frame stops showing for just the middle read.
+            if matches!(self.state, 96 | 97) {
+                use crate::atspi::state;
+                let visible = 1 << state::VISIBLE;
+                let showing = visible | (1 << state::SHOWING);
+                if self.state == 96 {
+                    self.state = 97;
+                    return vec![showing, 0];
+                }
+                self.state = showing;
+                return vec![visible, 0];
+            }
             if self.state == 98 {
                 self.state = 0;
                 return vec![
-                    (1 << crate::atspi::state::FOCUSED) | (1 << crate::atspi::state::SHOWING),
+                    (1 << crate::atspi::state::FOCUSED)
+                        | (1 << crate::atspi::state::SHOWING)
+                        | (1 << crate::atspi::state::VISIBLE),
                     0,
                 ];
             }
@@ -1442,6 +1511,7 @@ mod privacy_tests {
             match self.role {
                 40 => "password text",
                 61 => "text",
+                79 => "entry",
                 43 => "button",
                 _ => "frame",
             }
@@ -1467,6 +1537,122 @@ mod privacy_tests {
             assert!(matches!(coord, COORD_SCREEN | COORD_WINDOW));
             (self.0, self.1, self.2, self.3)
         }
+    }
+
+    struct ChangingApps {
+        owner: String,
+        second: String,
+        first_read: bool,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl ChangingApps {
+        fn get_children(&mut self) -> Vec<(String, OwnedObjectPath)> {
+            let path = OwnedObjectPath::try_from("/app").unwrap();
+            let mut apps = vec![(self.owner.clone(), path.clone())];
+            if !std::mem::take(&mut self.first_read) {
+                apps.push((self.second.clone(), path));
+            }
+            apps
+        }
+    }
+
+    struct Toolkit(&'static str);
+
+    #[zbus::interface(name = "org.a11y.atspi.Application")]
+    impl Toolkit {
+        #[zbus(property)]
+        fn toolkit_name(&self) -> &str {
+            self.0
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn chromium_frame_requires_unique_focus_and_exact_kwin_bounds() {
+        use crate::atspi::state;
+        let bus = crate::test_bus::TestBus::start();
+        let service = bus.connect();
+        service.request_name(REGISTRY).unwrap();
+        let node = |child, state, role| Node {
+            owner: service.unique_name().unwrap().to_string(),
+            child,
+            state,
+            role,
+        };
+        let server = service.object_server();
+        let visible = (1 << state::SHOWING) | (1 << state::VISIBLE);
+        let focused = visible | (1 << state::FOCUSED);
+        server.at(ROOT, node(Some("/app"), 0, 1)).unwrap();
+        server.at("/app", node(Some("/top"), 0, 1)).unwrap();
+        server.at("/app", Toolkit("Other")).unwrap();
+        server.at("/top", node(Some("/field"), visible, 23)).unwrap();
+        server.at("/top", BoxAt(10, 20, 80, 60)).unwrap();
+        server.at("/field", node(None, focused, 40)).unwrap();
+        server.at("/field", BoxAt(12, 25, 50, 10)).unwrap();
+        let mut source = DbusSource {
+            conn: bus.connect(),
+            chromium: HashMap::new(),
+            coordinates: COORD_WINDOW,
+            read_deadline: None,
+        };
+        let pid = std::process::id();
+        let window = [10., 20., 80., 60.];
+        let mut probe = |frame, siblings: &[[f64; 4]]| source.password_fields(pid, frame, frame, siblings);
+        assert!(probe(window, &[]).is_err());
+        server.remove::<Toolkit, _>("/app").unwrap();
+        server.at("/app", Toolkit("Chromium")).unwrap();
+        let info = probe(window, &[]).unwrap();
+        assert!(info.secure);
+        assert_eq!(info.masks, [[12., 25., 50., 10.]]);
+        assert!(probe(window, &[window]).is_err());
+        assert!(probe([0., 0., 80., 60.], &[]).is_err());
+        server.remove::<Node, _>("/field").unwrap();
+        server.at("/field", node(None, focused, 79)).unwrap();
+        assert!(!probe(window, &[]).unwrap().secure);
+        let second = bus.connect();
+        server.remove::<Node, _>(ROOT).unwrap();
+        server
+            .at(
+                ROOT,
+                ChangingApps {
+                    owner: service.unique_name().unwrap().to_string(),
+                    second: second.unique_name().unwrap().to_string(),
+                    first_read: true,
+                },
+            )
+            .unwrap();
+        assert!(probe(window, &[]).is_err(), "a second owner appeared during inspection");
+        server.remove::<ChangingApps, _>(ROOT).unwrap();
+        server.at(ROOT, node(Some("/app"), 0, 1)).unwrap();
+        assert!(!probe(window, &[]).unwrap().secure);
+        server.remove::<Node, _>("/field").unwrap();
+        server.at("/field", node(Some("/second"), focused, 79)).unwrap();
+        server.at("/second", node(None, focused, 79)).unwrap();
+        server.at("/second", BoxAt(12, 36, 50, 10)).unwrap();
+        assert!(probe(window, &[]).is_err());
+        for flags in [visible, focused & !(1 << state::VISIBLE), 98] {
+            server.remove::<Node, _>("/field").unwrap();
+            server.at("/field", node(None, flags, 79)).unwrap();
+            assert!(probe(window, &[]).is_err());
+        }
+        server.remove::<Node, _>("/field").unwrap();
+        server.at("/field", node(None, focused, 79)).unwrap();
+        for (child, flags) in [
+            ("/org/a11y/atspi/null", visible),
+            ("/field", 1 << state::SHOWING),
+            ("/field", 96),
+        ] {
+            server.remove::<Node, _>("/top").unwrap();
+            server.at("/top", node(Some(child), flags, 23)).unwrap();
+            assert!(probe(window, &[]).is_err());
+        }
+        server.remove::<Node, _>("/top").unwrap();
+        server.at("/top", node(Some("/field"), visible, 23)).unwrap();
+        server.remove::<Node, _>("/app").unwrap();
+        server.at("/app", node(Some("/both"), 0, 1)).unwrap();
+        server.at("/other", node(None, visible, 23)).unwrap();
+        assert!(probe(window, &[]).is_err());
     }
 
     struct MovingButton(bool);

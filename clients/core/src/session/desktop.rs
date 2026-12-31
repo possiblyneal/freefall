@@ -3,6 +3,43 @@
 use super::*;
 
 impl<T: Transport> Client<T> {
+    /// None when the desktop cannot create a drawing layer. Otherwise
+    /// the flag says whether the screen capture includes its pixels.
+    pub fn guide_layer(&mut self, visible: Option<bool>) {
+        if self.cfg.mode == Mode::Guide {
+            self.guide_layer = visible;
+        }
+    }
+
+    /// Validate all displayed sources with one compositor probe, even
+    /// when several turns contributed marks. Never keep an evicted frame.
+    pub fn guide_sources(&self) -> Vec<u32> {
+        let Some((latest, _)) = self.frames.back() else {
+            return vec![];
+        };
+        let Some((seq, focus)) = self.frame_focus.back() else {
+            return vec![];
+        };
+        if latest != seq || self.visual_frame(*seq).is_none() {
+            return vec![];
+        }
+        self.frame_focus
+            .iter()
+            .filter_map(|(s, f)| (f == focus && self.frames.iter().any(|(n, _)| n == s)).then_some(*s))
+            .collect()
+    }
+
+    pub fn take_guide_escape(&mut self) -> bool {
+        std::mem::take(&mut self.guide_escape)
+    }
+
+    pub fn drawing_event(&mut self, kind: &str, ids: &[String]) -> Result<(), String> {
+        if self.guide_layer.is_some() && matches!(kind, "cleared" | "dismissed") {
+            self.send("draw.event", &json!({"kind":kind,"ids":ids,"by":"user"}))?;
+        }
+        Ok(())
+    }
+
     pub fn start_desktop(
         &mut self,
         confirmations: bool,
@@ -87,11 +124,15 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
+    pub fn panel_needs_focus_handoff(&self) -> bool {
+        self.cfg.mode == Mode::Drive || (self.cfg.mode == Mode::Guide && self.binding().is_some())
+    }
+
     /// A panel transition changes KWin's scene. Drop the old mappings
     /// and start the next capture with a new verified baseline. The normal
     /// privacy and sharing checks apply to that entire capture.
     pub fn panel_transition(&mut self) -> Result<(), String> {
-        if self.cfg.mode == Mode::Drive {
+        if self.panel_needs_focus_handoff() {
             self.discard_frame_context();
             self.refresh_before_capture = true;
             // The brain also has a cached frame. Mark it stale before

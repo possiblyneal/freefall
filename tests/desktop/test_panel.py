@@ -593,7 +593,7 @@ def test_stop_discards_buffered_guide_and_companion_until_last_ack(panel, mode, 
         assert not painted and view.direction.isHidden() and not view.direction.text()
         view.receive(dict(type="cancelled"))
     view.receive(mark)
-    assert painted == [mark]
+    assert painted == ([dict(mark, id=":1")] if mode == "guide" else [mark])
     assert view.direction.isHidden() == (mode == "drive")
 
 
@@ -1090,6 +1090,26 @@ def test_final_answer_is_exact_to_copy_and_single_use_to_insert(panel, interrupt
     clipboard.clear()
 
 
+def test_private_guide_returns_focus_before_sharing_and_on_submit(panel):
+    view, sent = panel
+    view.p.select("ollama")
+    view.p.set("private", True)
+    view.p.set("app", "Editor")
+    view.p.set("mode", "guide")
+    view.receive(dict(type="consent", message="Recipients", id="one"))
+    view.consent.accept()
+    assert not view.isVisible()
+    assert sent.pop() == dict(type="consent", id="one", allow=True)
+    view.receive(dict(type="ready"))
+    view.present()
+    assert sent.pop() == dict(type="prepare")
+    view.receive(dict(type="open"))
+    view.ask.setText("Where is Save?")
+    view.submit()
+    assert not view.isVisible()
+    assert sent == [dict(type="panel_hidden"), dict(type="text", text="Where is Save?")]
+
+
 def test_drive_prepares_before_focus_and_refuses_after_sharing_loss(panel):
     view, sent = panel
     view.p.select("ollama")
@@ -1246,3 +1266,44 @@ def test_remote_voice_is_local_to_the_server(panel):
     view.p.set("voice_local", True)
     view.refresh()
     assert not view.mic.isEnabled()
+
+
+def test_guide_dismiss_and_escape_keep_stop_available(panel):
+    view, sent = panel
+    view.p.set("mode", "guide")
+    view.receive(dict(type="ready"))
+    for name in ["First", "Second"]:
+        view.receive(dict(type="guide", id=name, direction=name))
+    view.activity.marks.menu().actions()[0].trigger()
+    assert view.direction.text() == "Second"
+    assert sent.pop() == dict(type="drawing", event="dismissed", ids=["First"])
+    QTest.keyClick(view, Qt.Key_Escape)
+    assert not view.direction.text() and not view.activity.marks.isEnabled()
+    assert sent == [dict(type="drawing", event="cleared", ids=[])]
+
+
+def test_expired_frame_retires_only_its_own_layer_and_keeps_full_answer(panel):
+    view, _ = panel
+    view.p.set("mode", "guide")
+    view.receive(dict(type="ready"))
+    if not os.getenv("FREEFALL_TEST_LAYER"):
+        pytest.skip("requires LayerShellQt")
+    full = "First\n" + "another line\n" * 20
+    mark = dict(
+        type="guide",
+        shape="answer",
+        direction=full,
+        label=full,
+        coords=[120, 120],
+        region=view.screen().geometry().getRect(),
+        avoid=[],
+        id="one",
+    )
+    view.receive(dict(mark, frame=1))
+    view.receive(dict(mark, frame=2))
+    view.receive(dict(type="guide_expire", frame=1))
+    assert len(view.layers.windows) == 1
+    view.receive(dict(type="guide_expire", frame=2))
+    assert not view.layers.windows and view.direction.text() == full
+    view.stop()
+    assert not view.direction.text()

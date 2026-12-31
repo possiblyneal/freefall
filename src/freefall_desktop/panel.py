@@ -8,6 +8,8 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QLineEdit,
+    QMenu,
+    QPushButton,
     QCheckBox,
     QGroupBox,
     QProgressBar,
@@ -50,8 +52,16 @@ class Activity(QWidget):
         self.layout_box = QVBoxLayout(self)
         self.status = label()
         self.buddy = Buddy()
+        self.marks = QPushButton("Dismiss")
+        self.marks.setMenu(QMenu(self.marks))
+        self.marks.setToolTip("Dismiss one Guide drawing. Esc clears all.")
+        self.marks.setEnabled(False)
+        self.marks.hide()
         self.basic = row(
-            self.buddy, self.status, StopButton(stop) if StopButton else button("Stop", stop, "process-stop")
+            self.buddy,
+            self.status,
+            self.marks,
+            StopButton(stop) if StopButton else button("Stop", stop, "process-stop"),
         )
         self.layout_box.addWidget(self.basic)
 
@@ -101,6 +111,7 @@ class Activity(QWidget):
         self.setVisible(
             drive
             or companion
+            or not self.marks.isHidden()
             or self.pill is not None
             or status in ("Thinking", "Working", "Waiting", "Paused", "Done", "Error")
         )
@@ -118,6 +129,10 @@ class Panel(QWidget):
         self.setAccessibleName("Freefall command box")
         self.p, self.runtime, self.settings, self.changed, self.retry = p, runtime, settings, changed, retry
         self.layers = Layers(self)
+        runtime.guide_supported = self.layers.supported
+        self.directions = {}
+        self.mark_serial = 0
+        self.sources = {}
         self.activity = Activity(self.stop, runtime.send)
         self.connected = False
         self.local_voice = False
@@ -260,6 +275,7 @@ class Panel(QWidget):
     def update_activity(self):
         if not self.connected or self.held or (self.p.mode != "guide" and not self.p["companion"]):
             self.clear_visuals()
+        self.activity.marks.setVisible(self.connected and self.p.mode == "guide")
         self.activity.change(
             self.status.text(), self.connected and self.p.mode == "drive", self.connected and self.p["companion"]
         )
@@ -333,15 +349,18 @@ class Panel(QWidget):
             self.p.set("mode", mode)
             self.changed()
 
+    def needs_app_focus(self):
+        return self.p.mode == "drive" or (self.p.mode == "guide" and self.p["private"])
+
     def hideEvent(self, event):
-        if self.connected and self.p.mode == "drive":
+        if self.connected and self.needs_app_focus():
             self.runtime.send("panel_hidden")
         super().hideEvent(event)
 
     def present(self, *, prepared=False):
         if self.insert_used and self.inserting is None:
             self.answer_revision += 1
-        if self.connected and self.p.mode == "drive" and not self.isVisible() and not prepared and not self.held:
+        if self.connected and self.needs_app_focus() and not self.isVisible() and not prepared and not self.held:
             if self.runtime.send("prepare"):
                 return
         self.setMaximumHeight(max(1, self.screen().availableGeometry().height() - 48))
@@ -353,7 +372,9 @@ class Panel(QWidget):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
             self.runtime.speech.stop()
-            if self.activity.pill:
+            if self.directions:
+                self.clear_guide()
+            elif self.activity.pill:
                 self.activity.cancel()
             else:
                 self.hide()
@@ -436,7 +457,7 @@ class Panel(QWidget):
         self.runtime.speech.stop()
         if self.mic.isChecked():
             self.clear_answer()
-        elif self.p.mode == "drive":
+        elif self.needs_app_focus():
             self.hide()
         self.runtime.send("ptt", down=self.mic.isChecked())
 
@@ -494,7 +515,7 @@ class Panel(QWidget):
         if not text or self.pending or self.held or self.queued_replay:
             return
         self.runtime.speech.stop()
-        if self.p.mode == "drive":
+        if self.needs_app_focus():
             self.hide()
         if self.connected and self.runtime.send("text", text=text):
             self.ask.clear()
@@ -521,10 +542,36 @@ class Panel(QWidget):
             self.pending_stops += 1
         self.reset_task()
 
+    def clear_guide(self):
+        if self.directions:
+            self.runtime.send("drawing", event="cleared", ids=[])
+        self.clear_visuals()
+
+    def dismiss(self, key, user=True):
+        if key not in self.directions:
+            return
+        self.layers.dismiss(key)
+        self.sources.pop(key, None)
+        del self.directions[key]
+        self.update_marks()
+        if user:
+            self.runtime.send("drawing", event="dismissed", ids=[] if key.startswith(":") else [key])
+
+    def update_marks(self):
+        self.direction.setText("\n".join(self.directions.values()))
+        self.direction.setVisible(bool(self.directions))
+        menu = self.activity.marks.menu()
+        menu.clear()
+        self.activity.marks.setEnabled(bool(self.directions))
+        for key, text in self.directions.items():
+            action = menu.addAction(" ".join(text.split())[:60].replace("&", "&&"))
+            action.triggered.connect(lambda checked=False, key=key: self.dismiss(key))
+
     def clear_visuals(self):
         self.layers.clear()
-        self.direction.clear()
-        self.direction.hide()
+        self.directions.clear()
+        self.sources.clear()
+        self.update_marks()
 
     def reset_task(self):
         self.clear_visuals()
@@ -685,6 +732,8 @@ class Panel(QWidget):
                     return
                 self.consent = None
                 if n == self.session and worker == self.runtime.generation:
+                    if result == QDialog.Accepted and self.p["private"] and self.needs_app_focus():
+                        self.hide()
                     self.runtime.send("consent", id=identity, allow=result == QDialog.Accepted)
                 dialog.deleteLater()
 
@@ -698,7 +747,7 @@ class Panel(QWidget):
                 self.pending_stops = 0
                 self.connection += 1
                 self.speech_stopped = False
-                if self.p.mode == "drive" and self.isVisible():
+                if self.needs_app_focus() and self.isVisible():
                     self.runtime.send("panel_visible")
             self.connected = True
             if self.p["remember"] and self.p.memory.context:
@@ -784,18 +833,31 @@ class Panel(QWidget):
             self.refresh()
             self.message.setText(message or "")
             self.state("Working" if self.current else "Ready")
+        elif kind == "guide_expire":
+            # Geometry may have changed. Keep the written directions in
+            # the panel so opening it to read a long answer still works.
+            for key, source in list(self.sources.items()):
+                if source == event.get("frame") or "frame" not in event:
+                    self.layers.dismiss(key)
+                    del self.sources[key]
+        elif kind == "guide_escape":
+            self.clear_guide()
+        elif kind == "guide_erase":
+            self.dismiss(event["id"], False)
         elif kind == "visual_clear":
             self.clear_visuals()
         elif kind in ("guide", "companion") and (self.pending_stops or self.held or not self.connected):
             # The worker can still drain marks from the cancelled task.
             return
         elif kind == "guide" and self.p.mode == "guide":
-            if "region" not in event:
-                self.layers.clear()
-            lines = self.direction.text().splitlines()
-            self.direction.setText("\n".join([*lines[-5:], event["direction"]]))
-            self.direction.show()
-            self.layers.guide(event)
+            self.mark_serial += 1
+            key = event.get("id") or f":{self.mark_serial}"
+            if key not in self.directions and len(self.directions) >= 6:
+                self.dismiss(next(iter(self.directions)), False)
+            self.sources[key] = event.get("frame")
+            self.directions[key] = event["direction"]
+            self.update_marks()
+            self.layers.guide(dict(event, id=key))
         elif kind == "companion":
             if self.p["companion"] and self.p.mode == "drive" and not self.activity.pill:
                 self.layers.target(event)
@@ -915,7 +977,7 @@ class Panel(QWidget):
                 return
             if data["on"]:
                 self.speech_stopped = bool(data.get("live"))
-            elif self.mic.isChecked() and self.p.mode == "drive":
+            elif self.mic.isChecked() and self.needs_app_focus():
                 self.hide()  # Global Talk shortcut released over the panel.
             self.runtime.speech.microphone(data["on"])
             if data["on"] and self.meter.isHidden():
@@ -932,7 +994,7 @@ class Panel(QWidget):
             if data["on"]:
                 self.speech_stopped = True
                 self.runtime.speech.stop()
-                if self.p.mode == "drive" and not self.pending_stops:
+                if self.needs_app_focus() and not self.pending_stops:
                     self.hide()
             self.live.setChecked(data["on"])
             self.detail.setText(

@@ -34,6 +34,7 @@ pub(super) struct Runtime {
     confirmation: Option<String>,
     hold: Option<String>,
     visual: Option<u32>,
+    guide_frames: std::collections::BTreeSet<u32>,
 }
 
 impl Runtime {
@@ -64,6 +65,7 @@ impl Runtime {
             confirmation: None,
             hold: None,
             visual: None,
+            guide_frames: Default::default(),
         }
     }
 
@@ -80,6 +82,7 @@ impl Runtime {
             let result = match WsTransport::connect_desktop(url, Duration::from_secs(5), Duration::from_secs(2)) {
                 Ok(socket) => {
                     let mut client = Client::new(cfg.clone(), socket, backends);
+                    client.guide_layer(self.settings.guide_layer.then_some(self.settings.see_drawings));
                     let input = monitor.clone();
                     client.set_user_monitor(Box::new(move || input.borrow_mut().drain()));
                     client.enable_interactive_confirmations();
@@ -87,7 +90,9 @@ impl Runtime {
                     self.voice.discard(result.is_err());
                     self.close_confirmation();
                     self.voice.gate.check()?;
-                    if client.capture_revoked()
+                    if self.settings.private_pixels
+                        || (self.settings.private.is_some() && matches!(client.cfg.mode, Mode::Guide | Mode::Drive))
+                        || client.capture_revoked()
                         || client.capture_hold().is_some()
                         || client.stopped()
                         || self.stopping.load(Ordering::Acquire) > 0
@@ -282,6 +287,10 @@ impl Runtime {
                     return Ok(());
                 }
             }
+            if c.take_guide_escape() {
+                self.guide_frames.clear();
+                emit(json!({"type":"guide_escape"}));
+            }
             for _ in 0..32 {
                 let Ok((when, cmd)) = self.rx.try_recv() else { break };
                 // GlobalShortcuts queues the panel event before waking
@@ -347,6 +356,16 @@ impl Runtime {
             if !self.panel_open && frame.elapsed() >= Duration::from_millis(250) && !c.stopped() {
                 frame = Instant::now();
                 c.capture_once()?;
+                if !self.guide_frames.is_empty() {
+                    let sources = c.guide_sources();
+                    self.guide_frames.retain(|seq| {
+                        if sources.contains(seq) {
+                            return true;
+                        }
+                        emit(json!({"type":"guide_expire","frame":seq}));
+                        false
+                    });
+                }
                 if self.visual.is_some_and(|seq| !c.visual_current(seq)) {
                     self.visual = None;
                     emit(json!({"type":"visual_clear"}));
@@ -440,6 +459,7 @@ impl Runtime {
     fn cancel(&mut self, c: &mut Session) -> Result<(), String> {
         self.halted = true;
         self.visual = None;
+        self.guide_frames.clear();
         self.clear_insert();
         self.voice.interrupted();
         if !c.stopped() {
@@ -485,19 +505,27 @@ impl Runtime {
                 self.stopping.fetch_sub(1, Ordering::AcqRel);
             }
             Command::Key(Shortcut::Changed) => self.voice.binding_changed(c)?,
+            Command::Drawing { event, ids } => c.drawing_event(&event, &ids)?,
             Command::Memory { text } => c.set_memory(&text)?,
             Command::Prepare | Command::Key(Shortcut::Open) => {
                 if !self.panel_open {
                     self.panel_field = (c.cfg.mode == Mode::Drive).then(|| c.editable_field()).flatten();
-                    self.panel_open = c.cfg.mode == Mode::Drive && self.hold.is_none();
+                    self.panel_open = c.panel_needs_focus_handoff() && self.hold.is_none();
                     c.panel_transition()?;
+                }
+                if !self.guide_frames.is_empty() {
+                    self.guide_frames.clear();
+                    emit(json!({"type":"guide_expire"}));
+                }
+                if self.visual.take().is_some() {
+                    emit(json!({"type":"visual_clear"}));
                 }
                 emit(json!({"type":"open"}));
             }
             Command::PanelVisible => {
                 // Already visible at connection time. No pre-panel field.
                 self.panel_field = None;
-                self.panel_open = c.cfg.mode == Mode::Drive && self.hold.is_none();
+                self.panel_open = c.panel_needs_focus_handoff() && self.hold.is_none();
                 c.panel_transition()?;
             }
             Command::PanelHidden => {
@@ -655,11 +683,19 @@ impl Runtime {
                             && let Some(mark) = freefall_client_core::lines::guide(&cmd.line)
                         {
                             let seq = cmd.frame_seq.or(cmd.seq).or(batch.frame_seq);
-                            let instruction = guide::instruction(mark, seq.and_then(|s| c.visual_frame(s)));
-                            if instruction.get("region").is_some() {
-                                self.visual = seq;
-                            } else {
-                                self.visual = None;
+                            if c.results.iter().any(|r| r.cmd_id == cmd.cmd_id && !r.ok) {
+                                continue;
+                            }
+                            let mut instruction = guide::instruction(
+                                mark,
+                                seq.and_then(|s| c.visual_frame(s)),
+                                c.private_visual_bounds(),
+                            );
+                            if let Some(frame) = seq.filter(|_| instruction.get("region").is_some()) {
+                                self.guide_frames.insert(frame);
+                                instruction["frame"] = json!(frame);
+                            } else if instruction["type"] == "visual_clear" {
+                                self.guide_frames.clear();
                             }
                             emit(instruction);
                         }

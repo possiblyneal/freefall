@@ -1528,6 +1528,7 @@ class Session:
         read_back = read_back_flags(cfg, client_platform)
         sync_held(sink.held, self.state.get("held", []))
         guide = self.mode == "guide"
+        guide_layer = guide and "draw.guide" in self.capabilities and "draw" not in self.capabilities and not self.local
         b = SessionBrain(
             provider=model or get_provider(spec, cfg),
             decider=decision,
@@ -1562,7 +1563,8 @@ class Session:
                 whole_screen=not self.local and not self.private_capture,
                 # Drawing is a client feature: only a client that says it
                 # draws (capability `draw`) gets shapes, cards and ink.
-                draw="draw" in self.capabilities and not self.local,
+                draw=guide_layer or ("draw" in self.capabilities and not self.local),
+                guide_layer=guide_layer,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
                 named_press=getattr(cfg, "named_press", True),
                 # Planned lines only: instant commands, routines and `act`

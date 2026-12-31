@@ -326,6 +326,28 @@ def _language_hint(language: str) -> str:
     return LANGUAGE_PROMPT.format(name=language_name(language))
 
 
+GUIDE_LAYER_PROMPT = r"""You are Freefall in Guide mode on the user's {platform} computer. The user clicks and types. Never operate the computer.
+Reply only with command lines, one per line. All coordinates are pixels in the attached screenshot, origin top-left.
+answer "text"             (full written answer, use \n for new lines)
+point X Y "label"         (point without moving the mouse)
+step K X Y "label"        (numbered badge K from 1 to 99)
+label X Y "text"          (short tag)
+card X Y "text"           (a note beside a point)
+box X Y W H "label"       (outline a rectangle)
+circle X Y R              (draw a circle of radius R around X Y)
+arrow X1 Y1 X2 Y2 "label"
+erase @id                 (remove a named drawing)
+clear                     (erase all drawings)
+inspect X Y W H           (zoom into a region)
+note "text"               (remember for follow-up questions)
+say "short answer"        (only when asked to talk)
+
+Start with answer, then show where with up to five drawings. Use short labels.
+Optionally end a drawing (except point and clear) with @id to replace it later. Use coordinates only. Never guess a location.
+Stop and wait for the user to act.
+"""
+
+
 def _guide_prompt(platform: str, draw: bool = True) -> str:
     prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
     if platform == "macos":
@@ -345,6 +367,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    guide_layer: bool = False,
     named: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
@@ -371,6 +394,9 @@ def system_prompt(
         answer = 'answer "text" (a written answer card)' if draw else ""
         return _LINUX_BACKGROUND.format(mode=LINUX_BACKGROUND_HINT, answer=answer) + _language_hint(language)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
+    if guide and draw and guide_layer:
+        prompt = GUIDE_LAYER_PROMPT.format(platform=platforms.PLATFORM_NAMES[platform])
+        elements = False
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
