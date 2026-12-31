@@ -1373,13 +1373,13 @@ impl<T: Transport> Client<T> {
                 && parsed
                     .as_ref()
                     .is_ok_and(|line| line.posts_input() && !matches!(line, Line::Release { .. }))
-                && self.b.input.held().is_empty()
             {
                 if self.pace.timed_out() {
+                    // The rest of the batch may include a release.
+                    self.release_input();
                     self.pending_insert = None;
                     self.insert_approval = None;
                     self.approved = None;
-                    self.field = None;
                     let at = self.now();
                     self.finished.extend(self.queue.drain(..).map(|cmd| CommandResult {
                         cmd_id: cmd.cmd_id,
@@ -1645,6 +1645,9 @@ impl<T: Transport> Client<T> {
             }
             // The brain's own `release all` ends a drag where the pointer is.
             let released = self.release(false);
+            if released.iter().any(|key| plan::mouse_button(key).is_some()) {
+                self.pace.action(Instant::now());
+            }
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
         if let Line::Open { target } = &line {
@@ -1707,11 +1710,13 @@ impl<T: Transport> Client<T> {
             return Err(privacy::SECURE_FIELD.into());
         }
         let via = self.post(&c.cmd_id, &events, target)?;
-        if !matches!(
-            line,
-            Line::Move { .. } | Line::Release { .. } | Line::Scroll { dx: 0, dy: 0, .. }
-        ) {
-            self.record_action();
+        match &line {
+            // A hold starts a gesture. Settle after the shortcut it
+            // modifies, or after dropping a dragged item.
+            Line::Hold { .. } if matches!(self.pace, Pace::Careful(_)) => {}
+            Line::Release { key } if plan::mouse_button(key).is_some() => self.pace.action(Instant::now()),
+            Line::Move { .. } | Line::Release { .. } | Line::Scroll { dx: 0, dy: 0, .. } => {}
+            _ => self.record_action(),
         }
         match line {
             Line::Click { x, y, .. } | Line::Double { x, y } => {

@@ -3166,3 +3166,76 @@ fn careful_keeps_checking_the_scene_while_the_brain_plans() {
         "no_frame_mapping"
     );
 }
+
+#[test]
+fn careful_spaces_shortcuts_under_one_modifier_and_never_delays_release() {
+    let (mut c, mut brain, h) = drive_session();
+    c.set_automation_speed(0);
+    let results = command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("hold", "hold control"),
+            cmd("first", "press a"),
+            cmd("second", "press b"),
+            cmd("release", "release control")
+        ]),
+    );
+    assert_eq!(results.len(), 2);
+    assert_eq!(h.posted.borrow().len(), 3);
+    let now = Instant::now();
+    for ms in [250, 500] {
+        *h.buffered.borrow_mut() = Some((now + Duration::from_millis(ms), vec![1]));
+        c.capture_once().unwrap();
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        c.pump(Duration::ZERO).unwrap();
+    }
+    let results = brain.expect("computer.command.results");
+    assert_eq!(results["results"][1]["cmd_id"], "release");
+    assert_eq!(results["results"][1]["ok"], true);
+    assert!(h.held.borrow().is_empty());
+}
+
+#[test]
+fn careful_timeout_releases_the_modifier_before_refusing_the_batch() {
+    let (mut c, mut brain, h) = drive_session();
+    c.set_automation_speed(0);
+    command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("hold", "hold control"),
+            cmd("first", "press a"),
+            cmd("second", "press b"),
+            cmd("release", "release control")
+        ]),
+    );
+    assert_eq!(h.held.borrow().names(), ["control"]);
+    std::thread::sleep(Duration::from_millis(2010));
+    c.pump(Duration::ZERO).unwrap();
+    assert!(h.held.borrow().is_empty());
+    assert_eq!(brain.expect("computer.command.results")["results"][0]["ok"], false);
+}
+
+#[test]
+fn careful_finishes_the_drag_before_waiting_for_its_result() {
+    for release in ["release mouse left", "release all"] {
+        let (mut c, mut brain, h) = drive_session();
+        c.set_automation_speed(0);
+        let results = command(
+            &mut brain,
+            &mut c,
+            json!([
+                cmd("down", "hold mouse left"),
+                cmd("move", "move 10 20"),
+                cmd("up", release),
+                cmd("next", "press a")
+            ]),
+        );
+        assert_eq!(results.len(), 3, "{release} {results:?}");
+        assert!(results.iter().all(|r| r["ok"] == true), "{results:?}");
+        assert!(h.held.borrow().is_empty());
+        c.user_stop().unwrap();
+    }
+}
