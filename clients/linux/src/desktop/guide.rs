@@ -120,6 +120,8 @@ mod tests {
             frame: [1800, 1000],
         };
         let event = |s| instruction(guide(s).unwrap(), Some((map, vec![])), None);
+        assert_eq!(event(r#"answer "Contact @alice" @note"#)["id"], "note");
+        assert_eq!(event(r#"answer "Contact @alice""#)["label"], "Contact @alice");
         let badge = event("step 3 200 300 'Save' @save");
         assert_eq!(badge["coords"], json!([-799.75, 250.25]));
         assert_eq!(badge["number"], 3);

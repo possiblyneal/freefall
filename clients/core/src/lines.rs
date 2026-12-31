@@ -355,7 +355,7 @@ pub enum Shape {
 pub fn guide(line: &str) -> Option<Guide> {
     let line = line.trim();
     let (body, id) = match line.rsplit_once(char::is_whitespace) {
-        Some((body, tag)) if tag.starts_with('@') => {
+        Some((body, tag)) if tag.starts_with('@') && !line.ends_with(['"', '\'']) => {
             let id = &tag[1..];
             if !(1..=24).contains(&id.len())
                 || !id
