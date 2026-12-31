@@ -61,6 +61,10 @@ pub trait Capture {
     fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
         None
     }
+    /// Global bounds of the verified active client for Private Guide.
+    fn private_visual_bounds(&self) -> Option<[f64; 4]> {
+        None
+    }
     /// Local-only focus identity associated with the last masked frame.
     fn frame_focus_identity(&self) -> Option<String> {
         None

@@ -5,15 +5,19 @@ use crate::{
     guard::{Guard, UNKNOWN},
     proc::ProcProbe,
 };
+use freefall_client_core::protocol::Mode;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub(crate) struct VisualCapture {
-    guard: Guard,
+    pub(crate) guard: Rc<Guard>,
+    pub(crate) devices: Option<Rc<crate::portal_dbus::PortalSession>>,
     owner: TargetBinding,
     bus: DbusSource,
     current: Option<VisualGrant>,
     pub(crate) layout: Layout,
     held: bool,
+    masked: std::cell::RefCell<Vec<[f64; 4]>>,
 }
 
 fn showing(info: &atspi::NodeInfo) -> Result<bool, String> {
@@ -98,46 +102,17 @@ fn verify(
     Ok(roots)
 }
 
-impl VisualCapture {
-    pub fn start(owner: TargetBinding) -> Result<Self, String> {
-        let guard = Guard::connect()?;
-        if guard.read("requestWindows", &(owner.pid,))? != ["pending"] {
-            return Err("KWin could not request Private window sharing.".into());
-        }
-        Self::wait_for_approval(&guard, Instant::now() + Duration::from_secs(31))?;
-        Ok(Self {
-            guard,
-            owner,
-            bus: DbusSource::without_enabling()?,
-            current: None,
-            layout: Layout::default(),
-            held: true,
-        })
-    }
-
-    fn wait_for_approval(guard: &Guard, deadline: Instant) -> Result<(), String> {
-        loop {
-            let state = guard.read("sharedWindows", &())?;
-            if state.is_empty() || Instant::now() >= deadline || freefall_client_core::session::input_interrupted() {
-                return Err("KWin window sharing was declined or expired.".into());
-            }
-            if state != ["pending"] {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn snapshot(&self) -> Option<VisualGrant> {
-        let data = self.guard.read("sharedWindows", &()).ok()?;
+impl VisualGrant {
+    pub(crate) fn read(guard: &Guard, owner: TargetBinding) -> Option<VisualGrant> {
+        let data = guard.read("sharedWindows", &()).ok()?;
         let (generation, rows) = data.split_first()?;
         let (rows, extra) = rows.as_chunks::<7>();
-        let names = crate::proc::names(self.owner.pid);
+        let names = crate::proc::names(owner.pid);
         if !extra.is_empty()
             || rows.is_empty()
             || names.is_empty()
             || names.iter().any(|s| crate::guard::manager(s))
-            || ProcProbe.start_time(self.owner.pid) != Some(self.owner.start_time)
+            || ProcProbe.start_time(owner.pid) != Some(owner.start_time)
         {
             return None;
         }
@@ -158,15 +133,66 @@ impl VisualCapture {
             windows.push((id.clone(), rect));
         }
         Some(VisualGrant {
-            owner: self.owner,
+            owner,
             generation: generation.parse().ok()?,
             windows,
             masks: vec![],
         })
     }
+}
+
+impl VisualCapture {
+    pub fn start(owner: TargetBinding, mode: Mode) -> Result<Self, String> {
+        let mut guard = Guard::connect()?;
+        if matches!(mode, Mode::Guide | Mode::Drive) {
+            guard.bind_private(owner, mode == Mode::Guide)?;
+        }
+        let guard = Rc::new(guard);
+        if guard.read("requestWindows", &(owner.pid,))? != ["pending"] {
+            return Err("KWin could not request Private window sharing.".into());
+        }
+        Self::wait_for_approval(&guard, Instant::now() + Duration::from_secs(31))?;
+        Ok(Self {
+            guard,
+            devices: None,
+            owner,
+            bus: DbusSource::without_enabling()?,
+            current: None,
+            layout: Layout::default(),
+            held: true,
+            masked: Default::default(),
+        })
+    }
+
+    fn wait_for_approval(guard: &Guard, deadline: Instant) -> Result<(), String> {
+        loop {
+            let state = guard.read("sharedWindows", &())?;
+            if state.is_empty() || Instant::now() >= deadline || freefall_client_core::session::input_interrupted() {
+                return Err("KWin window sharing was declined or expired.".into());
+            }
+            if state != ["pending"] {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn visual_identity(&self, focus: String) -> String {
+        if self.devices.is_some() {
+            return focus;
+        }
+        // Keep the original capture masks in the Guide identity as well
+        // as the active field masks checked by Guard.
+        format!("{focus}:{:?}", self.masked.borrow())
+    }
+
+    fn snapshot(&self) -> Option<VisualGrant> {
+        VisualGrant::read(&self.guard, self.owner)
+    }
 
     fn capture(&self, plan: &CapturePlan) -> Result<Frame, String> {
         let mut before = self.current.clone().ok_or(UNKNOWN)?;
+        let evidence = self.guard.private.map(|_| self.guard.probe()).transpose()?;
         let verify_now = |grant: &mut VisualGrant| {
             verify(
                 &mut self.bus.reader(Instant::now() + Duration::from_millis(700)),
@@ -205,9 +231,17 @@ impl VisualCapture {
         );
         let canvas = canvas.fit_width(crate::pixels::frame_width());
         let jpeg = canvas.jpeg(75)?;
+        if let Some(first) = evidence {
+            let last = self.guard.probe()?;
+            if !last.matches_frame(Some(&first)) {
+                return Err(UNKNOWN.into());
+            }
+            *self.guard.frame.borrow_mut() = Some(last);
+        }
         if self.snapshot() != self.current {
             return Err(UNKNOWN.into());
         }
+        self.masked.replace(before.masks);
         *self.layout.borrow_mut() = roots;
         Ok(Frame {
             captured: None,
@@ -222,14 +256,56 @@ impl VisualCapture {
 impl Capture for VisualCapture {
     fn refresh(&mut self) {
         self.current = self.snapshot();
+        if self.guard.private.is_some() {
+            self.guard.frame.replace(None);
+            self.guard.grant.replace(self.current.clone());
+        }
         self.held = self.current.is_none();
         self.layout.borrow_mut().clear();
+    }
+    fn frame_focus_identity(&self) -> Option<String> {
+        self.guard
+            .frame
+            .borrow()
+            .as_ref()
+            .map(|f| self.visual_identity(f.focus.clone()))
+    }
+    fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
+        self.guard.private?;
+        let (focus, mut masks) = self.guard.visual_context()?;
+        masks.extend_from_slice(&self.masked.borrow());
+        Some((self.visual_identity(focus), masks))
+    }
+    fn private_visual_bounds(&self) -> Option<[f64; 4]> {
+        self.guard.private_client.get()
+    }
+    fn focus_identity(&mut self) -> Result<Option<String>, String> {
+        if self.guard.private.is_none() {
+            return Ok(None);
+        }
+        self.guard
+            .verify()
+            .map(|focus| Some(self.visual_identity(focus)))
+            .map_err(String::from)
+    }
+    fn editable_focus_identity(&mut self) -> Result<Option<String>, String> {
+        if self.guard.private.is_none() {
+            return Ok(None);
+        }
+        self.guard.verify()?;
+        Ok(self.guard.frame.borrow().as_ref().and_then(|e| e.editable.clone()))
+    }
+    fn focused_password(&self) -> Option<bool> {
+        self.guard.frame.borrow().as_ref().map(|e| e.secure)
     }
     fn privacy_hold(&self) -> Option<&'static str> {
         (self.held || self.current.is_none() || self.snapshot() != self.current)
             .then_some("Private capture paused. Check KWin approval and app accessibility.")
     }
     fn user_events(&self, t: f64) -> Vec<freefall_client_core::safety::UserEvent> {
+        if self.devices.as_ref().is_some_and(|s| s.active().is_err()) {
+            return crate::monitor::stop_events(t).to_vec();
+        }
         self.guard.poll(t)
     }
     fn user_press(&self) -> Option<u64> {

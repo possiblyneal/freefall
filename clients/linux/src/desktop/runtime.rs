@@ -88,6 +88,7 @@ impl Runtime {
                     self.close_confirmation();
                     self.voice.gate.check()?;
                     if self.settings.private_pixels
+                        || (self.settings.private.is_some() && matches!(client.cfg.mode, Mode::Guide | Mode::Drive))
                         || client.capture_revoked()
                         || client.capture_hold().is_some()
                         || client.stopped()
@@ -490,15 +491,18 @@ impl Runtime {
             Command::Prepare | Command::Key(Shortcut::Open) => {
                 if !self.panel_open {
                     self.panel_field = (c.cfg.mode == Mode::Drive).then(|| c.editable_field()).flatten();
-                    self.panel_open = c.cfg.mode == Mode::Drive && self.hold.is_none();
+                    self.panel_open = c.panel_needs_focus_handoff() && self.hold.is_none();
                     c.panel_transition()?;
+                }
+                if self.visual.take().is_some() {
+                    emit(json!({"type":"visual_clear"}));
                 }
                 emit(json!({"type":"open"}));
             }
             Command::PanelVisible => {
                 // Already visible at connection time. No pre-panel field.
                 self.panel_field = None;
-                self.panel_open = c.cfg.mode == Mode::Drive && self.hold.is_none();
+                self.panel_open = c.panel_needs_focus_handoff() && self.hold.is_none();
                 c.panel_transition()?;
             }
             Command::PanelHidden => {
@@ -656,11 +660,16 @@ impl Runtime {
                             && let Some(mark) = freefall_client_core::lines::guide(&cmd.line)
                         {
                             let seq = cmd.frame_seq.or(cmd.seq).or(batch.frame_seq);
-                            let instruction = guide::instruction(mark, seq.and_then(|s| c.visual_frame(s)));
+                            let instruction = guide::instruction(
+                                mark,
+                                seq.and_then(|s| c.visual_frame(s)),
+                                c.private_visual_bounds(),
+                            );
                             if instruction.get("region").is_some() {
                                 self.visual = seq;
                             } else {
                                 self.visual = None;
+                                emit(json!({"type":"visual_clear"}));
                             }
                             emit(instruction);
                         }

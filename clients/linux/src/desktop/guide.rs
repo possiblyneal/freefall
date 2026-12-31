@@ -33,7 +33,7 @@ fn project(mark: &Guide, map: Mapping) -> Option<(&'static str, Vec<f64>, (f64, 
     })
 }
 
-pub(super) fn instruction(mark: Guide, frame: Option<(Mapping, Vec<[f64; 4]>)>) -> Value {
+pub(super) fn instruction(mark: Guide, frame: Option<(Mapping, Vec<[f64; 4]>)>, client: Option<[f64; 4]>) -> Value {
     if matches!(mark, Guide::Clear) {
         return json!({"type":"visual_clear"});
     }
@@ -48,8 +48,12 @@ pub(super) fn instruction(mark: Guide, frame: Option<(Mapping, Vec<[f64; 4]>)>) 
     };
     if let Some((map, avoid)) = frame
         && let Some((shape, coords, (x, y))) = project(&mark, map)
+        && let [left, top, width, height] = client.unwrap_or(map.region)
+        && x >= left
+        && y >= top
+        && x < left + width
+        && y < top + height
     {
-        let [left, top, width, height] = map.region;
         let column = ((x - left) * 3. / width) as usize;
         let row = ((y - top) * 3. / height) as usize;
         let area = [
@@ -63,11 +67,12 @@ pub(super) fn instruction(mark: Guide, frame: Option<(Mapping, Vec<[f64; 4]>)>) 
             "bottom center",
             "bottom right",
         ][row * 3 + column];
-        let direction = format!("Look for {target} near the {area} of the shared display.");
-        return json!({"type":"guide","shape":shape,"coords":coords,"label":label,"direction":direction,"region":map.region,"avoid":avoid});
+        let surface = if client.is_some() { "app window" } else { "display" };
+        let direction = format!("Look for {target} near the {area} of the shared {surface}.");
+        return json!({"type":"guide","shape":shape,"coords":coords,"label":label,"direction":direction,"region":client.unwrap_or(map.region),"private":client.is_some(),"avoid":avoid});
     }
     let direction = if label.is_empty() {
-        "Follow the answer above. Share the full display again to refresh the target.".to_owned()
+        "Follow the answer above. The location could not be verified.".to_owned()
     } else {
         format!("Look for {target}. Its location could not be verified.")
     };
@@ -79,12 +84,35 @@ mod tests {
     use super::*;
     use freefall_client_core::lines::guide;
     #[test]
+    fn private_guide_maps_the_crop_then_limits_the_layer_to_the_active_client() {
+        let map = Mapping {
+            region: [100., 50., 900., 600.],
+            frame: [1800, 1200],
+        };
+        let client = [400., 250., 400., 300.];
+        let event = |s| instruction(guide(s).unwrap(), Some((map, vec![])), Some(client));
+        let point = event("point 650 450");
+        assert_eq!(point["coords"], json!([425.25, 275.25]));
+        assert_eq!(point["region"], json!(client));
+        assert_eq!(point["private"], true);
+        assert!(point["direction"].as_str().unwrap().contains("top left"));
+        assert!(event("point 100 50").get("region").is_none());
+    }
+
+    #[test]
+    fn stale_guide_does_not_ask_to_widen_sharing() {
+        let event = instruction(guide("circle 100 100 10").unwrap(), None, None);
+        assert!(event.get("coords").is_none());
+        assert!(event["direction"].as_str().unwrap().contains("could not be verified"));
+    }
+
+    #[test]
     fn guide_and_input_agree_on_offset_fractional_frames() {
         let map = Mapping {
             region: [-1200., -30., 1200., 800.],
             frame: [1800, 1200],
         };
-        let event = |s| instruction(guide(s).unwrap(), Some((map, vec![])));
+        let event = |s| instruction(guide(s).unwrap(), Some((map, vec![])), None);
         assert_eq!(event("point 40, 18: 'Here'")["label"], "Here");
         for length in [120, 121] {
             assert_eq!(
@@ -106,7 +134,7 @@ mod tests {
         for s in ["arrow 0 1 1800 10", "circle 2 2 10", "highlight 0 0 1801 5"] {
             assert!(event(s).get("region").is_none());
         }
-        let stale = instruction(guide("point 1 2 \"File\"").unwrap(), None);
+        let stale = instruction(guide("point 1 2 \"File\"").unwrap(), None, None);
         assert!(stale["direction"].as_str().unwrap().contains("File") && stale.get("region").is_none());
         for s in [
             "clear all",

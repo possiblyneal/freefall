@@ -800,12 +800,26 @@ def test_private_background_window_instructions(prefs):
                 text = " ".join(w.text() for w in labels)
                 assert "App to share" in text
                 assert "Background" in text and "one visible window" in text and "no screen pixels" in text
-                assert "portal cannot" in text and "Guide" in text
+                assert "KWin" in text and "Guide" in text and "Ctrl+Shift+F12" in text
                 for field in labels:
                     if field.wordWrap():
                         assert field.height() >= field.heightForWidth(field.width()), field.text()
     finally:
         settings.close()
+
+
+def test_private_foreground_modes_use_new_kwin_approval(prefs):
+    prefs.set("provider", "openai")
+    prefs.set("private", True)
+    prefs.set("app", "Editor")
+    prefs.set("drive_consent", True)
+    for mode in ("guide", "drive"):
+        prefs.set("mode", mode)
+        assert prefs.start()["private_pixels"]
+        summary = prefs.consent_summary()
+        assert all(word in summary for word in ("KWin", "Editor", "dialogs", "Ctrl+Shift+F12"))
+    prefs.set("mode", "background")
+    assert not prefs.start()["private_pixels"]
 
 
 def test_private_window_pixels_require_explicit_choice(prefs):

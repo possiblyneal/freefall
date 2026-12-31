@@ -106,10 +106,14 @@ class Layers(QObject):
             window.deleteLater()
         self.windows.clear()
 
-    def show(self, region, box, draw, duration):
+    def show(self, region, box, draw, duration, *, private=False):
         if not box or not region.contains(box):
             return False
-        screens = [s for s in QApplication.screens() if QRectF(s.geometry()) == region]
+        screens = [
+            s
+            for s in QApplication.screens()
+            if (QRectF(s.geometry()).contains(region) if private else QRectF(s.geometry()) == region)
+        ]
         if len(screens) != 1 or QApplication.platformName() not in ("wayland", "offscreen"):
             return False
         screen = screens[0]
@@ -140,8 +144,8 @@ class Layers(QObject):
             return False
         window = self.component.createWithInitialProperties(
             dict(
-                offsetX=round(box.x() - region.x()),
-                offsetY=round(box.y() - region.y()),
+                offsetX=round(box.x() - screen.geometry().x()),
+                offsetY=round(box.y() - screen.geometry().y()),
                 picture=QUrl("data:image/png;base64," + bytes(buffer.data().toBase64()).decode()),
                 width=size.width(),
                 height=size.height(),
@@ -202,6 +206,9 @@ class Layers(QObject):
         bounds = path.boundingRect().adjusted(-4, -4, 4, 4)
         if label:
             bounds = bounds.united(label)
+        private = event.get("private", False)
+        if private and not region.contains(path.boundingRect()):
+            return False
         box = QRectF(bounds.toAlignedRect()).intersected(region)
         if box.isEmpty() or any(box.intersects(r) for r in avoid):
             return False
@@ -218,4 +225,4 @@ class Layers(QObject):
                 p.drawRoundedRect(label, 6, 6)
                 p.drawText(label, Qt.AlignCenter, text)
 
-        return self.show(region, box, draw, 8000)
+        return self.show(region, box, draw, 8000, private=private)

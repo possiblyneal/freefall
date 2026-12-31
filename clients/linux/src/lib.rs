@@ -8,11 +8,9 @@
 //!   `_NET_WM_PID` plus the /proc start time) onto a black frame, and fails
 //!   closed: a window shows only after the Damage extension reports the app
 //!   drew into it. Drive-mode input with XTest. Esc twice from XInput2 raw events.
-//! - Wayland ([`portal_dbus`]): the ScreenCast portal (monitor source for full
-//!   screen, Private Background uses AT-SPI without pixels) with frames from PipeWire
-//!   (`pipewire` feature); the user's choice is remembered with a restore
-//!   token ([`restore`]); drive-mode input through the RemoteDesktop portal;
-//!   the GlobalShortcuts portal binds a stop shortcut that stops everything.
+//! - Wayland ([`portal_dbus`]): full-screen capture uses ScreenCast and PipeWire.
+//!   Private pixels require KWin approval. Private Background defaults to
+//!   AT-SPI controls only. Drive requires RemoteDesktop and a Stop shortcut.
 //! - A stop on any desktop ([`stopfile`]): `freefall-linux stop` or SIGUSR1,
 //!   for desktops that bind no stop shortcut (GNOME without an app id or
 //!   before 48, Hyprland).
@@ -375,14 +373,14 @@ mod linux {
         let mut monitors = Vec::new();
         // KDE window streams carry no process identity. Never substitute a
         // monitor for a Private request or switch accessibility on for it.
-        if matches!(server, DisplayServer::Wayland) && private.is_some() && mode != Mode::Background {
-            return Err("Private mode needs a verified window owner. This portal does not identify the selected process. Continue without sharing.".into());
+        if matches!(server, DisplayServer::Wayland) && private.is_some() && mode == Mode::DryRun {
+            return Err("Private Dry Run is unavailable on Wayland.".into());
         }
         // The separate Wayland masking probe never enables accessibility.
         let mut atspi = match private {
             Some(_) if matches!(server, DisplayServer::Wayland) => Some(
                 atspi_dbus::DbusSource::without_enabling()
-                    .map_err(|_| "Private Background needs AT-SPI. Enable accessibility and reconnect.")?,
+                    .map_err(|_| "Private sharing needs AT-SPI. Enable accessibility and reconnect.")?,
             ),
             Some(_) => Some(
                 atspi_dbus::DbusSource::connect()
@@ -441,35 +439,56 @@ mod linux {
                             .flat_map(|c| &c.names)
                             .any(|n| guard::manager(n))
                     {
-                        return Err("Private Background cannot control a password manager".into());
+                        return Err("Private sharing cannot control a password manager".into());
                     }
-                    let mut ax = ax::AtspiAx::new(src, Box::new(probe));
-                    use crate::window::LinkWindow;
-                    let link;
-                    let capture: Box<dyn freefall_client_core::backend::Capture> = if private_pixels {
-                        let pixels = crate::window::VisualCapture::start(owner)?;
-                        link = LinkWindow::Visual(owner, pixels.layout.clone());
-                        ax.visual = Some(pixels.layout.clone());
-                        Box::new(pixels)
+                    if matches!(mode, Mode::Guide | Mode::Drive) {
+                        let mut pixels = crate::window::VisualCapture::start(owner, mode)?;
+                        let input: Box<dyn Input> = if mode == Mode::Drive {
+                            let devices = std::rc::Rc::new(portal_dbus::Portal::connect()?.start(Some(name), true)?);
+                            pixels.devices = Some(devices.clone());
+                            Box::new(portal_dbus::RemoteInput::new(devices, pixels.guard.clone())?)
+                        } else {
+                            Box::new(input::ElementsOnly)
+                        };
+                        // No separate accessibility action path around the live guard.
+                        (
+                            Some(owner),
+                            Backends {
+                                capture: Box::new(pixels),
+                                ax: Box::new(NoAccessibility),
+                                input,
+                                probe: Box::new(ProcProbe),
+                            },
+                        )
                     } else {
-                        let window = crate::window::Window::resolve(&mut ax.src, owner, &ProcProbe)?;
-                        link = LinkWindow::Controls(window.clone());
-                        ax.window = Some(window.clone());
-                        Box::new(crate::window::Controls::new(window)?)
-                    };
-                    let input = crate::window::NoDesktopInput {
-                        window: link,
-                        src: ax.src.clone(),
-                    };
-                    (
-                        Some(owner),
-                        Backends {
-                            capture,
-                            ax: Box::new(ax),
-                            input: Box::new(input),
-                            probe: Box::new(ProcProbe),
-                        },
-                    )
+                        let mut ax = ax::AtspiAx::new(src, Box::new(probe));
+                        use crate::window::LinkWindow;
+                        let link;
+                        let capture: Box<dyn freefall_client_core::backend::Capture> = if private_pixels {
+                            let pixels = crate::window::VisualCapture::start(owner, mode)?;
+                            link = LinkWindow::Visual(owner, pixels.layout.clone());
+                            ax.visual = Some(pixels.layout.clone());
+                            Box::new(pixels)
+                        } else {
+                            let window = crate::window::Window::resolve(&mut ax.src, owner, &ProcProbe)?;
+                            link = LinkWindow::Controls(window.clone());
+                            ax.window = Some(window.clone());
+                            Box::new(crate::window::Controls::new(window)?)
+                        };
+                        let input = crate::window::NoDesktopInput {
+                            window: link,
+                            src: ax.src.clone(),
+                        };
+                        (
+                            Some(owner),
+                            Backends {
+                                capture,
+                                ax: Box::new(ax),
+                                input: Box::new(input),
+                                probe: Box::new(ProcProbe),
+                            },
+                        )
+                    }
                 } else {
                     let guard = std::rc::Rc::new(guard::Guard::connect()?);
                     let mut session = portal_dbus::Portal::connect()?.start(None, mode == Mode::Drive)?;
@@ -526,7 +545,7 @@ mod linux {
         }
     }
 
-    /// Full screen: no target, so no app's tree is ever read.
+    /// No accessibility action table for full screen or Private Guide and Drive.
     struct NoAccessibility;
 
     impl Accessibility for NoAccessibility {
