@@ -640,6 +640,13 @@ fn same_scene(before: &Evidence, after: &Evidence) -> bool {
         && before.secure == after.secure
 }
 
+fn retry_layer_change(before: &Evidence, after: &Evidence, retries: u8) -> bool {
+    retries < 2
+        && before.focus == after.focus
+        && !after.secure
+        && (before.own != after.own || before.drawings != after.drawings || (retries > 0 && same_scene(before, after)))
+}
+
 // KWin stamps the buffer at submission with the last completed presentation.
 // Advancing a stable baseline on every ambiguous buffer would reject every
 // repaint on an otherwise idle screen. Changes always need a new baseline.
@@ -931,10 +938,7 @@ impl PortalCapture {
             // Mapping a Freefall layer changes KWin's scene. Discard that
             // buffer and allow a repaint and a page flip before pausing.
             // Every replacement still needs two stable probes and masking.
-            let retry = retries < 2
-                && before.focus == after.focus
-                && !after.secure
-                && (before.own != after.own || (retries > 0 && same_scene(&before, &after)));
+            let retry = retry_layer_change(&before, &after, retries);
             let before_stamp = before.presented;
             self.before = Some(retry_baseline(before, after));
             self.hold = Some(if presented <= before_stamp {
@@ -2099,6 +2103,14 @@ mod guarded_tests {
         assert!(!jpeg.windows(10).any(|s| s == b"only local"));
         let mut layer = before.clone();
         layer.drawings = vec![[55., 5., 10., 10.]];
+        let mut idle = before.clone();
+        idle.secure = false;
+        let mut marked = layer.clone();
+        marked.secure = false;
+        assert!(!retry_layer_change(&idle, &layer, 0));
+        assert!(retry_layer_change(&idle, &marked, 0));
+        assert!(retry_layer_change(&marked, &idle, 0));
+        assert!(!retry_layer_change(&idle, &marked, 2));
         let mut later = layer.clone();
         later.presented = 15;
         for visible in [true, false] {
