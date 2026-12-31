@@ -10,7 +10,9 @@ pub(super) enum Pace {
 
 pub(super) struct Settling {
     action: Instant,
-    ready: bool,
+    // None while stable. Keep the sample until the next action or reset:
+    // the model can still be planning against this scene on an empty queue.
+    waiting_since: Option<Instant>,
     sample: Option<(Instant, Vec<u8>)>,
 }
 
@@ -22,7 +24,7 @@ impl Pace {
             Self::Careful(wait) => {
                 *wait = Some(Settling {
                     action: now,
-                    ready: false,
+                    waiting_since: Some(now),
                     sample: None,
                 })
             }
@@ -42,16 +44,16 @@ impl Pace {
     }
 
     pub(super) fn settling(&self) -> bool {
-        matches!(self, Self::Careful(Some(wait)) if !wait.ready)
+        matches!(self, Self::Careful(Some(wait)) if wait.waiting_since.is_some())
     }
 
     pub(super) fn timed_out(&self) -> bool {
-        matches!(self, Self::Careful(Some(wait)) if !wait.ready && wait.action.elapsed() >= Duration::from_secs(2))
+        matches!(self, Self::Careful(Some(wait)) if wait.waiting_since.is_some_and(|start| start.elapsed() >= Duration::from_secs(2)))
     }
 
     pub(super) fn changed(&mut self) {
         if let Self::Careful(Some(wait)) = self {
-            wait.ready = false;
+            wait.waiting_since.get_or_insert_with(Instant::now);
             wait.sample = None;
         }
     }
@@ -65,7 +67,7 @@ impl Pace {
 
     /// Advance the post-action observation and report whether Careful
     /// needs a new baseline for positional commands.
-    pub(super) fn new_scene(&mut self, captured: Instant, pixels: &[u8], queued: bool) -> bool {
+    pub(super) fn new_scene(&mut self, captured: Instant, pixels: &[u8]) -> bool {
         match self {
             Self::Fast(Some(at)) if captured > *at => *self = Self::Fast(None),
             Self::Careful(Some(wait)) if captured > wait.action => {
@@ -79,18 +81,12 @@ impl Pace {
                         if captured.duration_since(*since) >= Duration::from_millis(200)
                             && captured.duration_since(wait.action) >= Duration::from_millis(450)
                         {
-                            // A later repaint can still invalidate queued
-                            // input before the next idle transport poll.
-                            if queued {
-                                wait.ready = true;
-                            } else {
-                                *self = Self::Careful(None);
-                            }
+                            wait.waiting_since = None;
                         }
                         return false;
                     }
                 }
-                wait.ready = false;
+                wait.waiting_since.get_or_insert_with(Instant::now);
                 wait.sample = Some((captured, pixels.to_vec()));
                 return true;
             }

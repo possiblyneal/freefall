@@ -899,11 +899,7 @@ impl<T: Transport> Client<T> {
         // another attempt to input that already waited out its deadline.
         if self.frames_held.is_none()
             && (self.queue.is_empty() || !self.pace.timed_out())
-            && self.pace.new_scene(
-                frame.captured.unwrap_or(grab_started),
-                &frame.jpeg,
-                !self.queue.is_empty(),
-            )
+            && self.pace.new_scene(frame.captured.unwrap_or(grab_started), &frame.jpeg)
         {
             // Dimensions alone do not protect a delayed click from landing
             // on different content in the same window.

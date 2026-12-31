@@ -3138,3 +3138,31 @@ fn careful_only_clicks_a_position_from_the_settled_scene() {
         assert_eq!(h.posted.borrow().len() == first, changed);
     }
 }
+
+#[test]
+fn careful_keeps_checking_the_scene_while_the_brain_plans() {
+    let (mut c, mut brain, h) = drive_session();
+    c.set_automation_speed(0);
+    command(&mut brain, &mut c, json!([cmd("a", "press a")]));
+    let first = h.posted.borrow().len();
+    let now = Instant::now();
+    for tick in 1..=4 {
+        let pixel = if tick < 3 { 1 } else { 2 };
+        *h.buffered.borrow_mut() = Some((now + Duration::from_millis(250 * tick), vec![pixel]));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        if tick == 3 {
+            brain.say(
+                "computer.commands",
+                json!({"cmds":[{"cmd_id":"b","line":"click 10 10","frame_seq":3,"mode":"drive"}]}),
+            );
+        }
+        c.pump(Duration::ZERO).unwrap();
+        assert_eq!(h.posted.borrow().len(), first);
+    }
+    assert_eq!(
+        brain.expect("computer.command.results")["results"][0]["error"],
+        "no_frame_mapping"
+    );
+}
