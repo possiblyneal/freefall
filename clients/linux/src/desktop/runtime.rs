@@ -82,6 +82,7 @@ impl Runtime {
             let result = match WsTransport::connect_desktop(url, Duration::from_secs(5), Duration::from_secs(2)) {
                 Ok(socket) => {
                     let mut client = Client::new(cfg.clone(), socket, backends);
+                    client.set_automation_speed(self.settings.speed.unwrap_or(1));
                     client.guide_layer(self.settings.guide_layer.then_some(self.settings.see_drawings));
                     let input = monitor.clone();
                     client.set_user_monitor(Box::new(move || input.borrow_mut().drain()));
@@ -353,7 +354,7 @@ impl Runtime {
             // The panel and Controls are sibling Qt windows. While the
             // panel has focus there is no unambiguous Wayland target.
             // poll_user above still handles revocation and Stop.
-            if !self.panel_open && frame.elapsed() >= Duration::from_millis(250) && !c.stopped() {
+            if !self.panel_open && frame.elapsed() >= c.desktop_capture_interval() && !c.stopped() {
                 frame = Instant::now();
                 c.capture_once()?;
                 if !self.guide_frames.is_empty() {

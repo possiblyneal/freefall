@@ -215,14 +215,15 @@ class Settings(QWidget):
         f = self.group("Behaviour")
         self.toggle(f, "Show the Freefall companion", "companion")
         f.addRow("Input mode", modes(self.p, lambda v: self.set("mode", v)))
-        speed = picker({0: "Careful", 1: "Normal", 2: "Fast"}, self.p["speed"], lambda _: None)
-        speed.setEnabled(False)
+        speed = picker({0: "Careful", 1: "Normal", 2: "Fast"}, self.p["speed"], lambda v: self.set("speed", v))
         f.addRow("Speed", speed)
         f.addRow(
             label(
-                "Speed adjustments are unavailable on Linux. Background opens apps, folders and links. Other actions need a verified Private app."
+                "Careful waits for the screen to settle between actions. Normal keeps the usual pace. "
+                "Fast checks for screen updates sooner. Safety checks stay on at every speed."
             )
         )
+        f.addRow(label("Background opens apps, folders and links. Other actions need a verified Private app."))
         f = self.group("Startup")
         path = (
             Path(QStandardPaths.writableLocation(QStandardPaths.ConfigLocation)) / "autostart/ai.freefall.app.desktop"

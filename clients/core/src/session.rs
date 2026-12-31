@@ -7,6 +7,8 @@
 
 mod background;
 mod desktop;
+mod pacing;
+use pacing::Pace;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -317,6 +319,7 @@ struct Question {
 }
 
 pub struct Client<T: Transport> {
+    pace: Pace,
     interactive: bool,
     guide_layer: Option<bool>,
     guide_escape: bool,
@@ -422,6 +425,7 @@ impl<T: Transport> Client<T> {
             .filter(|_| cfg.platform.as_deref() == Some("linux"))
             .and_then(|target| b.probe.executable(target.pid));
         Client {
+            pace: Pace::Normal,
             interactive: false,
             guide_layer: None,
             guide_escape: false,
@@ -506,6 +510,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn record_action(&mut self) {
+        self.pace.action(Instant::now());
         if self.cfg.mode == Mode::Background {
             self.background_actions = self.background_actions.saturating_add(1);
         }
@@ -702,6 +707,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn discard_frame_context(&mut self) {
+        self.pace.changed();
         self.frames.clear();
         self.frame_focus.clear();
         self.tables.clear();
@@ -782,6 +788,9 @@ impl<T: Transport> Client<T> {
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
         if self.b.capture.unchanged() {
+            // An idle Wayland stream has no new pixels. Ask for a verified
+            // repaint on the next tick instead of counting a cached frame.
+            self.refresh_before_capture |= self.pace.settling();
             self.report_desktop()?;
             return Ok(false);
         }
@@ -847,6 +856,12 @@ impl<T: Transport> Client<T> {
         if self.frames.back().is_some_and(|(_, old)| old != &mapping) || self.last_keep != plan.keep {
             self.discard_frame_context();
         }
+        if self.pace.watching() && self.frame_focus.back().map(|(_, f)| f) != focus.as_ref() {
+            // Switching away and back must not authorize an old key, even
+            // when both windows paint identical pixels.
+            self.frame_focus.clear();
+            self.pace.changed();
+        }
         self.seq += 1;
         let seq = self.seq;
         if let Some(focus) = focus {
@@ -879,6 +894,20 @@ impl<T: Transport> Client<T> {
         }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size, frame.captured.is_some())?;
+        }
+        // Capture precedes the queue pump. A late repaint must not grant
+        // another attempt to input that already waited out its deadline.
+        if self.frames_held.is_none()
+            && (self.queue.is_empty() || !self.pace.timed_out())
+            && self.pace.new_scene(
+                frame.captured.unwrap_or(grab_started),
+                &frame.jpeg,
+                !self.queue.is_empty(),
+            )
+        {
+            // Dimensions alone do not protect a delayed click from landing
+            // on different content in the same window.
+            self.frames.retain(|(id, _)| *id == seq);
         }
         Ok(self.frames_held.is_none())
     }
@@ -925,6 +954,8 @@ impl<T: Transport> Client<T> {
                 },
             );
         }
+        // Controls-only Private sessions use a constant placeholder image.
+        self.pace.changed();
         self.table_since = seq;
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
@@ -1153,6 +1184,7 @@ impl<T: Transport> Client<T> {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
+                    self.pace.reset();
                     self.takeover_pending = false;
                     self.approved = None;
                     self.pending_insert = None;
@@ -1167,6 +1199,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => {
+                self.pace.reset();
                 self.pending_insert = None;
                 self.release_input();
                 self.queue.clear();
@@ -1337,6 +1370,31 @@ impl<T: Transport> Client<T> {
                 break;
             }
             let parsed = lines::parse(&c.line);
+            if self.pace.settling()
+                && !self.stopped
+                && self.pending.is_none()
+                && !self.takeover_pending
+                && parsed
+                    .as_ref()
+                    .is_ok_and(|line| line.posts_input() && !matches!(line, Line::Release { .. }))
+                && self.b.input.held().is_empty()
+            {
+                if self.pace.timed_out() {
+                    self.pending_insert = None;
+                    self.insert_approval = None;
+                    self.approved = None;
+                    self.field = None;
+                    let at = self.now();
+                    self.finished.extend(self.queue.drain(..).map(|cmd| CommandResult {
+                        cmd_id: cmd.cmd_id,
+                        ok: false,
+                        at,
+                        error: Some("bad_command: screen did not settle".into()),
+                        observed: None,
+                    }));
+                }
+                break;
+            }
             if let Ok(Line::Wait { ms }) = parsed
                 && !self.stopped
             {
@@ -1814,6 +1872,7 @@ impl<T: Transport> Client<T> {
             let via = if self.cfg.mode == Mode::DryRun {
                 "dry-run"
             } else {
+                self.pace.action(Instant::now());
                 "workspace"
             };
             return Ok(json!({"via":via,"open":kind}));
@@ -2025,6 +2084,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn interrupt(&mut self, scope: NackScope) -> Result<(), String> {
+        self.pace.reset();
         self.pending_insert = None;
         if self.interactive && matches!(scope, NackScope::Escape) {
             // A command already on the wire may arrive after the user

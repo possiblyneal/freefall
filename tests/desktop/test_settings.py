@@ -878,3 +878,27 @@ def test_drawing_visibility_is_opt_in_and_never_enables_private_sharing(prefs):
     prefs.set("app", "kate")
     assert not prefs.start()["see_drawings"]
     assert "drawings" in prefs.consent_summary()
+
+
+def test_speed_choice_reaches_worker_after_restart(prefs):
+    from PySide6.QtWidgets import QComboBox
+
+    app = QApplication.instance() or QApplication([])
+    changes = []
+    view = Settings(prefs, lambda: changes.append(prefs.start()["speed"]), lambda: None)
+    view.open_page("General")
+    speed = next(box for box in view.findChildren(QComboBox) if box.findText("Careful") >= 0)
+    assert speed.isEnabled()
+    assert speed.currentText() == "Normal"
+    for choice in (0, 2, 1):
+        speed.setCurrentIndex(speed.findData(choice))
+        speed.activated.emit(speed.currentIndex())
+        app.processEvents()
+        prefs.store.sync()
+        fresh = config.Preferences(QSettings(prefs.store.fileName(), QSettings.IniFormat))
+        assert fresh.start()["speed"] == choice
+    assert changes == [0, 2, 1]
+    view.close()
+    for broken in ("oops", -1, 3):
+        prefs.store.setValue("speed", broken)
+        assert prefs.start()["speed"] == 1
