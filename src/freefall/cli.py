@@ -91,6 +91,8 @@ def _apply_key_envs(cfg: Config, pairs: list[str] | None) -> None:
 def _config_from_args(args) -> Config:
     overrides = {
         "provider": getattr(args, "provider", None),
+        "escalate_model": getattr(args, "escalate_model", None),
+        "planner_tools": getattr(args, "planner_tools", None),
         "decider": getattr(args, "decider", None),
         "max_turns": getattr(args, "max_turns", None),
         "fps": getattr(args, "fps", None),
@@ -165,12 +167,32 @@ def _key_vendor(spec: str) -> str | None:
     }.get(vendor, vendor)
 
 
-def _vendor_has_key(cfg: Config, spec: str) -> bool:
+def _key_vendors(spec: str) -> list[str]:
+    """Every vendor whose key `spec` needs, in order, each once ([] = none).
+    One for most specs; split:<done spec>|<other spec> needs each half's."""
     vendor, rest = split_spec(spec)
-    if vendor == "split":  # each half reads its own key
-        return all(_vendor_has_key(cfg, half) for half in rest.split("|"))
+    if vendor == "split":
+        out: list[str] = []
+        for half in rest.split("|"):
+            out += [v for v in _key_vendors(half) if v not in out]
+        return out
     key_vendor = _key_vendor(spec)
-    return key_vendor is None or cfg.api_key(key_vendor) is not None
+    return [] if key_vendor is None else [key_vendor]
+
+
+def _vendor_has_key(cfg: Config, spec: str) -> bool:
+    return all(cfg.api_key(v) is not None for v in _key_vendors(spec))
+
+
+def _missing_key_envs(cfg: Config, spec: str) -> list[str]:
+    """The variable each key `spec` needs and lacks reads, each once."""
+    envs: list[str] = []
+    for vendor in _key_vendors(spec):
+        if cfg.api_key(vendor) is None:
+            env = (cfg.key_envs.get(vendor) or [KEY_ENV_FOR.get(vendor, "OPENAI_API_KEY")])[0]
+            if env not in envs:
+                envs.append(env)
+    return envs
 
 
 # ---------------------------------------------------------------------- doctor
@@ -430,8 +452,12 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     tag = selected_model.rsplit("/", 1)[-1].partition(":")[2].lower()
     local_ollama_model = selected_model if tag != "cloud" and not tag.endswith("-cloud") else ""
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
+    # A closed local port still fails in 0.5 s, but a running server gets 5 s
+    # to send its model list: Ollama with ~200 models takes over 2 s (public
+    # #1838). A configured remote address keeps the 0.5 s limit.
+    local_timeout = httpx.Timeout(5.0, connect=0.5)
     async with (
-        httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
+        httpx.AsyncClient(timeout=local_timeout, trust_env=False, transport=transport) as local_c,
         httpx.AsyncClient(timeout=0.5, transport=transport) as remote_c,
     ):
         for vendor in ("ollama", "lmstudio", "vllm"):
@@ -683,7 +709,8 @@ def _model_fixes(
     usable = bool(key_vendors) or bool(local_up)
     if not usable and sys.platform == "win32":
         fixes.append(
-            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
+            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell, start Ollama, or use your "
+            "ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
             "For an offline demo run freefall run --provider fake:demo --text hi"
         )
     elif not usable:
@@ -736,9 +763,9 @@ def doctor_notes(cfg: Config) -> list[str]:
     """Things that work but could be better. Not problems."""
     notes = []
     if not _vendor_has_key(cfg, cfg.decider):
-        # The variable this checker reads (GEMINI_API_KEY for gemini-decision).
-        vendor = _key_vendor(cfg.decider) or "openai"
-        env = (cfg.key_envs.get(vendor) or [KEY_ENV_FOR.get(vendor, "OPENAI_API_KEY")])[0]
+        # The variables this checker reads (GEMINI_API_KEY for gemini-decision;
+        # each missing half's for split:).
+        env = " and ".join(_missing_key_envs(cfg, cfg.decider))
         notes.append(
             f"The safety checker {cfg.decider} has no key, so Freefall uses the offline 'local' checker. "
             f"That works; set {env} for a smarter one."
@@ -877,10 +904,12 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     )
 
 
-def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
+def chatgpt_plan_check(cfg: Config, find=None, status=None, refusals=None, env=None) -> tuple[str, str | None]:
     """(status line, fix or None) for "Use my ChatGPT plan". Runs only
     `codex login status` and reports its category: never a token, never the
-    CLI's own output, and Codex's credential files are never opened."""
+    CLI's own output, and Codex's credential files are never opened. A Codex
+    the lookup refused is named with the reason, not hidden as "not found"
+    (public #3567)."""
     from .providers import chatgpt
 
     codex = (find or chatgpt.find_codex)(cfg)
@@ -889,6 +918,25 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
         if chatgpt.ownership_issue():
             line = "Codex CLI lookup skipped (file ownership checks unavailable on this platform)"
             fix = "Freefall cannot verify Codex CLI file ownership. Choose another provider."
+            return line, fix if selected else None
+        refused = (refusals or chatgpt.codex_refusals)(cfg)
+        if refused:
+            line = "Codex CLI found but not used: " + "; ".join(refused)
+            if sys.platform == "win32":
+                who = "you, SYSTEM or Administrators"
+                install = (
+                    "only you, SYSTEM and Administrators can change it (npm i -g "
+                    "@openai/codex in your own profile, or the Codex installer)"
+                )
+            else:
+                who = "you or root"
+                install = "only you or root can change it (for example, npm i -g @openai/codex)"
+            fix = (
+                f"Freefall runs only a Codex CLI it can check that nobody but {who} can change: "
+                + "; ".join(refused)
+                + f". Install Codex where {install}, or have the other account's entry "
+                "taken off that folder's permissions. codex_bin / FREEFALL_CODEX_BIN gets the same check."
+            )
             return line, fix if selected else None
         return (
             "Codex CLI not found (optional: lets Freefall use your ChatGPT plan, provider chatgpt:)",
@@ -904,7 +952,7 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     line = f"Codex CLI at {codex}, {words}" + ("; selected" if selected else "; use it with --provider chatgpt:")
     fix = None
     if selected and state in ("signed-out", "unknown"):
-        fix = f"The ChatGPT plan is selected but the Codex CLI is {words}. {chatgpt.SIGN_IN_HINT}"
+        fix = f"The ChatGPT plan is selected but the Codex CLI is {words}. {chatgpt.sign_in_hint(codex, env)}"
     return line, fix
 
 
@@ -1106,6 +1154,7 @@ async def _run_async(args, cfg: Config) -> int:
     from .capture.gate import ChangeGate
     from .capture.ring import FrameRing
     from .clock import SessionClock
+    from .consent import ensure_whole_screen_consent, live_sharing_line
     from .decide import get_decider
     from .providers import get_provider
     from .providers._http import aclose_all
@@ -1132,6 +1181,18 @@ async def _run_async(args, cfg: Config) -> int:
         decider_spec = "local"
     decider = get_decider(decider_spec, cfg)
     out(f"provider={provider.name} decider={getattr(decider, 'name', decider_spec)}")
+    consent_ok, _ = ensure_whole_screen_consent(
+        provider.name,
+        cfg,
+        accept=bool(getattr(args, "accept_whole_screen", False)),
+        emit=out,
+    )
+    if not consent_ok:
+        await aclose_all()
+        tele.close()
+        return 2
+    if split_spec(provider.name)[0] != "fake":
+        out(live_sharing_line(provider.name, cfg))
     tele.event(
         "session",
         version=__version__,
@@ -1205,6 +1266,7 @@ async def _run_async(args, cfg: Config) -> int:
         # does count (carry_sends in run_one below).
         return Brain(
             provider=provider,
+            escalation_provider=get_provider(cfg.escalate_model, cfg) if cfg.escalate_model else None,
             decider=decider,
             ring=ring,
             executor=executor,
@@ -1220,6 +1282,7 @@ async def _run_async(args, cfg: Config) -> int:
             # app first (issue #236). Live only: dry-run never asks.
             front_app=make_front_app() if live else None,
             config=BrainConfig(
+                planner_tools=cfg.planner_tools,
                 max_turns=cfg.turns_for("drive" if live else "dry-run"),
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
@@ -1228,6 +1291,8 @@ async def _run_async(args, cfg: Config) -> int:
                 coordinate_space=cfg.coordinate_space,
                 language=cfg.stt_language,
                 dry_run=not live,
+                # The CLI previews draw lines in a dry run but has no overlay to show them live.
+                draw=not live,
                 show_events=not args.quiet,
                 named_press=getattr(cfg, "named_press", True),
                 read_back=read_back[0],
@@ -1268,9 +1333,13 @@ async def _run_async(args, cfg: Config) -> int:
 
     texts = _task_texts(args)
     task_text = texts[0] if len(texts) == 1 else "\n".join(texts)
-    listed = queue.from_texts(texts)
     voice_task = None
     try:
+        try:
+            listed = queue.from_texts(texts)
+        except ValueError as exc:
+            out(f"{exc}; nothing was run")
+            return 2
         if args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
 
@@ -1360,7 +1429,11 @@ async def _run_async(args, cfg: Config) -> int:
         killswitch.trigger("Ctrl+C")
         raise
     finally:
-        executor.release_all()
+        released = executor.release_all()
+        if released:
+            out(f"released held input: {' '.join(e.describe() for e in released)}")
+        if executor.release_errors:
+            out(f"failed to release held input: {'; '.join(executor.release_errors)}")
         capturer.stop()
         if monitor:
             monitor.stop()
@@ -1817,9 +1890,16 @@ def build_parser() -> argparse.ArgumentParser:
         )
         sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
 
+    def planner_options(sp):
+        sp.add_argument(
+            "--escalate-model", help="Optional vendor:model for stuck turns (up to three in a row, five per task)"
+        )
+        sp.add_argument("--planner-tools", choices=("auto", "on", "off"), help="Native planner calls (default off)")
+        sp.add_argument("--provider", "--model", help="vendor:model, e.g. openrouter:openai/gpt-6.1-terra")
+
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
-    r.add_argument("--provider", help="vendor:model, e.g. openrouter:openai/gpt-6.1-terra")
+    planner_options(r)
     r.add_argument(
         "--decider",
         help="local | openai:gpt-6-luna | gemini-decision[:gemini-decision-2] | structured:<provider> | jev | nemotron",
@@ -1847,6 +1927,11 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
+    r.add_argument(
+        "--accept-whole-screen",
+        action="store_true",
+        help="confirm whole-screen sharing non-interactively (persists consent for this provider/model)",
+    )
     r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
@@ -1918,7 +2003,8 @@ def build_parser() -> argparse.ArgumentParser:
         "not send the token yet, so reach a remote brain through an SSH tunnel to its loopback port",
     )
     serve.add_argument("--port", type=int, default=8765)
-    for key in ("provider", "decider", "stt", "config"):
+    planner_options(serve)
+    for key in ("decider", "stt", "config"):
         serve.add_argument("--" + key)
     serve.add_argument(
         "--app-provider",

@@ -215,7 +215,7 @@ fn recipients_with_jobs(
 }
 
 /// The hosted services the brain sends to, as the consent step names them.
-/// Empty when everything stays on this computer.
+/// Empty when the brain reports only offline jobs or local endpoints.
 pub fn recipients(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     recipients_with_jobs(created, base_url)
         .into_iter()
@@ -227,7 +227,7 @@ pub fn recipients(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<St
 pub fn line(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>) -> String {
     let to = recipients_with_jobs(created, base_url);
     if to.is_empty() {
-        return "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
+        return "Connected to the brain. It reports no hosted services. A local server may forward requests to another computer."
             .into();
     }
     format!(
@@ -346,7 +346,7 @@ mod tests {
         );
         old.voice_local = Some(true);
         old.screen_local = Some(true);
-        assert!(line(&old, &none).starts_with("hosted services: none"));
+        assert_eq!(line(&old, &none), LOCAL_LINE);
     }
 
     #[test]
@@ -354,7 +354,7 @@ mod tests {
         let c = created("ollama:qwen2.5vl:7b", "local", "openai:gpt-4o-mini-transcribe", true);
         assert_eq!(
             line(&c, &none),
-            "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
+            "Connected to the brain. It reports no hosted services. A local server may forward requests to another computer."
         );
         let off = created("openrouter:google/gemini-3.1-flash-lite", "local", "off", false);
         assert_eq!(
@@ -412,8 +412,7 @@ mod tests {
         assert_eq!(brain_recipient("ws://localhost:8765/v1/session"), None);
     }
 
-    const LOCAL_LINE: &str =
-        "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer";
+    const LOCAL_LINE: &str = "Connected to the brain. It reports no hosted services. A local server may forward requests to another computer.";
 
     /// A brain started with `FREEFALL_OLLAMA_BASE_URL=https://ollama.example.com`
     /// in its own shell: this shell does not have it, the brain reports

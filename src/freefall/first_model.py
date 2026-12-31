@@ -21,7 +21,8 @@ step:
 3. Any other provider with a key, in the app's Settings order, unless its
    default model failed a safety check in the benchmark (Gemini 3.1 Flash
    Lite did, so a Gemini key alone never makes it the default).
-4. Ollama on this computer, when a vision model is already pulled.
+4. Ollama on this computer, when a vision model is already pulled (not a
+   `:cloud` or `-cloud` tag, which runs on Ollama's servers).
 5. The Demo model (`fake:demo`): no key, no network, dry run only.
 
 The slow checks (the Codex status command, Ollama's list) run only when no
@@ -123,9 +124,18 @@ def measured_safe_order(data: dict | None = None) -> list[str]:
     return [v for _, v in sorted(rows)]
 
 
+def ollama_cloud(name: str) -> bool:
+    """An Ollama cloud model (`gemma4:cloud`, `qwen3-vl:235b-cloud`): Ollama
+    passes its requests on to Ollama's servers. The brain's rule
+    (safety/egress.py `_ollama_cloud`), kept in step with
+    `Disclosure.isOllamaCloud`."""
+    return name.strip().lower().endswith((":cloud", "-cloud"))
+
+
 def vision_model(pulled: list[str]) -> str | None:
-    """The Local default when pulled, else the first pulled name that looks like a vision model."""
-    names = [n.strip() for n in pulled if n and n.strip()]
+    """The Local default when pulled, else the first pulled name that looks
+    like a vision model. A cloud tag is never one: it is not on this computer."""
+    names = [n.strip() for n in pulled if n and n.strip() and not ollama_cloud(n)]
     if LOCAL_DEFAULT in names:
         return LOCAL_DEFAULT
     for name in names:

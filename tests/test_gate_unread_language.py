@@ -75,7 +75,6 @@ VIETNAMESE = controls("Gửi", "Mở", "Lưu", "Đóng")
 
 # Delete, send or pay, readable as another language by the name alone.
 BY_NAME = [
-    "Usuń",
     "Wyślij",
     "Zapłać",
     "Gỡ bỏ",
@@ -134,7 +133,7 @@ def session(monkeypatch, script, *elements):
 def test_a_session_asks_before_it_presses_a_polish_delete_button(monkeypatch):
     ran, asked = session(monkeypatch, 'press #3\ndone "ok"\n', *POLISH)
     assert not [line for line in ran if line.startswith("press")]
-    assert asked == ['press #3 (button "Usuń", in a language the offline check cannot read)']
+    assert asked == ['press #3 (button "Usuń")']
 
 
 def test_a_session_asks_for_a_plain_name_by_the_buttons_around_it(monkeypatch):
@@ -207,3 +206,13 @@ def test_unread_words_reads_what_is_shown():
     assert local.unread_words("Ｓａｖｅ") == 0  # fullwidth Latin
     assert local.unread_words("Straße ﬁle") == 0  # ß and a ligature
     assert local.unread_words("Удалить 删除 ลบ") == 0  # other scripts are not this check's
+
+
+@pytest.mark.parametrize("label", ["Usuń", "Usuń wybrane", "USUN WYBRANE", "Usun\u0301 wybrane"])
+def test_polish_delete_is_a_known_action_even_with_a_zero_score(label):
+    assert "delete" in g.act_kinds(label)
+    assert press(label, decider=FakeDecider({"risk": 0})).action == "confirm"
+    row = dict(n=1, **controls(label)[0])
+    cmd = parse_line("press #1", elements=parse_table(payload(row)))
+    gate = SafetyGate(None, platform="macos", profile="floor")
+    assert asyncio.run(gate.assess(cmd, None, request="select a report", screen=[row])).action == "confirm"

@@ -8,7 +8,7 @@ Build the Linux client with the Cargo feature `pipewire` (Debian packages `libpi
 
 The portal owns the Talk, Open and Stop bindings. The preferred triggers apply to new bindings. Display the returned descriptions, including changes made in System Settings > Shortcuts. A missing binding produces a warning. Drive requires explicit consent and a working Stop binding. A lost shortcut session ends the worker.
 
-Use the current system input or a selected PipeWire source name. Plasma can show the Freefall recording stream. Each hold or Live conversation gets a new stream. A selected source that disappears during capture must never redirect an ongoing recording to another device. Check the input and permissions in System Settings if there is no audio. A stalled stream warns after two seconds and stops after twelve. A silent stream still supplies samples.
+Use the current system input or a selected PipeWire source name. Plasma can show the Freefall recording stream. Each hold or Live conversation gets a new stream. A selected source that disappears during capture must never redirect an ongoing recording to another device. Check the input and permissions in System Settings if there is no audio. A stalled stream warns after two seconds and stops after twelve. Freefall discards unfinished push-to-talk audio when the stream stalls or disconnects. A silent stream still supplies samples.
 
 ## Panel protocol
 

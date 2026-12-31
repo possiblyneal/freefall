@@ -27,7 +27,7 @@ fn none(_: &str) -> Option<String> {
 #[test]
 fn a_remote_brain_that_says_screen_local_is_named_not_local() {
     let line = disclosure::line_for(&created(), &none, REMOTE_BRAIN);
-    assert!(!line.contains("stay on this computer"), "labelled local: {line}");
+    assert!(!line.contains("reports no hosted services"), "labelled local: {line}");
     assert!(line.contains("gpu-box.lan"), "host not named: {line}");
     let to = disclosure::recipients_for(&created(), &none, REMOTE_BRAIN);
     assert!(to.iter().any(|r| r.contains("gpu-box.lan")), "{to:?}");

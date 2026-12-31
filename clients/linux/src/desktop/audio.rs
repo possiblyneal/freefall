@@ -103,12 +103,18 @@ impl Recording {
                 return Err(UNAVAILABLE);
             }
             let lose = device == Some("fixture:lost");
+            let stall = device == Some("fixture:stalled");
             std::thread::Builder::new()
                 .spawn(move || {
                     let tone: Vec<u8> = (0..960)
                         .flat_map(|i| if i % 48 < 24 { 8192i16 } else { -8192i16 }.to_le_bytes())
                         .collect();
                     for i in 0.. {
+                        if stall && i == 5 {
+                            // Keep the channel connected past the microphone timeout.
+                            std::thread::sleep(Duration::from_secs(16));
+                            break;
+                        }
                         if (lose && i == 5) || tx.send(tone.clone()).is_err() {
                             break;
                         }

@@ -117,7 +117,7 @@ def run(
     brain.executor.execute = execute
     task = "Append result to Name then open Inbox" if new_table == "updated" else "open search results"
     result = asyncio.run(brain.run(task))
-    second = planner.calls[1]["messages"][1].content if len(planner.calls) > 1 else ""
+    second = planner.calls[1]["messages"][-1].content if len(planner.calls) > 1 else ""
     judged = [c["text"] for c in decider.calls if "step_done" in c["questions"]]
     return result, planner, second, judged
 
@@ -154,8 +154,9 @@ def test_a_table_read_before_the_post_action_frame_keeps_the_refusal():
 
 
 def test_a_frame_captured_before_the_click_backs_nothing():
+    # Never judged; with no frame after the click, no new plan either (#2840).
     result, planner, second, judged = run(captured=1.4)
-    assert len(planner.calls) == 2 and REFUSED in second and not judged
+    assert len(planner.calls) == 1 and result.status == "unverified" and not judged
 
 
 def test_no_post_action_frame_backs_nothing():
@@ -188,13 +189,15 @@ def test_linux_background_press_requires_a_fresh_change_on_the_target(monkeypatc
         assert result.status != "done" and REFUSED in second and not judged
 
 
-def test_linux_background_press_with_cached_pixels_needs_a_post_action_read(monkeypatch):
+def test_linux_background_press_needs_a_post_action_frame_even_with_a_fresh_read(monkeypatch):
     as_brain_host(monkeypatch, "linux")
-    result, _, _, judged = run(linux=True, captured=1.2, read_t=1.8)
-    assert result.status == "done" and judged and "3 results" in judged[-1]
-    for read_t in (None, 1.4, 1.5):
-        result, _, second, judged = run(linux=True, captured=1.2, read_t=read_t)
-        assert result.status != "done" and REFUSED in second and not judged
+    # Even a fresh table cannot make pre-action pixels evidence that the
+    # click worked. Do not judge those pixels or repeat the action.
+    for read_t in (None, 1.4, 1.5, 1.8):
+        result, planner, _, judged = run(linux=True, captured=1.2, read_t=read_t)
+        assert result.status == "unverified" and not judged
+        assert "no screen captured after" in result.error
+        assert len(planner.calls) == 1
 
 
 def test_verified_linux_write_never_prompts_for_another_copy(monkeypatch):
@@ -240,20 +243,19 @@ def test_verified_linux_edit_survives_unrelated_refresh_and_field_renumbering(mo
     assert writes == ["result"] * count
 
 
-@pytest.mark.parametrize("tail", ["", "\npress ctrl+a", '\npress ctrl+a\ntype #4 "result"'])
-@pytest.mark.parametrize("split", [False, True])
-def test_linux_local_binding_only_prepares_a_replacement(monkeypatch, tail, split):
+@pytest.mark.parametrize(("count", "split"), [(1, 0), (1, 1), (2, 0), (2, 2), (3, 0), (3, 1), (3, 2), (3, 3)])
+def test_linux_local_binding_only_prepares_a_replacement(monkeypatch, count, split):
     as_brain_host(monkeypatch, "linux")
-    replace = "type #4" in tail
-    lines = "focus #4" + tail
-    done = 'done "Finished"\n'
+    replace = count == 3
+    lines = ["focus #4\n", "press ctrl+a\n", 'type #4 "result"\n'][:count] + ['done "Finished"\n']
+    turns = ["".join(lines[:split]), "".join(lines[split:])] if split else ["".join(lines)]
     brain, _, _, _ = _live(
-        [lines + "\n", done] if split else [lines + "\n" + done],
+        turns,
         decider=FakeDecider({"risk": 0, "step_done": 0.9}),
         background=True,
         platform="linux",
         early_done_threshold=0.8 if split else None,
-        verify_done=split,
+        verify_done=bool(split),
         max_turns=2,
     )
     brain.elements = ElementStore()
@@ -270,14 +272,15 @@ def test_linux_local_binding_only_prepares_a_replacement(monkeypatch, tail, spli
         issued.append(res.via)
         res.observed = {"via": res.via, "verified": cmd.verb == "el_type"}
         t = brain.clock.now()
-        brain.ring.push(Frame(frame.jpeg, *SIZE, t, display=DISPLAY, changed=False, meta={"captured": 1.6}))
+        captured = 1.6 if cmd.verb == "el_type" else 1.4
+        brain.ring.push(Frame(frame.jpeg, *SIZE, t, display=DISPLAY, changed=False, meta={"captured": captured}))
         brain.elements.receive(dict(table="t1", frame_seq=brain.ring.seq, frame=list(SIZE), unchanged=True))
         res.posted_client_t, res.posted_t = 1.5, t + 0.05
         return res
 
     brain.executor.execute = execute
     result = asyncio.run(brain.run("Replace the Search field" if replace else "Select the Search field"))
-    assert issued == ["ax-bind", "ax-bind-all", "ax-value"][: len(lines.splitlines())]
+    assert issued == ["ax-bind", "ax-bind-all", "ax-value"][:count]
     if replace:
         assert result.status == ("done" if split else "unverified")
     else:

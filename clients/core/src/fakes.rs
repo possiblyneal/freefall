@@ -196,6 +196,9 @@ pub struct FakeAccessibility {
     /// Every tree read fails with this error while it is set (a timeout, a
     /// dead AT-SPI bus).
     pub fail: Rc<RefCell<Option<String>>>,
+    /// Every `act` call fails with this error while it is set (a read-only
+    /// field, no press action, a dead bus).
+    pub act_fail: Rc<RefCell<Option<String>>>,
 }
 
 impl Accessibility for FakeAccessibility {
@@ -214,6 +217,9 @@ impl Accessibility for FakeAccessibility {
         Ok(self.tree.borrow().clone())
     }
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        if let Some(e) = self.act_fail.borrow().clone() {
+            return Err(e);
+        }
         let name = element.title.clone().or(element.label.clone()).unwrap_or_default();
         self.acted.borrow_mut().push((name, action.clone()));
         if let Some(e) = self.action_error.borrow().clone() {
@@ -237,6 +243,13 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// Every `frame_sent` call, as (seq, oldest kept).
+    pub frames_sent: Rc<RefCell<Vec<(u32, u32)>>>,
+    /// Every `check_frame` call, by seq.
+    pub frames_checked: Rc<RefCell<Vec<u32>>>,
+    /// Frames whose window or control under the point has changed since:
+    /// `check_frame` refuses lines planned on them with `stale_target`.
+    pub stale_frames: Rc<RefCell<Vec<u32>>>,
 }
 
 impl Input for FakeInput {
@@ -279,6 +292,16 @@ impl Input for FakeInput {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
     }
+    fn frame_sent(&mut self, seq: u32, oldest_kept: u32) {
+        self.frames_sent.borrow_mut().push((seq, oldest_kept));
+    }
+    fn check_frame(&mut self, seq: u32, _events: &[PlannedEvent]) -> Result<(), String> {
+        self.frames_checked.borrow_mut().push(seq);
+        if self.stale_frames.borrow().contains(&seq) {
+            return Err("stale_target".into());
+        }
+        Ok(())
+    }
 }
 
 impl FakeInput {
@@ -319,10 +342,14 @@ pub struct FakeHandles {
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub ax_fail: Rc<RefCell<Option<String>>>,
+    pub ax_act_fail: Rc<RefCell<Option<String>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub frames_sent: Rc<RefCell<Vec<(u32, u32)>>>,
+    pub frames_checked: Rc<RefCell<Vec<u32>>>,
+    pub stale_frames: Rc<RefCell<Vec<u32>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
     pub password_manager_targets: Rc<RefCell<Vec<Option<u32>>>>,
@@ -368,10 +395,14 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
         ax_fail: ax.fail.clone(),
+        ax_act_fail: ax.act_fail.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        frames_sent: input.frames_sent.clone(),
+        frames_checked: input.frames_checked.clone(),
+        stale_frames: input.stale_frames.clone(),
         alive: probe.alive.clone(),
         password_managers: capture.password_managers.clone(),
         password_manager_targets: capture.password_manager_targets.clone(),

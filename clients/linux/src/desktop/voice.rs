@@ -292,17 +292,7 @@ impl Voice {
         match health {
             Health::Healthy => {}
             Health::Warn => emit(json!({"type":"microphone_warning","message":"No microphone audio"})),
-            Health::Stop => {
-                if live {
-                    self.end_live(c)?;
-                    error("Microphone stopped: Live is off");
-                } else {
-                    self.pending = None;
-                    self.release(c, None)?;
-                    error("Microphone stopped: no sound");
-                }
-            }
-            Health::Failed => {
+            Health::Stop | Health::Failed => {
                 // The brain buffers push-to-talk until release. An escape
                 // NACK discards partial audio without transcribing it.
                 if live {
@@ -311,7 +301,13 @@ impl Voice {
                     self.discard(false);
                     c.pause_work()?;
                 }
-                error("Microphone unavailable");
+                error(if health == Health::Failed {
+                    "Microphone unavailable"
+                } else if live {
+                    "Microphone stopped: Live is off"
+                } else {
+                    "Microphone stopped: no sound"
+                });
             }
         }
         Ok(())

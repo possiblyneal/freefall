@@ -177,11 +177,18 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
-// Keep coordinate mappings (not pixels) for slow local planners. The brain
-// still checks whether the screen changed before dispatching a command.
-const KEEP_FRAMES: usize = 128;
-// Retaining coordinate mappings longer must not extend password input approval.
-const SECURE_INPUT_FRAMES: usize = 16;
+/// Frames a pointer line can still name. Frames go out up to 4 times a
+/// second and a model can think for a minute, so a click planned on any of
+/// these still maps (public #2741). Only a mapping is kept (about 40 bytes a
+/// frame). In full-screen Drive mode the input backend checks that the window
+/// and control under the point are still the ones of that frame before it
+/// clicks (`Input::check_frame`); Private and Background mode stay on the
+/// bound target.
+pub const KEEP_FRAMES: usize = 256;
+/// Frames keys and text into a password field may still name: the newest 16,
+/// as before KEEP_FRAMES was raised. Credentials are only typed against a
+/// frame the user just saw.
+pub const SECRET_KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 /// How long after a command a focus read is sent again: the brain counts a
 /// `client.state` focus only once it arrives 1.2 s after a line that may
@@ -849,9 +856,16 @@ impl<T: Transport> Client<T> {
         }
         self.seq += 1;
         let seq = self.seq;
+        // Linux checks window ownership but cannot compare a control with
+        // its original frame. Retain the shorter full-screen Drive limit.
+        let keep = if self.cfg.platform.as_deref() == Some("linux") && self.checks_frame_layout() {
+            128
+        } else {
+            KEEP_FRAMES
+        };
         if let Some(focus) = focus {
             self.frame_focus.push_back((seq, focus));
-            if self.frame_focus.len() > KEEP_FRAMES {
+            if self.frame_focus.len() > keep {
                 self.frame_focus.pop_front();
             }
         }
@@ -874,8 +888,12 @@ impl<T: Transport> Client<T> {
         self.send(ev::FRAME_META, &meta)?;
         self.frames.push_back((seq, mapping));
         self.last_keep = plan.keep;
-        while self.frames.len() > KEEP_FRAMES {
+        while self.frames.len() > keep {
             self.frames.pop_front();
+        }
+        if self.checks_frame_layout() {
+            let oldest = self.frames.front().map_or(seq, |(s, _)| *s);
+            self.b.input.frame_sent(seq, oldest);
         }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size, frame.captured.is_some())?;
@@ -922,6 +940,7 @@ impl<T: Transport> Client<T> {
                     unchanged: Some(true),
                     offscreen: None,
                     read_t: None,
+                    menu_bar: None,
                 },
             );
         }
@@ -948,6 +967,7 @@ impl<T: Transport> Client<T> {
                 unchanged: None,
                 offscreen: (!offscreen.is_empty()).then_some(offscreen),
                 read_t,
+                menu_bar: None,
             },
         )
     }
@@ -1239,6 +1259,7 @@ impl<T: Transport> Client<T> {
                     frame: None,
                     windows: None,
                     hit: None,
+                    table: None,
                 };
                 if self.b.capture.privacy_hold().is_some() {
                     self.discard_frame_context();
@@ -1301,6 +1322,7 @@ impl<T: Transport> Client<T> {
                         elements,
                         frame,
                         windows,
+                        table: None,
                     },
                 )?;
             }
@@ -1623,6 +1645,14 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        if mapping.is_some()
+            && self.checks_frame_layout()
+            && let Some(seq) = c.frame_seq.or(c.seq)
+        {
+            // Full-screen Drive: the click goes to whatever is under the
+            // point now, on a frame up to KEEP_FRAMES old.
+            self.b.input.check_frame(seq, &events)?;
+        }
         // Fail closed: typing into a password field needs the user's yes on
         // this very line, whatever the brain could name. Nothing is typed;
         // the brain asks and sends the line again with `confirmed`.
@@ -1634,11 +1664,13 @@ impl<T: Transport> Client<T> {
         // lines stay refused even with the yes, as before keys and text ran
         // without their frame: credentials are only typed against the frame
         // the user saw. Keys and text into any other field still run.
+        // Only the newest SECRET_KEEP_FRAMES count here, however many frames
+        // pointer lines may name.
         let frame_retained = c.frame_seq.or(c.seq).is_some_and(|seq| {
             self.frames
                 .iter()
                 .rev()
-                .take(SECURE_INPUT_FRAMES)
+                .take(SECRET_KEEP_FRAMES)
                 .any(|(s, _)| *s == seq)
         });
         if mapping.is_none()
@@ -1667,6 +1699,12 @@ impl<T: Transport> Client<T> {
             _ => {}
         }
         Ok(typed_observed(json!({ "via": via }), self.b.input.take_typed_check()))
+    }
+
+    /// Full-screen Drive mode: pointer input lands on whatever window is
+    /// under the point, not on a bound target.
+    fn checks_frame_layout(&self) -> bool {
+        self.cfg.mode == Mode::Drive && self.binding().is_none()
     }
 
     fn post(
@@ -1947,8 +1985,6 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
-        // Focus moves to this element (or stays where it was if acting fails).
-        self.clicked = None;
         let secure = current.role == privacy::SECURE_ROLE;
         if secure && let AxAction::Insert(text) = &action {
             // Never typed into without the user's yes on this line. With it:
@@ -1958,6 +1994,7 @@ impl<T: Transport> Client<T> {
                 return Err(privacy::SECURE_FIELD.into());
             }
             self.b.ax.act(target, current, &AxAction::Focus)?;
+            self.clicked = None;
             self.secure_focus = true;
             let m = self.frames.back().ok_or("no_frame_mapping")?.1;
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
@@ -1970,7 +2007,17 @@ impl<T: Transport> Client<T> {
             self.button_presses
                 .push((current.clone(), Instant::now() + Duration::from_millis(300)));
         }
-        self.secure_focus = secure;
+        // Only an action that actually focuses an element moves keyboard focus.
+        // ValuePattern.SetValue (`ax-value`), AT-SPI EditableText (`ax-insert`)
+        // and Invoke/Toggle/DoAction (`ax-press`) can act without moving focus
+        // out of a previously clicked or focused password field.
+        if secure {
+            self.clicked = None;
+            self.secure_focus = true;
+        } else if via == "ax-focus" {
+            self.clicked = None;
+            self.secure_focus = false;
+        }
         self.record_action();
         let check = (self.linux_background() && via == "ax-insert").then_some(TypedCheck::Verified);
         Ok(typed_observed(json!({ "via": via, "element": read_back }), check))

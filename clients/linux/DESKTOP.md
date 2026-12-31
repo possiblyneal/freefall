@@ -110,8 +110,17 @@ only. If asked to share a display, cancel. Keep the app in front and
 the target unobstructed. If sharing pauses, check focus and close
 ambiguous dialogs.
 
-For full-screen Guide or Background, share one monitor in the Plasma picker.
-Plasma may reuse a saved choice without showing the picker. To choose
+For Chromium, Freefall reports ordinary keyboard focus only when the
+top-level window is active. Password fields still get the same protection
+when the window loses focus. This follows the
+[COSMIC fork’s focus fix](https://github.com/karma-git/freefall/commit/fa14999eedc4214c95734b85f2eb9402c126a823).
+
+For full-screen Dry-run, Guide or Background, select an existing monitor in
+the Plasma picker. **New virtual screen** creates a separate display that
+Freefall cannot use. If Plasma restores a virtual screen, Freefall drops
+that saved choice and opens the picker once more.
+
+Plasma may reuse a saved monitor without showing the picker. To choose
 again, quit Freefall, remove only the saved screen choice at
 `~/.freefall/portal-restore/screencast-monitor.token` and reconnect.
 
