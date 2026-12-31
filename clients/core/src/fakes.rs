@@ -26,6 +26,7 @@ pub struct FakeCapture {
     pub display: DisplayInfo,
     pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
+    pub private_client: Rc<std::cell::Cell<Option<[f64; 4]>>>,
     pub editable: Rc<RefCell<Option<String>>>,
     pub secure: Rc<std::cell::Cell<bool>>,
     pub press: Rc<std::cell::Cell<u64>>,
@@ -65,6 +66,7 @@ impl FakeCapture {
             },
             context: Rc::default(),
             focus: Rc::default(),
+            private_client: Rc::default(),
             editable: Rc::default(),
             secure: Rc::default(),
             press: Rc::default(),
@@ -108,6 +110,9 @@ impl Capture for FakeCapture {
         self.context.borrow().clone()
     }
 
+    fn private_visual_bounds(&self) -> Option<[f64; 4]> {
+        self.private_client.get()
+    }
     fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
         Some((self.frame_focus_identity()?, Vec::new()))
     }
@@ -303,6 +308,7 @@ pub struct FakeHandles {
     pub revoke_on_read: Rc<std::cell::Cell<bool>>,
     pub context: Rc<RefCell<Option<crate::backend::DesktopContext>>>,
     pub focus: Rc<RefCell<Option<String>>>,
+    pub private_client: Rc<std::cell::Cell<Option<[f64; 4]>>>,
     pub editable: Rc<RefCell<Option<String>>>,
     pub secure: Rc<std::cell::Cell<bool>>,
     pub press: Rc<std::cell::Cell<u64>>,
@@ -351,6 +357,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         revoke_on_read: ax.revoke_on_read.clone(),
         context: capture.context.clone(),
         focus: capture.focus.clone(),
+        private_client: capture.private_client.clone(),
         editable: capture.editable.clone(),
         secure: capture.secure.clone(),
         press: capture.press.clone(),

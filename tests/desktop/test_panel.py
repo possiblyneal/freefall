@@ -1090,6 +1090,26 @@ def test_final_answer_is_exact_to_copy_and_single_use_to_insert(panel, interrupt
     clipboard.clear()
 
 
+def test_private_guide_returns_focus_before_sharing_and_on_submit(panel):
+    view, sent = panel
+    view.p.select("ollama")
+    view.p.set("private", True)
+    view.p.set("app", "Editor")
+    view.p.set("mode", "guide")
+    view.receive(dict(type="consent", message="Recipients", id="one"))
+    view.consent.accept()
+    assert not view.isVisible()
+    assert sent.pop() == dict(type="consent", id="one", allow=True)
+    view.receive(dict(type="ready"))
+    view.present()
+    assert sent.pop() == dict(type="prepare")
+    view.receive(dict(type="open"))
+    view.ask.setText("Where is Save?")
+    view.submit()
+    assert not view.isVisible()
+    assert sent == [dict(type="panel_hidden"), dict(type="text", text="Where is Save?")]
+
+
 def test_drive_prepares_before_focus_and_refuses_after_sharing_loss(panel):
     view, sent = panel
     view.p.select("ollama")

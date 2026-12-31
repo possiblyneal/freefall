@@ -333,15 +333,18 @@ class Panel(QWidget):
             self.p.set("mode", mode)
             self.changed()
 
+    def needs_app_focus(self):
+        return self.p.mode == "drive" or (self.p.mode == "guide" and self.p["private"])
+
     def hideEvent(self, event):
-        if self.connected and self.p.mode == "drive":
+        if self.connected and self.needs_app_focus():
             self.runtime.send("panel_hidden")
         super().hideEvent(event)
 
     def present(self, *, prepared=False):
         if self.insert_used and self.inserting is None:
             self.answer_revision += 1
-        if self.connected and self.p.mode == "drive" and not self.isVisible() and not prepared and not self.held:
+        if self.connected and self.needs_app_focus() and not self.isVisible() and not prepared and not self.held:
             if self.runtime.send("prepare"):
                 return
         self.setMaximumHeight(max(1, self.screen().availableGeometry().height() - 48))
@@ -436,7 +439,7 @@ class Panel(QWidget):
         self.runtime.speech.stop()
         if self.mic.isChecked():
             self.clear_answer()
-        elif self.p.mode == "drive":
+        elif self.needs_app_focus():
             self.hide()
         self.runtime.send("ptt", down=self.mic.isChecked())
 
@@ -494,7 +497,7 @@ class Panel(QWidget):
         if not text or self.pending or self.held or self.queued_replay:
             return
         self.runtime.speech.stop()
-        if self.p.mode == "drive":
+        if self.needs_app_focus():
             self.hide()
         if self.connected and self.runtime.send("text", text=text):
             self.ask.clear()
@@ -685,6 +688,8 @@ class Panel(QWidget):
                     return
                 self.consent = None
                 if n == self.session and worker == self.runtime.generation:
+                    if result == QDialog.Accepted and self.p["private"] and self.needs_app_focus():
+                        self.hide()
                     self.runtime.send("consent", id=identity, allow=result == QDialog.Accepted)
                 dialog.deleteLater()
 
@@ -698,7 +703,7 @@ class Panel(QWidget):
                 self.pending_stops = 0
                 self.connection += 1
                 self.speech_stopped = False
-                if self.p.mode == "drive" and self.isVisible():
+                if self.needs_app_focus() and self.isVisible():
                     self.runtime.send("panel_visible")
             self.connected = True
             if self.p["remember"] and self.p.memory.context:
@@ -915,7 +920,7 @@ class Panel(QWidget):
                 return
             if data["on"]:
                 self.speech_stopped = bool(data.get("live"))
-            elif self.mic.isChecked() and self.p.mode == "drive":
+            elif self.mic.isChecked() and self.needs_app_focus():
                 self.hide()  # Global Talk shortcut released over the panel.
             self.runtime.speech.microphone(data["on"])
             if data["on"] and self.meter.isHidden():
@@ -932,7 +937,7 @@ class Panel(QWidget):
             if data["on"]:
                 self.speech_stopped = True
                 self.runtime.speech.stop()
-                if self.p.mode == "drive" and not self.pending_stops:
+                if self.needs_app_focus() and not self.pending_stops:
                     self.hide()
             self.live.setChecked(data["on"])
             self.detail.setText(

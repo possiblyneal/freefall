@@ -87,11 +87,15 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
+    pub fn panel_needs_focus_handoff(&self) -> bool {
+        self.cfg.mode == Mode::Drive || (self.cfg.mode == Mode::Guide && self.binding().is_some())
+    }
+
     /// A panel transition changes KWin's scene. Drop the old mappings
     /// and start the next capture with a new verified baseline. The normal
     /// privacy and sharing checks apply to that entire capture.
     pub fn panel_transition(&mut self) -> Result<(), String> {
-        if self.cfg.mode == Mode::Drive {
+        if self.panel_needs_focus_handoff() {
             self.discard_frame_context();
             self.refresh_before_capture = true;
             // The brain also has a cached frame. Mark it stale before

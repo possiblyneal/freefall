@@ -159,11 +159,38 @@ impl Portal {
         Self::session_handle(&r)
     }
 
-    /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). `private` is the `--private` name in Private mode (a window
-    /// source), None for full screen. Only screen-only grants may reuse
-    /// a saved token (public #2608, `restore`).
-    pub fn start(self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+    /// Private Drive asks for devices alone. Full-screen Drive requests
+    /// a screencast and devices together. Only screen-only grants may
+    /// reuse a saved token (public #2608, `restore`).
+    pub fn start(mut self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+        if remote && private.is_some() {
+            // KWin alone provides Private pixels. Never request a portal source.
+            self.require_remote_desktop()?;
+            self.picker_until = Some(Instant::now() + portal::PICKER_TIMEOUT);
+            let session = PortalSession {
+                conn: self.conn.clone(),
+                handle: self.create_session(RD)?,
+                stream: Stream::default(),
+                #[cfg(feature = "pipewire")]
+                others: vec![],
+                fd: None,
+            };
+            let handle = ObjectPath::from(&session.handle);
+            self.select_devices(&handle)?;
+            let token = self.token();
+            let options = Options::from([("handle_token", Value::from(token.as_str()))]);
+            let result = self.request(RD, "Start", &token, &(&handle, "", options))?;
+            if result.get("devices").and_then(|v| u32::try_from(v).ok())
+                != Some(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER)
+                || result
+                    .get("streams")
+                    .is_some_and(|v| !matches!(&**v, Value::Array(a) if a.is_empty()))
+            {
+                return Err("Private Drive needs keyboard and pointer access only.".into());
+            }
+            session.active()?;
+            return Ok(session);
+        }
         let key = restore::Key::new(remote, private);
         // Drive always goes through a new compositor consent dialog.
         let store = if remote { None } else { restore::store_for(&key) };
@@ -233,6 +260,16 @@ impl Portal {
         ))
     }
 
+    fn select_devices(&mut self, handle: &ObjectPath<'_>) -> Result<(), String> {
+        let token = self.token();
+        let mut o = Options::new();
+        o.insert("handle_token", Value::from(token.as_str()));
+        o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
+
+        self.request(RD, "SelectDevices", &token, &(handle, o))?;
+        Ok(())
+    }
+
     fn select_and_start(
         &mut self,
         session: &OwnedObjectPath,
@@ -242,12 +279,7 @@ impl Portal {
     ) -> Result<(Vec<Stream>, OwnedFd, Option<String>), String> {
         let handle = ObjectPath::from(session);
         if remote {
-            let token = self.token();
-            let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
-
-            self.request(RD, "SelectDevices", &token, &(&handle, o))?;
+            self.select_devices(&handle)?;
         }
         // SelectSources is allowed only once per session. An unsupported
         // cursor mode closes it, so check first and let older portals default.
@@ -457,7 +489,7 @@ impl PortalSession {
         streams
     }
 
-    fn active(&self) -> Result<(), String> {
+    pub(crate) fn active(&self) -> Result<(), String> {
         let reply = crate::bus::with_timeout(
             Duration::from_millis(200),
             self.conn.inner().call_method(
@@ -1092,6 +1124,17 @@ fn post_checked(session: &PortalSession, keyboard: &Keyboard, guard: &Guard, op:
         Op::Key { keysym, press } => (4, f64::from(keyboard.key(keysym)?.0), f64::from(press)),
         Op::Sleep { .. } => return notify_op(session, keyboard, op),
     };
+    let relative = if let Op::Motion { x, y } = op
+        && guard.private.is_some()
+    {
+        let (cx, cy) = guard.motion_origin.take().ok_or("off_target_window")?;
+        if (x, y) == (cx, cy) {
+            return Ok(());
+        }
+        Some((x - cx, y - cy))
+    } else {
+        None
+    };
     if let Err(err) = guard.expect(kind, a, b) {
         // Key/button up must still be attempted after a mid-gesture stop.
         if matches!(op, Op::Key { press: false, .. } | Op::Button { press: false, .. }) {
@@ -1099,7 +1142,16 @@ fn post_checked(session: &PortalSession, keyboard: &Keyboard, guard: &Guard, op:
         }
         return Err(err);
     }
-    notify_op(session, keyboard, op)?;
+    if let Some((dx, dy)) = relative {
+        // Absolute motion requires a ScreenCast node. KWin verifies the
+        // destination, then checks actual pointer focus again for the press.
+        session.notify(
+            "NotifyPointerMotion",
+            &(&ObjectPath::from(&session.handle), Options::new(), dx, dy),
+        )?;
+    } else {
+        notify_op(session, keyboard, op)?;
+    }
     guard.delivered()
 }
 
@@ -1186,7 +1238,7 @@ impl Input for RemoteInput {
 
     #[cfg(target_os = "linux")]
     fn opener(&self) -> Option<freefall_client_core::backend::Opener> {
-        Some(crate::input::opener::open)
+        self.guard.private.is_none().then_some(crate::input::opener::open)
     }
 
     fn name(&self) -> &'static str {
@@ -1202,13 +1254,24 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
+        if target != self.guard.private {
+            return Err("off_target_window".into());
+        }
         if self.held.is_empty() {
             self.held_since = self.guard.activity();
         }
-        if let Some(text) = self.keyboard.direct_text(events, &self.held) {
-            if target.is_some() {
+        let direct = if target.is_some() && events.iter().any(|e| matches!(e, PlannedEvent::Unicode { .. })) {
+            let [PlannedEvent::Unicode { text }] = events else {
                 return Err("off_target_window".into());
+            };
+            if !self.held.is_empty() || text.chars().any(char::is_control) {
+                return Err("bad_command: type plain text in a focused editable field".into());
             }
+            Some(text.as_str())
+        } else {
+            self.keyboard.direct_text(events, &self.held)
+        };
+        if let Some(text) = direct {
             self.verify_drive()?;
             self.guard.type_text(text, || self.session.active())?;
             return Ok("ax-insert");
@@ -1220,9 +1283,6 @@ impl Input for RemoteInput {
                 &mut self.held,
                 &prepared,
                 |op, held| {
-                    if target.is_some() {
-                        return Err("off_target_window".into());
-                    }
                     session.active()?;
                     if matches!(op, Op::Key { .. }) && self.guard.layout()? != self.keyboard.layout {
                         return Err("bad_command: keyboard layout changed".into());
@@ -2034,9 +2094,137 @@ mod drive_tests {
     use super::*;
     use freefall_client_core::lines::Button;
     use std::sync::{Arc, Mutex};
+    struct DevicesOnly {
+        selected: std::sync::atomic::AtomicBool,
+        devices: u32,
+        unexpected_stream: bool,
+    }
+
+    async fn respond(
+        header: zbus::message::Header<'_>,
+        conn: &zbus::Connection,
+        options: HashMap<String, OwnedValue>,
+        results: Options<'_>,
+    ) -> OwnedObjectPath {
+        assert!(!options.contains_key("restore_token") && !options.contains_key("persist_mode"));
+        let token = <&str>::try_from(&options["handle_token"]).unwrap();
+        let path = portal::request_path(header.sender().unwrap().as_str(), token);
+        conn.emit_signal(
+            None::<&str>,
+            path.as_str(),
+            "org.freedesktop.portal.Request",
+            "Response",
+            &(0u32, results),
+        )
+        .await
+        .unwrap();
+        OwnedObjectPath::try_from(path).unwrap()
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
+    impl DevicesOnly {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            2
+        }
+
+        async fn create_session(
+            &self,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            respond(
+                header,
+                conn,
+                options,
+                Options::from([("session_handle", Value::from("/grant"))]),
+            )
+            .await
+        }
+
+        async fn select_devices(
+            &self,
+            handle: OwnedObjectPath,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            assert_eq!(handle.as_str(), "/grant");
+            assert_eq!(
+                u32::try_from(&options["types"]).unwrap(),
+                portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER
+            );
+            self.selected.store(true, std::sync::atomic::Ordering::Relaxed);
+            respond(header, conn, options, Options::new()).await
+        }
+
+        async fn start(
+            &self,
+            handle: OwnedObjectPath,
+            _parent: &str,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            assert_eq!(handle.as_str(), "/grant");
+            assert!(self.selected.load(std::sync::atomic::Ordering::Relaxed));
+            let mut results = Options::from([("devices", Value::from(self.devices))]);
+            if self.unexpected_stream {
+                results.insert("streams", Value::from(vec![(42u32, Options::new())]));
+            }
+            respond(header, conn, options, results).await
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn private_drive_requests_only_devices() {
+        // There is no ScreenCast interface on this bus.
+        for (devices, unexpected_stream, allowed) in [
+            (3, false, true),
+            (1, false, false),
+            (2, false, false),
+            (3, true, false),
+            (7, false, false),
+        ] {
+            let bus = crate::test_bus::TestBus::start();
+            let service = bus.connect();
+            service
+                .object_server()
+                .at(
+                    OBJECT,
+                    DevicesOnly {
+                        selected: Default::default(),
+                        devices,
+                        unexpected_stream,
+                    },
+                )
+                .unwrap();
+            service.object_server().at("/grant", Grant).unwrap();
+            service.request_name(DESTINATION).unwrap();
+            let portal = Portal {
+                conn: bus.connect(),
+                tokens: 0,
+                picker_until: Some(Instant::now() + Duration::from_secs(3)),
+            };
+            let result = portal.start(Some("Editor"), true);
+            assert_eq!(result.is_ok(), allowed, "{:?}", result.as_ref().err());
+            if let Ok(session) = result {
+                assert!(session.fd.is_none());
+                session.active().unwrap();
+                service.object_server().remove::<Grant, _>("/grant").unwrap();
+                assert!(session.active().is_err());
+            }
+        }
+    }
+
     struct FakePortal(Arc<Mutex<Vec<String>>>);
     #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
     impl FakePortal {
+        fn notify_pointer_motion(&self, _h: OwnedObjectPath, _o: HashMap<String, OwnedValue>, dx: f64, dy: f64) {
+            self.0.lock().unwrap().push(format!("relative {dx},{dy}"));
+        }
         fn notify_pointer_motion_absolute(
             &self,
             _h: OwnedObjectPath,
@@ -2187,6 +2375,16 @@ mod drive_tests {
                 "delivered"
             ]
         );
+        let mut guard = Guard::fixture(bus.connect(), service.unique_name().unwrap().to_string());
+        guard.private = Some(TargetBinding { pid: 2, start_time: 1 });
+        let destination = Op::Motion { x: -90., y: 15. };
+        guard.motion_origin.set(Some((-90., 15.)));
+        post_checked(s, keyboard, &guard, destination.clone()).unwrap();
+        assert_eq!(*posted.lock().unwrap(), actual);
+        guard.motion_origin.set(Some((-80., 10.)));
+        post_checked(s, keyboard, &guard, destination).unwrap();
+        let actual = posted.lock().unwrap().clone();
+        assert_eq!(&actual[16..], ["expect 1 -90 15", "relative -10,5", "delivered"]);
         service.object_server().remove::<Grant, _>("/grant").unwrap();
         assert!(guarded_post(&mut held, &events, |_, _| s.active(), |op| notify_op(s, keyboard, op)).is_err());
         assert_eq!(*posted.lock().unwrap(), actual);

@@ -51,9 +51,9 @@ bus. A process name alone cannot establish identity.
 
 ## Sharing and interruption
 
-For Guide and full-screen Background, choose one full monitor in the KDE picker.
+For full-screen Guide and Background, choose one full monitor in the KDE picker.
 If Plasma reuses a previous choice, see [Choosing a display](../DESKTOP.md#choosing-a-display).
-For Drive with several monitors, choose the display in Freefall before
+For full-screen Drive with several monitors, choose the display in Freefall before
 granting remote control. KDE grants desktop-wide control and provides
 one node per output. Freefall reads node metadata to identify the choice
 and connects video only for that display. Keep the focused target window
@@ -72,9 +72,9 @@ through the capture region into global logical points, then subtracts the
 output origin for portal input. Changing a crop, visible Private regions or
 frame dimensions invalidates retained coordinates. Private Background defaults to
 [accessible controls](../../README.md#background-controls) without screen
-pixels. Other Private requests stop before the picker
-because the KDE window stream lacks owner evidence. It never falls back
-to a monitor. Other compositors cannot supply the required KWin checks.
+pixels. Private Guide and Drive require the window grant below.
+No Private mode falls back to a monitor. Other compositors cannot
+supply the required KWin checks.
 
 ### Frame freshness and password fields
 
@@ -101,7 +101,7 @@ key codes. The plugin never exports individual keystrokes.
 
 ### Private window sharing
 
-The optional visual mode needs OpenGL compositing and a native Wayland
+Private window capture needs OpenGL compositing and a native Wayland
 app. Check the executable and PID in the KWin prompt. Focus that app and
 press **Ctrl+Shift+F12** within 30 seconds to approve. Escape declines.
 The shortcut also reaches the focused application. Press Escape twice
@@ -134,6 +134,25 @@ request. Unknown or unexpected input interrupts Drive. KDE can multiplex
 remote sessions on one device. An identical simultaneous event cannot
 be attributed to a particular remote session. Any extra event interrupts.
 
+### Private Guide and Drive
+
+Use a single display. Both modes check the same KWin connection for
+the approved window list, stacking order, active window ID, client
+geometry and process lifetime. Keep the selected app focused. Some
+apps report only window-relative control positions. Additional windows
+can make the focused field ambiguous and pause sharing.
+
+Guide uses the crop origin and scale for projection. Only the active
+client area can host ink. Masked fields and windows above the client
+reserve space. Opening the panel invalidates old coordinates.
+
+Private Drive requests keyboard and pointer devices without a portal
+screen source. It computes relative motion from KWin’s current cursor
+position and checks the actual surface again before pressing. A change
+of owner, window, field or geometry invalidates pending input. Text
+insertion requires the same editable AT-SPI object. Portal delivery
+and verification remain separate operations.
+
 ### Action approvals
 
 Keep the permission prompt separate from individual decisions. The runner
@@ -163,8 +182,11 @@ first. Use only an isolated Plasma Wayland VM for the following checks.
 - **Consent** — cancel sharing, then start again and grant keyboard,
   pointer and monitor access. With Private Background, select a single
   visible editor. Check for a blank frame and accessible controls without
-  a screen picker or input grant. Other Private modes must stop before
-  the picker.
+  a screen picker or input grant. With Private Guide, decline KWin
+  approval, then approve a new session. Check marks before and after
+  moving or covering the editor. With Private Drive, grant devices
+  only. Switch fields before typing, cover the click destination and
+  revoke sharing. Verify no stale action reaches either app.
 - **Privacy** — use the default privacy settings and a mock manager with
   the app ID `org.keepassxc.KeePassXC`. Compare a synthetic editor with
   the captured JPEG. Check that the ordinary field stays visible

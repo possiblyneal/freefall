@@ -95,12 +95,27 @@ scrolls where app windows overlap. Both ends of a slider drag must
 lie in an unobstructed part of the same app window. Opening web links
 requires a single verified window even when pixels are shared.
 
-For Guide or full-screen Background, share one monitor in the Plasma picker.
+For **Private Guide or Drive**, choose one native Wayland app with
+accessibility enabled. Use one display. Check the app and process in
+[KWin’s prompt](kwin/README.md#private-window-sharing), focus that app
+and press **Ctrl+Shift+F12** for this session. Sharing includes the app’s
+covered content and dialogs. Reconnect to request a new grant. Press
+Escape twice to stop.
+
+Guide can mark only the active verified app window. The panel hides
+when you submit a request so the app can regain focus. Reopen it to
+read the answer. Drive also requires your permission, a bound Stop
+shortcut and visible Controls. Approve keyboard and pointer access
+only. If asked to share a display, cancel. Keep the app in front and
+the target unobstructed. If sharing pauses, check focus and close
+ambiguous dialogs.
+
+For full-screen Guide or Background, share one monitor in the Plasma picker.
 Plasma may reuse a saved choice without showing the picker. To choose
 again, quit Freefall, remove only the saved screen choice at
 `~/.freefall/portal-restore/screencast-monitor.token` and reconnect.
 
-For Drive on multiple monitors, select a connector in Freefall before
+For full-screen Drive on multiple monitors, select a connector in Freefall before
 approving KDE’s desktop-wide remote control request. Freefall uses one
 video stream and requires the focused window to fit within that display
 for input. Reconnect to switch displays in Drive. After a layout change,
@@ -108,7 +123,12 @@ reconnect in any mode to verify the new geometry.
 
 ## Typing in Drive
 
-Shortcuts and text available on the active layout use portal key events.
+Private Drive sends plain text through AT-SPI to the verified focused
+field, including text available on the keyboard. It limits key events
+to navigation and editing, blocks desktop modifiers such as Alt and
+Super, and cannot launch another app.
+
+In full-screen Drive, shortcuts and text available on the active layout use portal key events.
 If a character is missing, Drive sends the entire printable string once
 through AT-SPI to the verified focused field. It checks the exact result
 locally. The clipboard, PRIMARY selection and keyboard layout stay untouched.

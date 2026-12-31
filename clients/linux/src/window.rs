@@ -199,14 +199,24 @@ pub(crate) use visual_capture::VisualCapture;
 #[cfg(target_os = "linux")]
 #[derive(Clone, PartialEq)]
 pub(crate) struct VisualGrant {
-    owner: TargetBinding,
+    pub(crate) owner: TargetBinding,
     generation: u64,
-    windows: Vec<(String, [i32; 4])>,
+    pub(crate) windows: Vec<(String, [i32; 4])>,
     masks: Vec<[f64; 4]>,
 }
 
 #[cfg(target_os = "linux")]
 impl VisualGrant {
+    #[cfg(test)]
+    pub(crate) fn fixture(owner: TargetBinding, id: &str, rect: [i32; 4]) -> Self {
+        Self {
+            owner,
+            generation: 1,
+            windows: vec![(id.into(), rect)],
+            masks: vec![],
+        }
+    }
+
     fn compose(
         &self,
         after: Option<&Self>,

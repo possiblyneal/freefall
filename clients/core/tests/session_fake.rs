@@ -2563,6 +2563,42 @@ fn visual_targets_require_the_original_focus_and_shared_frame() {
 }
 
 #[test]
+fn private_guide_drops_marks_on_focus_change_panel_and_revocation() {
+    let (mut c, mut brain, h) = session(Mode::Guide, true);
+    h.private_client.set(Some(h.windows.borrow()[0].rect));
+    *h.focus.borrow_mut() = Some("editor".into());
+    assert!(c.capture_once().unwrap());
+    let (map, _) = c.visual_frame(1).unwrap();
+    assert_eq!(map.region, [92., 92., 816., 516.]);
+    assert_eq!(c.private_visual_bounds(), Some(h.windows.borrow()[0].rect));
+    assert!(c.visual_current(1));
+    *h.focus.borrow_mut() = Some("other".into());
+    assert!(!c.visual_current(1));
+    while !brain.idle() {}
+    c.panel_transition().unwrap();
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+    *h.focus.borrow_mut() = Some("editor".into());
+    assert!(!c.visual_current(1));
+    assert!(c.capture_once().unwrap());
+    assert!(c.visual_current(2));
+    h.revoke_on_read.set(true);
+    assert!(!c.capture_once().unwrap());
+    assert!(!c.visual_current(2));
+    assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
+}
+
+#[test]
+fn private_crop_without_verified_position_cannot_keep_a_mark() {
+    let (mut c, _brain, h) = session(Mode::Guide, true);
+    *h.focus.borrow_mut() = Some("editor".into());
+    assert!(c.capture_once().unwrap());
+    assert!(c.visual_frame(1).is_none());
+    assert!(!c.visual_current(1));
+    assert!(h.posted.borrow().is_empty());
+    assert!(h.acted.borrow().is_empty());
+}
+
+#[test]
 fn answer_insertion_rechecks_the_original_field_and_is_single_use() {
     let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
     c.enable_interactive_confirmations();

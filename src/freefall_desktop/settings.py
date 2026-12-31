@@ -466,8 +466,8 @@ class Settings(QWidget):
             )
             f.addRow(
                 label(
-                    "Private Guide and Drive stop before sharing because Plasma’s portal cannot verify "
-                    "which app owns the window."
+                    "Private Guide and Drive share this app’s windows and dialogs, including covered content. "
+                    "When KWin asks, focus the app and press Ctrl+Shift+F12 for this session. Press Esc twice to stop."
                 )
             )
             names = applications()

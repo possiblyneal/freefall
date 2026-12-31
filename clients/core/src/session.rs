@@ -656,12 +656,17 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    pub fn private_visual_bounds(&self) -> Option<[f64; 4]> {
+        self.binding()?;
+        self.b.capture.private_visual_bounds()
+    }
+
     /// Local desktop IPC only. A Private crop is not proof of a window's
     /// global position. Never project it onto the underlying monitor.
     pub fn visual_frame(&self, seq: u32) -> Option<(Mapping, Vec<[f64; 4]>)> {
         if self.stopped
             || self.pending.is_some()
-            || self.binding().is_some()
+            || (self.binding().is_some() && (self.cfg.mode != Mode::Guide || self.private_visual_bounds().is_none()))
             || self.frames_held.is_some()
             || self.b.capture.privacy_hold().is_some()
         {
@@ -675,6 +680,9 @@ impl<T: Transport> Client<T> {
 
     /// Discard displayed marks when a new capture loses their source.
     pub fn visual_current(&self, seq: u32) -> bool {
+        if self.binding().is_some() {
+            return self.visual_frame(seq).is_some();
+        }
         self.frames
             .back()
             .zip(self.frame_focus.back())

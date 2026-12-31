@@ -104,3 +104,37 @@ def test_drive_picker_uses_a_unique_connector_even_for_equal_sizes(app, monkeypa
     runtime.event.connect(failures.append)
     runtime.launch()
     assert len(starts) == 1 and "cancelled" in failures[0]["message"]
+
+
+def test_private_guide_anchors_crop_to_screen_and_stays_in_verified_window(app, monkeypatch):
+    from freefall_desktop import visuals
+
+    if not os.getenv("FREEFALL_TEST_LAYER"):
+        # Exercise Qt positioning without requiring the compositor layer plugin.
+        monkeypatch.setattr(
+            visuals,
+            "_LAYER",
+            b"""
+    import QtQuick
+    Window {
+        property int offsetX
+        property int offsetY
+        property url picture
+    }
+    """,
+        )
+    layers = Layers(app)
+    event = dict(shape="point", coords=[210, 180], label="", region=[140, 100, 300, 200], avoid=[], private=True)
+    assert layers.guide(event)
+    (mark,) = layers.windows
+    assert mark.property("offsetX") == 197
+    assert mark.property("offsetY") == 167
+    assert not layers.guide(dict(event, shape="arrow", coords=[210, 180, 450, 180]))
+    # The neighboring window begins at x=300. Even the halo must stay clear.
+    for scale in (1.25, 1.5):
+        neighbor = dict(event, avoid=[[300, 100, 140, 200]])
+        assert layers.guide(dict(neighbor, coords=[287 - 0.5 / scale, 180]))
+        assert not layers.guide(dict(neighbor, coords=[287 + 0.5 / scale, 180]))
+        assert not layers.guide(dict(neighbor, coords=[300 + 0.5 / scale, 180]))
+    assert not layers.guide(dict(event, private=False))
+    layers.clear()
