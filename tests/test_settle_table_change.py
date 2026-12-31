@@ -243,20 +243,19 @@ def test_verified_linux_edit_survives_unrelated_refresh_and_field_renumbering(mo
     assert writes == ["result"] * count
 
 
-@pytest.mark.parametrize("tail", ["", "\npress ctrl+a", '\npress ctrl+a\ntype #4 "result"'])
-@pytest.mark.parametrize("split", [False, True])
-def test_linux_local_binding_only_prepares_a_replacement(monkeypatch, tail, split):
+@pytest.mark.parametrize(("count", "split"), [(1, 0), (1, 1), (2, 0), (2, 2), (3, 0), (3, 1), (3, 2), (3, 3)])
+def test_linux_local_binding_only_prepares_a_replacement(monkeypatch, count, split):
     as_brain_host(monkeypatch, "linux")
-    replace = "type #4" in tail
-    lines = "focus #4" + tail
-    done = 'done "Finished"\n'
+    replace = count == 3
+    lines = ["focus #4\n", "press ctrl+a\n", 'type #4 "result"\n'][:count] + ['done "Finished"\n']
+    turns = ["".join(lines[:split]), "".join(lines[split:])] if split else ["".join(lines)]
     brain, _, _, _ = _live(
-        [lines + "\n", done] if split else [lines + "\n" + done],
+        turns,
         decider=FakeDecider({"risk": 0, "step_done": 0.9}),
         background=True,
         platform="linux",
         early_done_threshold=0.8 if split else None,
-        verify_done=split,
+        verify_done=bool(split),
         max_turns=2,
     )
     brain.elements = ElementStore()
@@ -273,14 +272,15 @@ def test_linux_local_binding_only_prepares_a_replacement(monkeypatch, tail, spli
         issued.append(res.via)
         res.observed = {"via": res.via, "verified": cmd.verb == "el_type"}
         t = brain.clock.now()
-        brain.ring.push(Frame(frame.jpeg, *SIZE, t, display=DISPLAY, changed=False, meta={"captured": 1.6}))
+        captured = 1.6 if cmd.verb == "el_type" else 1.4
+        brain.ring.push(Frame(frame.jpeg, *SIZE, t, display=DISPLAY, changed=False, meta={"captured": captured}))
         brain.elements.receive(dict(table="t1", frame_seq=brain.ring.seq, frame=list(SIZE), unchanged=True))
         res.posted_client_t, res.posted_t = 1.5, t + 0.05
         return res
 
     brain.executor.execute = execute
     result = asyncio.run(brain.run("Replace the Search field" if replace else "Select the Search field"))
-    assert issued == ["ax-bind", "ax-bind-all", "ax-value"][: len(lines.splitlines())]
+    assert issued == ["ax-bind", "ax-bind-all", "ax-value"][:count]
     if replace:
         assert result.status == ("done" if split else "unverified")
     else:

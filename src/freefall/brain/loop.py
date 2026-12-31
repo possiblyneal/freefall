@@ -8838,7 +8838,7 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._last_mutating_via = res.via
                 self._seq_at_mutation = seq0
-                if cmd.verb != "copy":
+                if cmd.verb != "copy" and not self._only_bound_field():
                     self._input_seq, self._input_client_t = seq0, res.posted_client_t
                 self._table_at_mutation = table_before
                 self._last_posted_client_t = res.posted_client_t
