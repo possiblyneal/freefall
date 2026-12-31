@@ -3,6 +3,22 @@
 use super::*;
 
 impl<T: Transport> Client<T> {
+    /// The desktop preference is 0 for Careful, 1 for Normal, 2 for Fast.
+    pub fn set_automation_speed(&mut self, speed: u8) {
+        self.pace = match speed {
+            0 => Pace::Careful(None),
+            2 => Pace::Fast(None),
+            _ => Pace::Normal,
+        };
+    }
+
+    pub fn desktop_capture_interval(&self) -> Duration {
+        if self.refresh_before_capture || self.pending.is_some() || self.approved.is_some() {
+            return Duration::from_millis(250);
+        }
+        self.pace.interval()
+    }
+
     /// None when the desktop cannot create a drawing layer. Otherwise
     /// the flag says whether the screen capture includes its pixels.
     pub fn guide_layer(&mut self, visible: Option<bool>) {

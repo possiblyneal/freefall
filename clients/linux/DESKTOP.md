@@ -121,6 +121,40 @@ video stream and requires the focused window to fit within that display
 for input. Reconnect to switch displays in Drive. After a layout change,
 reconnect in any mode to verify the new geometry.
 
+## Automation speed
+
+Choose **Settings → General → Speed**. The choice survives a restart.
+Changing it stops the current session like other session settings.
+
+| Speed | Effect |
+| --- | --- |
+| Careful | Waits for matching fresh frames at least 200 ms apart. The later frame must come at least 450 ms after the action. |
+| Normal | Keeps the usual 250 ms screen polling interval. |
+| Fast | Checks every 100 ms after an action until a fresh frame arrives or one second passes. Panel transitions and confirmations keep their usual delay. |
+
+These intervals are polling targets. Capture and model response times
+also affect when an action runs. Explicit waits, accessibility delays,
+Stop and takeover checks stay active at every speed.
+
+### When Careful waits
+
+Careful waits between shortcuts even under a held modifier. A hold
+starts a gesture. Freefall can finish a drag and release keys or
+buttons immediately. It waits for the result of the drop.
+
+Changes to Private controls count even when the image stays the same.
+A changed scene invalidates old click positions. If the screen stays
+busy for two seconds, Freefall releases held input and refuses queued
+actions. An animation can cause this. Wait for it to finish before
+asking again.
+
+### Speed tests
+
+The automated checks use a scripted brain, synthetic frame timestamps,
+fake input and offscreen Qt preferences. They cover delayed screen and
+control changes, focus switches, Stop and restart. Timing on a live
+Plasma desktop remains unverified.
+
 ## Typing in Drive
 
 Private Drive sends plain text through AT-SPI to the verified focused

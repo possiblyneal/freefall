@@ -30,6 +30,7 @@ struct Settings {
     private: Option<String>,
     #[serde(default)]
     private_pixels: bool,
+    speed: Option<u8>,
     drive_output: Option<String>,
     microphone: Option<String>,
     live_provider: Option<String>,

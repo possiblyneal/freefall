@@ -1172,12 +1172,14 @@ fn desktop_open_rechecks_drive_and_only_exempts_launch_from_the_background_targe
         let mut c = Client::new(cfg, client_end, backends);
         c.start(T).unwrap();
         brain.expect("session.create");
+        c.set_automation_speed(2);
         let open = json!([{"cmd_id":"c1", "line":"open \"Kate\"", "activate":true, "mode":mode.as_str()}]);
         let result = command(&mut brain, &mut c, open);
         if mode == Mode::Drive {
             assert_eq!(result[0]["error"], "overlay_missing");
         } else {
             assert_eq!(result[0]["observed"], json!({"via":"workspace", "open":"app"}));
+            assert_eq!(c.desktop_capture_interval(), Duration::from_millis(100));
             let link = json!([{"cmd_id":"web","line":"open \"https://example.org\"","mode":"background"}]);
             assert_eq!(
                 command(&mut brain, &mut c, link.clone())[0]["observed"]["unverified"],
@@ -2034,7 +2036,13 @@ fn a_target_hidden_from_the_first_capture_is_reported_too() {
 
 #[test]
 fn linux_repeat_presses_wait_only_for_the_same_button_and_can_be_stopped() {
+    check_repeat_delay(1);
+    check_repeat_delay(2);
+}
+
+fn check_repeat_delay(speed: u8) {
     let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| cfg.platform = Some("linux".into()));
+    c.set_automation_speed(speed);
     h.tree
         .borrow_mut()
         .extend([button("8", [10, 10, 40, 40], true), button("0", [70, 10, 40, 40], true)]);
@@ -2126,7 +2134,13 @@ fn background_resumes_capture_after_answer_without_waiting_for_a_drive_command()
 
 #[test]
 fn drive_approval_needs_the_same_focus_and_a_fresh_physical_decision() {
+    check_drive_approval(1);
+    check_drive_approval(2);
+}
+
+fn check_drive_approval(speed: u8) {
     let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.set_automation_speed(speed);
     c.enable_interactive_confirmations();
     *h.focus.borrow_mut() = Some("A".into());
     assert!(c.capture_once().unwrap());
@@ -2924,6 +2938,339 @@ fn desktop_guide_negotiates_only_available_layers_and_never_private_visibility()
             assert!(c.take_guide_escape() && !c.take_guide_escape());
             c.drawing_event("cleared", &[]).unwrap();
             assert_eq!(brain.expect("draw.event")["kind"], "cleared");
+        }
+    }
+}
+
+#[test]
+fn automation_speed_changes_when_the_next_key_is_posted() {
+    // A scripted brain sends the next key as soon as it sees a new frame.
+    // Advance the capture clock without sleeping or posting real input.
+    for (speed, expected_ms) in [(0, 750), (1, 250), (2, 100)] {
+        let (mut c, mut brain, h) = drive_session();
+        c.set_automation_speed(speed);
+        assert_eq!(c.desktop_capture_interval(), Duration::from_millis(250));
+        let result = command(&mut brain, &mut c, json!([cmd("first", "press a")]));
+        assert_eq!(result[0]["ok"], true);
+        let first = h.posted.borrow().len();
+        assert!(first > 0);
+        let start = Instant::now();
+        let mut elapsed = Duration::ZERO;
+        for tick in 0..4 {
+            elapsed += c.desktop_capture_interval();
+            // The app paints its result only after a delay.
+            let pixels = if tick == 0 { 1 } else { 2 };
+            *h.buffered.borrow_mut() = Some((start + elapsed, vec![pixels]));
+            assert!(c.capture_once().unwrap());
+            brain.expect("media");
+            brain.expect("media.frame.meta");
+            if tick == 0 {
+                brain.say("computer.commands", json!({"cmds":[cmd("second", "press b")]}));
+            }
+            c.pump(Duration::ZERO).unwrap();
+            if h.posted.borrow().len() > first {
+                break;
+            }
+        }
+        assert!(h.posted.borrow().len() > first);
+        assert_eq!(elapsed, Duration::from_millis(expected_ms), "speed {speed}");
+    }
+}
+
+#[test]
+fn careful_never_runs_queued_input_after_stop_takeover_or_unsettled_timeout() {
+    for reason in ["stop", "takeover", "timeout"] {
+        let (mut c, mut brain, h) = drive_session();
+        c.set_automation_speed(0);
+        let stale = Instant::now();
+        brain.say(
+            "computer.commands",
+            json!({"cmds":[cmd("first","press a"),cmd("second","press b")]}),
+        );
+        c.pump(T).unwrap();
+        let first = h.posted.borrow().len();
+        assert!(first > 0);
+        assert_eq!(
+            brain.expect("computer.command.results")["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let now = Instant::now();
+        for (stamp, pixels) in [(stale, 1), (now, 1), (now, 1), (now + Duration::from_millis(500), 2)] {
+            *h.buffered.borrow_mut() = Some((stamp, vec![pixels]));
+            assert!(c.capture_once().unwrap());
+            brain.expect("media");
+            brain.expect("media.frame.meta");
+            c.pump(Duration::ZERO).unwrap();
+            assert_eq!(h.posted.borrow().len(), first);
+        }
+        match reason {
+            "stop" => c.user_stop().unwrap(),
+            "takeover" => {
+                c.set_user_monitor(monitor(vec![vec![CLICK]]));
+                c.pump(Duration::ZERO).unwrap();
+            }
+            _ => {
+                std::thread::sleep(Duration::from_millis(2010));
+                // The desktop captures before pumping. Late matching pixels
+                // must not release a command whose wait already expired.
+                *h.buffered.borrow_mut() = Some((Instant::now(), vec![2]));
+                assert!(c.capture_once().unwrap());
+                brain.expect("media");
+                brain.expect("media.frame.meta");
+                c.pump(Duration::ZERO).unwrap();
+            }
+        }
+        if reason != "timeout" {
+            assert_eq!(brain.expect("computer.input.nack")["cmd_ids"], json!(["second"]));
+        }
+        let result = brain.expect("computer.command.results");
+        assert_eq!(result["results"][0]["ok"], false);
+        if reason == "timeout" {
+            assert_eq!(result["results"][0]["error"], "bad_command: screen did not settle");
+        }
+        assert_eq!(h.posted.borrow().len(), first);
+    }
+}
+
+#[test]
+fn careful_waits_for_private_controls_even_when_pixels_are_identical() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    c.set_automation_speed(0);
+    h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let press = |id, table| json!({"cmd_id":id, "line":"press #1","frame_seq":1,"mode":"background","element":{"table":table,"n":1}});
+    assert_eq!(command(&mut brain, &mut c, json!([press("a", "t1")]))[0]["ok"], true);
+    let start = Instant::now();
+    for tick in 1..=3 {
+        if tick == 2 {
+            h.tree.borrow_mut().push(button("More", [100, 100, 50, 30], true));
+        }
+        *h.buffered.borrow_mut() = Some((start + Duration::from_millis(250 * tick), vec![1]));
+        assert!(c.capture_once().unwrap());
+        if tick == 2 {
+            brain.say("computer.commands", json!({"cmds":[press("b", "t2")]}));
+        }
+        c.pump(Duration::ZERO).unwrap();
+        assert_eq!(h.acted.borrow().len(), if tick == 3 { 2 } else { 1 }, "tick {tick}");
+    }
+}
+
+#[test]
+fn fast_only_shortens_the_poll_for_a_new_observation() {
+    let (mut c, mut brain, h) = drive_session();
+    c.set_automation_speed(2);
+    let stale = Instant::now();
+    assert_eq!(command(&mut brain, &mut c, json!([cmd("a", "press a")]))[0]["ok"], true);
+    *h.buffered.borrow_mut() = Some((stale, vec![1]));
+    c.capture_once().unwrap();
+    assert_eq!(c.desktop_capture_interval(), Duration::from_millis(100));
+    *h.buffered.borrow_mut() = None;
+    c.capture_once().unwrap();
+    assert_eq!(c.desktop_capture_interval(), Duration::from_millis(250));
+    while !brain.idle() {}
+    command(&mut brain, &mut c, json!([cmd("b", "press b")]));
+    c.panel_transition().unwrap();
+    assert_eq!(c.desktop_capture_interval(), Duration::from_millis(250));
+}
+
+#[test]
+fn careful_rechecks_focus_before_delivering_a_queued_key() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    c.set_automation_speed(0);
+    c.enable_interactive_confirmations();
+    *h.focus.borrow_mut() = Some("A".into());
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    let first = command(&mut brain, &mut c, json!([cmd("a", "press a"), cmd("b", "press b")]));
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["ok"], true);
+    let n = h.posted.borrow().len();
+    *h.focus.borrow_mut() = Some("B".into());
+    let now = Instant::now();
+    for ms in [250, 500, 750] {
+        if ms == 500 {
+            *h.focus.borrow_mut() = Some("A".into());
+        }
+        *h.buffered.borrow_mut() = Some((now + Duration::from_millis(ms), vec![1]));
+        c.capture_once().unwrap();
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+    }
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(
+        brain.expect("computer.command.results")["results"][0]["error"],
+        "stale_target"
+    );
+    assert_eq!(h.posted.borrow().len(), n);
+}
+
+#[test]
+fn careful_only_clicks_a_position_from_the_settled_scene() {
+    // The brain may keep sending events after the second matching frame
+    // before an idle pump gets a chance to run the queued command.
+    for change_at in [2, 3, 5] {
+        let changed = change_at <= 4;
+        let (mut c, mut brain, h) = drive_session();
+        c.set_automation_speed(0);
+        command(&mut brain, &mut c, json!([cmd("a", "press a")]));
+        let first = h.posted.borrow().len();
+        let now = Instant::now();
+        for tick in 1..=4 {
+            let pixel = if tick >= change_at { 2 } else { 1 };
+            *h.buffered.borrow_mut() = Some((now + Duration::from_millis(250 * tick), vec![pixel]));
+            assert!(c.capture_once().unwrap());
+            brain.expect("media");
+            brain.expect("media.frame.meta");
+            if tick == 1 {
+                brain.say(
+                    "computer.commands",
+                    json!({"cmds":[{"cmd_id":"b","line":"click 10 10","frame_seq":2,"mode":"drive"}]}),
+                );
+                c.pump(T).unwrap();
+            }
+        }
+        c.pump(Duration::ZERO).unwrap();
+        assert_eq!(brain.expect("computer.command.results")["results"][0]["ok"], !changed);
+        assert_eq!(h.posted.borrow().len() == first, changed);
+    }
+}
+
+#[test]
+fn careful_keeps_checking_the_scene_while_the_brain_plans() {
+    let (mut c, mut brain, h) = drive_session();
+    c.set_automation_speed(0);
+    command(&mut brain, &mut c, json!([cmd("a", "press a")]));
+    let first = h.posted.borrow().len();
+    let now = Instant::now();
+    for tick in 1..=4 {
+        let pixel = if tick < 3 { 1 } else { 2 };
+        *h.buffered.borrow_mut() = Some((now + Duration::from_millis(250 * tick), vec![pixel]));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        if tick == 3 {
+            brain.say(
+                "computer.commands",
+                json!({"cmds":[{"cmd_id":"b","line":"click 10 10","frame_seq":3,"mode":"drive"}]}),
+            );
+        }
+        c.pump(Duration::ZERO).unwrap();
+        assert_eq!(h.posted.borrow().len(), first);
+    }
+    assert_eq!(
+        brain.expect("computer.command.results")["results"][0]["error"],
+        "no_frame_mapping"
+    );
+}
+
+#[test]
+fn careful_spaces_shortcuts_under_one_modifier_and_never_delays_release() {
+    let (mut c, mut brain, h) = drive_session();
+    c.set_automation_speed(0);
+    let results = command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("hold", "hold control"),
+            cmd("first", "press a"),
+            cmd("second", "press b"),
+            cmd("release", "release control")
+        ]),
+    );
+    assert_eq!(results.len(), 2);
+    assert_eq!(h.posted.borrow().len(), 3);
+    let now = Instant::now();
+    for ms in [250, 500] {
+        *h.buffered.borrow_mut() = Some((now + Duration::from_millis(ms), vec![1]));
+        c.capture_once().unwrap();
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        c.pump(Duration::ZERO).unwrap();
+    }
+    let results = brain.expect("computer.command.results");
+    assert_eq!(results["results"][1]["cmd_id"], "release");
+    assert_eq!(results["results"][1]["ok"], true);
+    assert!(h.held.borrow().is_empty());
+}
+
+#[test]
+fn careful_timeout_releases_the_modifier_before_refusing_the_batch() {
+    let (mut c, mut brain, h) = drive_session();
+    c.set_automation_speed(0);
+    command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("hold", "hold control"),
+            cmd("first", "press a"),
+            cmd("second", "press b"),
+            cmd("release", "release control")
+        ]),
+    );
+    assert_eq!(h.held.borrow().names(), ["control"]);
+    std::thread::sleep(Duration::from_millis(2010));
+    c.pump(Duration::ZERO).unwrap();
+    assert!(h.held.borrow().is_empty());
+    assert_eq!(brain.expect("computer.command.results")["results"][0]["ok"], false);
+}
+
+#[test]
+fn careful_finishes_the_drag_before_waiting_for_its_result() {
+    for release in ["release mouse left", "release all"] {
+        let (mut c, mut brain, h) = drive_session();
+        c.set_automation_speed(0);
+        command(&mut brain, &mut c, json!([cmd("down", "hold mouse left")]));
+        // Even if the screen was quiet during the hold, the drop must
+        // start its own settling interval.
+        let now = Instant::now();
+        for ms in [250, 500] {
+            *h.buffered.borrow_mut() = Some((now + Duration::from_millis(ms), vec![1]));
+            c.capture_once().unwrap();
+            brain.expect("media");
+            brain.expect("media.frame.meta");
+            c.pump(Duration::ZERO).unwrap();
+        }
+        let mut motion = cmd("move", "move 10 20");
+        motion["frame_seq"] = json!(3);
+        let results = command(
+            &mut brain,
+            &mut c,
+            json!([motion, cmd("up", release), cmd("next", "press a")]),
+        );
+        assert_eq!(results.len(), 2, "{release} {results:?}");
+        assert!(results.iter().all(|r| r["ok"] == true), "{results:?}");
+        assert!(h.held.borrow().is_empty());
+        c.user_stop().unwrap();
+    }
+}
+
+#[test]
+fn careful_timeout_releases_input_even_when_idle_or_waiting() {
+    for waiting in [false, true] {
+        let (mut c, mut brain, h) = drive_session();
+        c.set_automation_speed(0);
+        let mut batch = vec![cmd("hold", "hold control"), cmd("first", "press a")];
+        if waiting {
+            batch.extend([cmd("pause", "wait 5000"), cmd("next", "press b")]);
+        }
+        assert_eq!(command(&mut brain, &mut c, json!(batch)).len(), 2);
+        assert_eq!(h.held.borrow().names(), ["control"]);
+        std::thread::sleep(Duration::from_millis(2010));
+        c.pump(Duration::ZERO).unwrap();
+        assert!(h.held.borrow().is_empty(), "waiting={waiting}");
+        if waiting {
+            let reply = brain.expect("computer.command.results");
+            let results = reply["results"].as_array().unwrap();
+            assert_eq!(results.len(), 2);
+            assert!(
+                results
+                    .iter()
+                    .all(|r| r["error"] == "bad_command: screen did not settle")
+            );
         }
     }
 }

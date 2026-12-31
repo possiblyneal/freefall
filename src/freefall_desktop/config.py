@@ -208,6 +208,8 @@ class Preferences(QObject):
 
     def __getitem__(self, key):
         default = DEFAULTS[key]
+        if key == "speed":
+            return {"0": 0, "1": 1, "2": 2}.get(str(self.store.value(key, default)), default)
         if isinstance(default, bool):
             raw = self.store.value(key, default)
             return {"true": True, "false": False}.get(str(raw).lower(), default)
