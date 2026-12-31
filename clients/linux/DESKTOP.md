@@ -126,21 +126,29 @@ reconnect in any mode to verify the new geometry.
 Choose **Settings → General → Speed**. The choice survives a restart.
 Changing it stops the current session like other session settings.
 
-- **Normal** keeps the usual 250 ms screen polling interval.
-- **Fast** checks every 100 ms after an action until a fresh frame arrives
-  or one second passes. It keeps the usual delay for panel transitions
-  and confirmations. It never shortens explicit waits, input timing or
-  accessibility checks.
-- **Careful** waits between actions for matching fresh frames at least
-  200 ms apart, at least 450 ms after the action. Changes to Private
-  controls count even when the image stays the same. A changed scene
-  invalidates old click positions. If the screen stays busy for two
-  seconds, Freefall refuses queued input. An animation can cause this.
-  Wait for the animation to finish before asking again.
+| Speed | Effect |
+| --- | --- |
+| Careful | Waits for matching fresh frames at least 200 ms apart. The later frame must come at least 450 ms after the action. |
+| Normal | Keeps the usual 250 ms screen polling interval. |
+| Fast | Checks every 100 ms after an action until a fresh frame arrives or one second passes. Panel transitions and confirmations keep their usual delay. |
 
-The intervals are polling targets. Capture and model response times
-also affect when an action runs. Stop and takeover checks stay active.
-Freefall can release held keys and buttons during a wait.
+These intervals are polling targets. Capture and model response times
+also affect when an action runs. Explicit waits, accessibility delays,
+Stop and takeover checks stay active at every speed.
+
+### When Careful waits
+
+Careful waits between shortcuts even under a held modifier. A hold
+starts a gesture. Freefall can finish a drag and release keys or
+buttons immediately. It waits for the result of the drop.
+
+Changes to Private controls count even when the image stays the same.
+A changed scene invalidates old click positions. If the screen stays
+busy for two seconds, Freefall releases held input and refuses queued
+actions. An animation can cause this. Wait for it to finish before
+asking again.
+
+### Speed tests
 
 The automated checks use a scripted brain, synthetic frame timestamps,
 fake input and offscreen Qt preferences. They cover delayed screen and
