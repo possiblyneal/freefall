@@ -26,8 +26,22 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         let (x, y) = line.point().ok_or("bad_command")?;
-        let valid = |x: i64, y: i64| (0..i64::from(m.frame[0])).contains(&x) && (0..i64::from(m.frame[1])).contains(&y);
-        if !valid(x, y) {
+        // A blank dialog can cover the only accessible control at this
+        // point. Both ends of a drag must resolve to the same single window.
+        let window_at = |x, y| {
+            let (px, py) = m.to_global(x, y).ok()?;
+            let mut windows = self
+                .last_keep
+                .as_ref()?
+                .iter()
+                .filter(|&&[left, top, w, h]| px >= left && py >= top && px < left + w && py < top + h);
+            let window = windows.next()?;
+            windows.next().is_none().then_some(window)
+        };
+        let window = window_at(x, y).ok_or("off_target_window")?;
+        if let Line::Drag { x2, y2, .. } = *line
+            && window_at(x2, y2) != Some(window)
+        {
             return Err("off_target_window".into());
         }
         let row = hit(before, x, y).ok_or("off_target_window")?;
@@ -74,10 +88,7 @@ impl<T: Transport> Client<T> {
                 self.adjust_range(target, &row.clone(), RangeEdit::Scroll(delta))
             }
             Line::Drag { x2, y2, .. }
-                if row.role == "slider"
-                    && valid(x2, y2)
-                    && hit(before, x2, y2) == Some(row)
-                    && hit(&now, x2, y2) == Some(row) =>
+                if row.role == "slider" && hit(before, x2, y2) == Some(row) && hit(&now, x2, y2) == Some(row) =>
             {
                 let fraction = if row.w > row.h {
                     (x2 - row.x) as f64 / (row.w - 1) as f64

@@ -87,7 +87,8 @@ impl Runtime {
                     self.voice.discard(result.is_err());
                     self.close_confirmation();
                     self.voice.gate.check()?;
-                    if client.capture_revoked()
+                    if self.settings.private_pixels
+                        || client.capture_revoked()
                         || client.capture_hold().is_some()
                         || client.stopped()
                         || self.stopping.load(Ordering::Acquire) > 0

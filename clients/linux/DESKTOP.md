@@ -84,9 +84,16 @@ entry and icon. Turn off **Open Freefall at login** before uninstalling.
 
 ## Choosing a display
 
-For Private Background, choose the app under **App to share** and keep
-exactly one accessible window visible.
-This skips the Plasma screen picker.
+For Private Background, choose the app under **App to share**. By default,
+keep one accessible window visible. Only its controls and text are shared.
+
+To include the app’s windows and dialogs, turn on **Share window pixels in
+Background** under Privacy. Covered content can appear. Each session needs
+a fresh [KWin approval](kwin/README.md#private-window-sharing). Neither
+option uses a monitor stream. Freefall refuses coordinate clicks and
+scrolls where app windows overlap. Both ends of a slider drag must
+lie in an unobstructed part of the same app window. Opening web links
+requires a single verified window even when pixels are shared.
 
 For Guide or full-screen Background, share one monitor in the Plasma picker.
 Plasma may reuse a saved choice without showing the picker. To choose

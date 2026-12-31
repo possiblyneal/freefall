@@ -23,6 +23,7 @@ Send `start` once. A minimal dry run uses this message.
 | Start field | Meaning |
 | --- | --- |
 | `mode` | Required. Use `dry-run`, `guide`, `background` or `drive`. |
+| `private_pixels` | Optional boolean, off by default. Private Background requests fresh KWin approval for windows and dialogs. A lost connection ends this session. |
 | `private` | App name or null for the selected screen. Private capture fails closed when Wayland cannot verify the owner. |
 | `drive_consent` | Set only after the user explicitly allows Drive. Defaults to false. |
 | `confirm_risky` | Ask for risky actions by default. |

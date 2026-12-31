@@ -2689,6 +2689,73 @@ fn insert_approval_revalidates_the_field_on_a_new_frame() {
 }
 
 #[test]
+fn private_grant_revoked_during_tree_read_blocks_press_and_query() {
+    for query in [false, true] {
+        let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| cfg.platform = Some("linux".into()));
+        h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        h.revoke_on_read.set(true);
+        if query {
+            brain.say("ax.query", json!({"query_id":"q1"}));
+            c.pump(T).unwrap();
+            let r = brain.expect("ax.result");
+            assert!(r["elements"].as_array().unwrap().is_empty());
+            assert!(r["app"].is_null());
+        } else {
+            let r = command(
+                &mut brain,
+                &mut c,
+                json!([{"cmd_id":"c1","line":"press #1","frame_seq":1,"mode":"background","element":{"table":"t1","n":1}}]),
+            );
+            assert_eq!(r[0]["error"], "bad_command: input paused");
+            assert!(h.acted.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+fn private_grant_revoked_during_first_table_holds_the_session() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.revoke_on_read.set(true);
+    assert!(!c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert!(brain.expect("client.state")["frames_held"].is_string());
+}
+
+#[test]
+fn private_background_click_cannot_reach_through_blank_dialog_space() {
+    for covered in [false, true] {
+        let (mut c, mut brain, h) = session_with(Mode::Background, true, |cfg| cfg.platform = Some("linux".into()));
+        if covered {
+            h.windows.borrow_mut().push(WindowInfo {
+                owner: APP,
+                rect: [400., 250., 200., 200.],
+                on_screen: true,
+            });
+        }
+        let mut control = button("Search", [600, 380, 80, 40], true);
+        control.id = Some("search".into());
+        h.tree.borrow_mut().push(control);
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        let result = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id":"c1","line":"click 640 400","frame_seq":1,"mode":"background"}]),
+        );
+        assert_eq!(result[0]["ok"], !covered, "{result:?}");
+        assert_eq!(h.acted.borrow().is_empty(), covered);
+        assert!(h.posted.borrow().is_empty());
+    }
+}
+
+#[test]
 fn private_executable_is_rechecked_before_history_replay() {
     use std::cell::Cell;
     use std::rc::Rc;

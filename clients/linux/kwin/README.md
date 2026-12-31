@@ -8,7 +8,7 @@ choices. Freefall never loads it or changes accessibility settings.
 For a Debian package, follow the [desktop build guide](../DESKTOP.md#debian-package).
 The bridge supports the KWin 6.3 and 6.7 output and input APIs.
 Build against the exact installed KWin development headers. On Debian this
-uses kwin-dev, extra-cmake-modules, libxkbcommon-dev, Qt 6 development files
+uses kwin-dev, extra-cmake-modules, libxkbcommon-dev, libepoxy-dev, Qt 6 development files
 and CMake. Debian 13 omits a11ykeyboardmonitor.h from kwin-dev. Unpack
 the matching KWin source package under tmp/ with apt-get source kwin.
 The example assumes version 6.3.6.
@@ -70,7 +70,7 @@ and reads presentation time from the shared monitor on every snapshot.
 Frame coordinates use the encoded image size. The client maps pixel centers
 through the capture region into global logical points, then subtracts the
 output origin for portal input. Changing a crop, visible Private regions or
-frame dimensions invalidates retained coordinates. Private Background uses
+frame dimensions invalidates retained coordinates. Private Background defaults to
 [accessible controls](../../README.md#background-controls) without screen
 pixels. Other Private requests stop before the picker
 because the KDE window stream lacks owner evidence. It never falls back
@@ -98,6 +98,23 @@ KWin supplies window bounds, class and process IDs, a
 focus generation and activity counters over the local session bus. These
 stay local. The authorized client receives the keyboard layout and its
 key codes. The plugin never exports individual keystrokes.
+
+### Private window sharing
+
+The optional visual mode needs OpenGL compositing and a native Wayland
+app. Check the executable and PID in the KWin prompt. Focus that app and
+press **Ctrl+Shift+F12** within 30 seconds to approve. Escape declines.
+The shortcut also reaches the focused application. Press Escape twice
+within one second to revoke. Locking the desktop or disconnecting the
+client ends the grant.
+
+KWin renders each approved window separately for the requesting D-Bus
+connection. Freefall checks the process start time and matches each window
+to an accessible root by its unique size. Freefall masks password fields
+before encoding. Sharing pauses if windows have identical sizes, another
+Wayland connection owns a window of the same process, a window changes
+during capture, or field geometry cannot be verified. Close ambiguous
+windows or return to controls-only sharing.
 
 ### Stop and physical takeover
 

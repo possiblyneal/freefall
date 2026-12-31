@@ -808,6 +808,18 @@ def test_private_background_window_instructions(prefs):
         settings.close()
 
 
+def test_private_window_pixels_require_explicit_choice(prefs):
+    prefs.set("provider", "openai")
+    prefs.set("private", True)
+    prefs.set("app", "Editor")
+    assert not prefs.start()["private_pixels"]
+    prefs.set("private_pixels", True)
+    assert prefs.start()["private_pixels"]
+    assert "KWin" in prefs.consent_summary() and "dialogs" in prefs.consent_summary()
+    prefs.set("private", False)
+    assert not prefs.start()["private_pixels"]
+
+
 def test_manual_remote_brain_is_distinct_from_provider(monkeypatch, prefs):
     from freefall_desktop.runtime import Runtime
 

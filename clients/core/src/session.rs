@@ -740,6 +740,20 @@ impl<T: Transport> Client<T> {
         Ok(sent)
     }
 
+    fn hold_for_privacy(&mut self) -> Result<bool, String> {
+        if let Some(reason) = self.b.capture.privacy_hold() {
+            self.release_input();
+            self.discard_frame_context();
+            self.cancel_confirmation()?;
+            if self.frames_held.as_ref().map(|(why, _)| why.as_str()) != Some(reason) {
+                self.frames_held = Some((reason.into(), self.now()));
+                self.send_state(self.b.input.held(), Point { x: 0.0, y: 0.0 }, None)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn publish_frame(&mut self) -> Result<bool, String> {
         // The command panel and approval overlay can resize. Start a
         // fresh verification interval before publishing any more pixels.
@@ -784,14 +798,7 @@ impl<T: Transport> Client<T> {
         // Buffered pixels may predate the last action, even across multiple grabs.
         let grab_started = Instant::now();
         let grab = self.b.capture.grab(display, &plan);
-        if let Some(reason) = self.b.capture.privacy_hold() {
-            self.release_input();
-            self.discard_frame_context();
-            self.cancel_confirmation()?;
-            if self.frames_held.as_ref().map(|(why, _)| why.as_str()) != Some(reason) {
-                self.frames_held = Some((reason.into(), self.now()));
-                self.send_state(self.b.input.held(), Point { x: 0.0, y: 0.0 }, None)?;
-            }
+        if self.hold_for_privacy()? {
             return Ok(false);
         }
         let frame = grab.inspect_err(|_| self.capture_failed = true)?;
@@ -855,7 +862,7 @@ impl<T: Transport> Client<T> {
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size, frame.captured.is_some())?;
         }
-        Ok(true)
+        Ok(self.frames_held.is_none())
     }
 
     fn send_table(
@@ -867,6 +874,10 @@ impl<T: Transport> Client<T> {
         buffered: bool,
     ) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
+        // A compositor grant can expire during the accessibility walk.
+        if self.hold_for_privacy()? {
+            return Ok(());
+        }
         // A quiet Wayland stream can reuse pixels that predate this read.
         let read_t = (buffered && self.cfg.mode == Mode::Background).then(|| self.now());
         self.report_focus(&tree, target)?;
@@ -1198,15 +1209,19 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
+                let mut result = AxResult {
+                    query_id: q.query_id.clone(),
+                    app: None,
+                    elements: vec![],
+                    frame: None,
+                    windows: None,
+                    hit: None,
+                };
+                if self.b.capture.privacy_hold().is_some() {
+                    self.discard_frame_context();
+                    return self.send(ev::AX_RESULT, &result);
+                }
                 if let Some([x, y]) = q.point {
-                    let mut result = AxResult {
-                        query_id: q.query_id.clone(),
-                        app: None,
-                        elements: vec![],
-                        frame: None,
-                        windows: None,
-                        hit: None,
-                    };
                     if q.app.is_none()
                         && self.has_desktop_context()
                         && self.frames_held.is_none()
@@ -1238,6 +1253,10 @@ impl<T: Transport> Client<T> {
                 let (elements, frame, windows) = match (self.binding(), self.frames.back()) {
                     (Some(target), Some((_, m))) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                        if self.b.capture.privacy_hold().is_some() {
+                            self.discard_frame_context();
+                            return self.send(ev::AX_RESULT, &result);
+                        }
                         let windows = self
                             .last_keep
                             .as_ref()
@@ -1751,7 +1770,13 @@ impl<T: Transport> Client<T> {
                 binding,
                 &mut self.opened_app,
                 &|| self.b.capture.foreground_process(),
-                &|deadline| self.b.input.check_open(self.cfg.mode, deadline),
+                &|deadline| {
+                    self.b.input.check_open(self.cfg.mode, deadline)?;
+                    if binding.is_some() && self.b.capture.privacy_hold().is_some() {
+                        return Err("bad_command: input paused".into());
+                    }
+                    Ok(())
+                },
             )?;
             let via = if self.cfg.mode == Mode::DryRun {
                 "dry-run"
@@ -1805,6 +1830,10 @@ impl<T: Transport> Client<T> {
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
+        if self.b.capture.privacy_hold().is_some() {
+            self.discard_frame_context();
+            return Err("bad_command: input paused".into());
+        }
         let now = privacy::action_table(self.b.ax.as_ref(), &tree, target, m.frame);
         let current = unique_target(table, &now, el).ok_or("stale_target")?;
         if editing && (el.value != current.value || el.dialog != current.dialog) {

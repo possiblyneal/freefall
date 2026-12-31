@@ -40,6 +40,7 @@ DEFAULTS = dict(
     remember=True,
     drive_step=False,
     private=False,
+    private_pixels=False,
     app="",
     auto=True,
     brain="ws://127.0.0.1:8765/v1/session",
@@ -291,6 +292,7 @@ class Preferences(QObject):
             type="start",
             mode=self.mode,
             private=private,
+            private_pixels=bool(private and self["private_pixels"] and self.mode == "background"),
             microphone=self["microphone"] if self["microphone"] in self.devices else None,
             voice_local=self.voice_local,
             speak=False,
@@ -303,6 +305,8 @@ class Preferences(QObject):
         scope += " and app controls"
         if self["private"] and self.mode == "background":
             scope = f"Only {self['app']}’s accessible controls (one window, no screen pixels)"
+            if self["private_pixels"]:
+                scope = f"After KWin approval, pixels and controls of {self['app']}’s windows and dialogs"
         summary = f"{scope}, including covered text, can be sent to the brain."
         if not (self.remote and self.voice_local):
             summary += " Your voice is shared while you talk or use Live."

@@ -272,6 +272,39 @@ pub fn to_frame(e: [i32; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
     ]
 }
 
+// Find the first pixel whose center reaches each clipped edge. Inverting
+// the scale can round a center on the boundary into the neighboring window.
+// Use the dispatch mapping, including its global origin, for both axes.
+fn visual_rect(rect: [i32; 4], window: [i32; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
+    let map = freefall_client_core::plan::Mapping { region, frame };
+    let axis = |i: usize| {
+        let edge = |p: i32| {
+            let boundary = f64::from(window[i]) + f64::from(p.clamp(0, window[i + 2]));
+            let (mut low, mut high) = (0, i64::from(frame[i]));
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let mut pixel = [0, 0];
+                pixel[i] = mid;
+                let Ok((x, y)) = map.to_global(pixel[0], pixel[1]) else {
+                    return 0;
+                };
+                if [x, y][i] < boundary {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            low
+        };
+        let start = edge(rect[i]);
+        let end = edge(rect[i].saturating_add(rect[i + 2].max(0)));
+        (start, end - start)
+    };
+    let (x, w) = axis(0);
+    let (y, h) = axis(1);
+    [x, y, w, h]
+}
+
 /// The bound target's application roots: only connections whose pid is the
 /// target and whose process start time still matches.
 pub fn target_apps(
@@ -288,8 +321,12 @@ pub fn target_apps(
     Ok(out)
 }
 
+pub(crate) enum Placement<'a> {
+    Single(Option<&'a ObjRef>),
+    Visual(&'a crate::window::Layout),
+}
 struct Walk<'a> {
-    pinned: Option<&'a ObjRef>,
+    placement: Placement<'a>,
     src: &'a mut dyn Source,
     target: TargetBinding,
     probe: &'a dyn ProcessProbe,
@@ -300,6 +337,7 @@ struct Walk<'a> {
     nodes: usize,
     windows: usize,
     incomplete_windows: bool,
+    visual_window: Option<[i32; 4]>,
     listed: Vec<Listed>,
 }
 
@@ -335,32 +373,52 @@ impl Walk<'_> {
             return None;
         }
         if depth == 1 && self.src.window_relative() {
-            if self.pinned.is_some_and(|root| root != obj) {
-                self.incomplete_windows = true;
-                return None;
+            match self.placement {
+                Placement::Visual(layout) => {
+                    let layout = layout.borrow();
+                    let Some(&[left, top, width, height]) = layout.get(obj) else {
+                        self.incomplete_windows = true;
+                        return None;
+                    };
+                    if info.extents != Some([0, 0, width, height]) {
+                        self.incomplete_windows = true;
+                        return None;
+                    }
+                    self.windows += 1;
+                    self.visual_window = Some([left, top, width, height]);
+                }
+                Placement::Single(pinned) => {
+                    if pinned.is_some_and(|root| root != obj) {
+                        self.incomplete_windows = true;
+                        return None;
+                    }
+                    // The portal may report physical pixels or omit its size.
+                    // Scale from the logical top-level allocation instead.
+                    self.windows += 1;
+                    let [_, _, w, h] = info.extents.unwrap_or_default();
+                    let [fw, fh] = self.frame.map(f64::from);
+                    // Allow pixel rounding at fractional scale, but never stretch
+                    // a window across a differently proportioned video buffer.
+                    if w <= 0
+                        || h <= 0
+                        || fw == 0.
+                        || fh == 0.
+                        || (fw * f64::from(h) - fh * f64::from(w)).abs() > f64::from(w.max(h))
+                    {
+                        self.incomplete_windows = true;
+                        return None;
+                    }
+                    self.region = [0., 0., w.into(), h.into()];
+                }
             }
-            // The portal may report physical pixels or omit its size.
-            // Scale from the logical top-level allocation instead.
-            self.windows += 1;
-            let [_, _, w, h] = info.extents.unwrap_or_default();
-            let [fw, fh] = self.frame.map(f64::from);
-            // Allow pixel rounding at fractional scale, but never stretch
-            // a window across a differently proportioned video buffer.
-            if w <= 0
-                || h <= 0
-                || fw == 0.
-                || fh == 0.
-                || (fw * f64::from(h) - fh * f64::from(w)).abs() > f64::from(w.max(h))
-            {
-                self.incomplete_windows = true;
-                return None;
-            }
-            self.region = [0., 0., w.into(), h.into()];
         }
         let secure = info.secure();
         let rect = info
             .extents
-            .map(|e| to_frame(e, self.region, self.frame))
+            .map(|e| match self.visual_window {
+                Some(window) => visual_rect(e, window, self.region, self.frame),
+                None => to_frame(e, self.region, self.frame),
+            })
             .unwrap_or([0, 0, 0, 0]);
         let role_name = if secure {
             "password text".to_string()
@@ -433,7 +491,7 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
-    read_apps(src, target, probe, region, frame, &apps, None)
+    read_apps(src, target, probe, region, frame, &apps, Placement::Single(None))
 }
 
 pub(crate) fn read_apps(
@@ -443,11 +501,11 @@ pub(crate) fn read_apps(
     region: [f64; 4],
     frame: [u32; 2],
     apps: &[ObjRef],
-    pinned: Option<&ObjRef>,
+    placement: Placement<'_>,
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
-        pinned,
+        placement,
         src,
         target,
         probe,
@@ -457,6 +515,7 @@ pub(crate) fn read_apps(
         nodes: 0,
         windows: 0,
         incomplete_windows: false,
+        visual_window: None,
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
@@ -465,7 +524,11 @@ pub(crate) fn read_apps(
             roots.push(to_ax(&a, target));
         }
     }
-    if !apps.is_empty() && w.src.window_relative() && (w.windows != 1 || w.incomplete_windows) {
+    let expected = match w.placement {
+        Placement::Visual(layout) => layout.borrow().len(),
+        Placement::Single(_) => 1,
+    };
+    if !apps.is_empty() && w.src.window_relative() && (w.windows != expected || w.incomplete_windows) {
         return Err("ambiguous target: share an app with a single visible window on Wayland".into());
     }
     Ok((roots, w.listed))
@@ -969,6 +1032,68 @@ pub mod tests {
         assert!(rows.iter().any(|e| e.role == SECURE_ROLE && e.value.is_none()));
         assert!(!bus.text_reads.contains(&obj(":1.5", "/pw")));
         assert!(!format!("{rows:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn visual_rows_share_the_click_boundary_at_half_pixels() {
+        for (width, pixels, edge, stop) in [(3956, 1318, 2967, 988), (4522, 1507, 2261, 753)] {
+            let region = [0., 0., f64::from(width), f64::from(width)];
+            let frame = [pixels, pixels];
+            let map = freefall_client_core::plan::Mapping { region, frame };
+            assert_eq!(map.to_global(stop, stop).unwrap(), (f64::from(edge), f64::from(edge)));
+            let [x, y, w, h] = visual_rect([edge - 57, edge - 57, 80, 80], [0, 0, edge, edge], region, frame);
+            let neighbor = visual_rect([0, 0, 80, 80], [edge, edge, 100, 100], region, frame);
+            assert_eq!(neighbor[..2], [stop, stop]);
+            assert!(x < stop && y < stop);
+            assert_eq!((x + w, y + h), (stop, stop));
+        }
+    }
+
+    #[test]
+    fn visual_rows_stop_at_their_own_window_even_when_scaled() {
+        let mut bus = FakeBus::fixture();
+        bus.window_relative = true;
+        let app = obj(":1.5", "/org/a11y/atspi/accessible/root");
+        let a = obj(":1.5", "/w");
+        let b = obj(":1.5", "/second");
+        let go = obj(":1.5", "/go");
+        let root = bus.nodes.get_mut(&a).unwrap();
+        root.0.extents = Some([0, 0, 200, 200]);
+        root.1 = vec![go.clone()];
+        let mut second = root.clone();
+        second.0.extents = Some([0, 0, 300, 200]);
+        second.1.clear();
+        bus.nodes.insert(b.clone(), second);
+        bus.nodes.get_mut(&app).unwrap().1.push(b.clone());
+        let layout = crate::window::Layout::default();
+        layout
+            .borrow_mut()
+            .extend([(a, [0, 0, 200, 200]), (b, [200, 0, 300, 200])]);
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let region = [0., 0., 500., 200.];
+        for (extent, fw, expected) in [
+            ([180, 50, 80, 30], 500, [180, 50, 20, 30]),
+            ([120, 50, 80, 30], 500, [120, 50, 80, 30]),
+            ([181, 50, 19, 30], 201, [73, 50, 7, 30]),
+            ([220, 50, 60, 30], 500, [200, 50, 0, 30]),
+        ] {
+            bus.nodes.get_mut(&go).unwrap().0.extents = Some(extent);
+            let frame = [fw, 200];
+            let (roots, listed) = read_apps(
+                &mut bus,
+                target,
+                &probe,
+                region,
+                frame,
+                std::slice::from_ref(&app),
+                Placement::Visual(&layout),
+            )
+            .unwrap();
+            assert_eq!(listed.iter().find(|row| row.obj == go).unwrap().rect, expected);
+            let (rows, _) = freefall_client_core::privacy::element_table(&roots, target, frame);
+            assert!(rows.iter().all(|row| row.x + row.w <= expected[0] + expected[2]));
+        }
     }
 
     #[test]

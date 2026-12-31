@@ -320,7 +320,7 @@ pub fn stop_command(rest: &[String], path: Option<std::path::PathBuf>, output: &
 pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private, None, None)
+        linux::build(mode, private, None, None, false)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -366,6 +366,7 @@ mod linux {
         private: Option<&str>,
         shortcuts: Option<desktop::Shortcuts>,
         drive_output: Option<&str>,
+        private_pixels: bool,
     ) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
@@ -442,17 +443,28 @@ mod linux {
                     {
                         return Err("Private Background cannot control a password manager".into());
                     }
-                    let window = crate::window::Window::resolve(&mut src, owner, &probe)?;
-                    let input = crate::window::NoDesktopInput {
-                        window: window.clone(),
-                        src: src.clone(),
-                    };
                     let mut ax = ax::AtspiAx::new(src, Box::new(probe));
-                    ax.window = Some(window.clone());
+                    use crate::window::LinkWindow;
+                    let link;
+                    let capture: Box<dyn freefall_client_core::backend::Capture> = if private_pixels {
+                        let pixels = crate::window::VisualCapture::start(owner)?;
+                        link = LinkWindow::Visual(owner, pixels.layout.clone());
+                        ax.visual = Some(pixels.layout.clone());
+                        Box::new(pixels)
+                    } else {
+                        let window = crate::window::Window::resolve(&mut ax.src, owner, &ProcProbe)?;
+                        link = LinkWindow::Controls(window.clone());
+                        ax.window = Some(window.clone());
+                        Box::new(crate::window::Controls::new(window)?)
+                    };
+                    let input = crate::window::NoDesktopInput {
+                        window: link,
+                        src: ax.src.clone(),
+                    };
                     (
                         Some(owner),
                         Backends {
-                            capture: Box::new(crate::window::Controls::new(window)?),
+                            capture,
                             ax: Box::new(ax),
                             input: Box::new(input),
                             probe: Box::new(ProcProbe),
