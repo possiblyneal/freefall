@@ -2,7 +2,7 @@
 //!
 //! Each case is the `session.created` a brain sends, as JSON, so the same file
 //! also runs against clients that do not read `screen_local` yet: there, the
-//! four remote cases print "stay on this computer" and fail.
+//! four remote cases incorrectly report no hosted services.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use freefall_client_core::consent;
 use freefall_client_core::disclosure;
 use freefall_client_core::protocol::SessionCreated;
 
-const LOCAL: &str = "hosted services: none";
+const LOCAL: &str = "Connected to the brain. It reports no hosted services.";
 
 fn created(provider: &str, decider: &str, screen_local: &str) -> SessionCreated {
     let text = format!(

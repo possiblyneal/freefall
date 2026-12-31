@@ -8,6 +8,11 @@ and enter its address under **Brain**. The separate brain selects its own
 model and supplies its credentials. The desktop sends neither the local
 ownership token nor your saved provider keys.
 
+When the brain reports no hosted services, the connection is active.
+Check **Models** for the selected planner. Freefall can see a local
+server address, but a proxy or SSH tunnel at that address may forward
+requests and shared frames to another computer.
+
 Use `wss://brain.example.org:9443/v1/session` with a trusted TLS server.
 Use a DNS name or IPv4 address. The port defaults to 443. The certificate
 must match the host and chain to a trusted root. Plain `ws://` works only
@@ -53,8 +58,9 @@ active input restarts the session.
 
 ## Offline recognition
 
-Choose a language and download **whisper:small** or **whisper:turbo**
-in Voice. The installer checks file hashes before selecting the model.
+Choose a model such as **parakeet:v3**, **whisper:small** or
+**whisper:turbo** in Voice. The installer checks space for missing files
+before downloading and checks file hashes before selecting the model.
 It requires the `local-stt` extra on Python 3.12 or 3.13.
 The selected model overrides the local server switch. Removing it
 keeps recognition local using a loopback Whisper server (default
@@ -64,7 +70,9 @@ model and language and must confirm local audio when requested.
 Live needs hosted microphone audio and stays unavailable with local
 recognition. Request text still goes to the planner.
 
-Long Whisper recordings use pause-based splitting adapted from
+If push to talk needs a fallback, the brain prefers installed models that
+support the selected language. Parakeet v3 detects the language itself.
+Long Whisper recordings use the pause-based splitting algorithm from
 [Theskr142’s PR 2762](https://github.com/walidboulanouar/freefall/pull/2762).
 The existing loopback client supports a compatible whisper.cpp server
 without the extra CLI fallback in [PR 186](https://github.com/walidboulanouar/freefall/pull/186).
