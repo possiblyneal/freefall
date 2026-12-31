@@ -318,6 +318,8 @@ struct Question {
 
 pub struct Client<T: Transport> {
     interactive: bool,
+    guide_layer: Option<bool>,
+    guide_escape: bool,
     takeover_pending: bool,
     requires_decision: std::collections::HashSet<String>,
     dispatched: std::collections::HashSet<String>,
@@ -421,6 +423,8 @@ impl<T: Transport> Client<T> {
             .and_then(|target| b.probe.executable(target.pid));
         Client {
             interactive: false,
+            guide_layer: None,
+            guide_escape: false,
             takeover_pending: false,
             requires_decision: Default::default(),
             dispatched: Default::default(),
@@ -558,6 +562,12 @@ impl<T: Transport> Client<T> {
             displays[..=index].rotate_right(1);
         }
         if desktop_confirmations.is_some() {
+            if let Some(visible) = self.guide_layer {
+                capabilities.push("draw.guide".into());
+                if visible && target_app.is_none() {
+                    capabilities.push("draw.visible".into());
+                }
+            }
             capabilities.extend(["live".into(), "say.stream".into()]);
         }
         let mut create = SessionCreate {
@@ -1166,7 +1176,12 @@ impl<T: Transport> Client<T> {
                     .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message)));
             }
             BrainEvent::Commands(c) => {
-                self.queue.extend(c.cmds.iter().cloned());
+                self.queue.extend(c.cmds.iter().cloned().map(|mut cmd| {
+                    if self.cfg.mode == Mode::Guide && cmd.seq.is_none() && cmd.frame_seq.is_none() {
+                        cmd.frame_seq = c.frame_seq;
+                    }
+                    cmd
+                }));
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
@@ -1453,6 +1468,16 @@ impl<T: Transport> Client<T> {
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
+            if self.guide_layer.is_some()
+                && let Some(mark) = lines::guide(&c.line)
+            {
+                if !matches!(mark.shape, lines::Shape::Clear | lines::Shape::Erase)
+                    && c.frame_seq.or(c.seq).and_then(|s| self.visual_frame(s)).is_none()
+                {
+                    return Err("no_frame_mapping".into());
+                }
+                return Ok(json!({"via":"overlay"}));
+            }
             return Ok(json!({ "via": "noop" }));
         }
         if self.linux_background() && self.dispatched.contains(&c.cmd_id) {
@@ -1959,6 +1984,12 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        if self.cfg.mode == Mode::Guide
+            && e.tag != safety::EVENT_TAG
+            && matches!(e.kind, safety::UserEventKind::KeyDown { escape: true })
+        {
+            self.guide_escape = true;
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let awaiting = self.pending.as_ref().is_some_and(|q| !q.clicked);
         if awaiting && e.tag != safety::EVENT_TAG && matches!(e.kind, safety::UserEventKind::KeyDown { escape: true }) {

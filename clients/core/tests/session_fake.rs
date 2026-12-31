@@ -2572,7 +2572,9 @@ fn private_guide_drops_marks_on_focus_change_panel_and_revocation() {
     assert_eq!(map.region, [92., 92., 816., 516.]);
     assert_eq!(c.private_visual_bounds(), Some(h.windows.borrow()[0].rect));
     assert!(c.visual_current(1));
+    assert_eq!(c.guide_sources(), [1]);
     *h.focus.borrow_mut() = Some("other".into());
+    assert!(c.guide_sources().is_empty());
     assert!(!c.visual_current(1));
     while !brain.idle() {}
     c.panel_transition().unwrap();
@@ -2866,4 +2868,62 @@ fn private_executable_is_rechecked_before_history_replay() {
     assert!(!c.capture_once().unwrap());
     let hold = brain.expect("client.state");
     assert!(hold["frames_held"].is_string() && hold.get("private_executable").is_none());
+}
+
+#[test]
+fn desktop_guide_negotiates_only_available_layers_and_never_private_visibility() {
+    for (mode, private, layer, extended, visible) in [
+        (Mode::Guide, false, None, false, false),
+        (Mode::Guide, false, Some(true), true, true),
+        (Mode::Guide, false, Some(false), true, false),
+        (Mode::Guide, true, Some(true), true, false),
+        (Mode::DryRun, false, Some(true), false, false),
+    ] {
+        let (client_end, brain_end) = mem_pair();
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
+        let mut cfg = ClientConfig::new("freefall-linux/0.1");
+        cfg.mode = mode;
+        if private {
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "Editor".into(),
+            };
+        }
+        let (b, h) = fakes::backends(private.then_some(APP));
+        let mut c = Client::new(cfg, client_end, b);
+        c.guide_layer(layer);
+        c.start_desktop(true, || false).unwrap();
+        let create = brain.expect("session.create");
+        let caps = create["capabilities"].as_array().unwrap();
+        assert_eq!(caps.contains(&json!("draw.guide")), extended);
+        assert_eq!(caps.contains(&json!("draw.visible")), visible);
+        assert!(!caps.contains(&json!("draw")));
+        if extended {
+            *h.focus.borrow_mut() = Some("editor".into());
+            if private {
+                h.private_client.set(Some(h.windows.borrow()[0].rect));
+            }
+            assert!(c.capture_once().unwrap());
+            while !brain.idle() {}
+            let results = command(
+                &mut brain,
+                &mut c,
+                json!([{"cmd_id":"c1","line":"step 2 40 50 'go'","frame_seq":1},{"cmd_id":"expired","line":"answer 'old'","frame_seq":999}]),
+            );
+            assert_eq!(results[1]["error"], "no_frame_mapping");
+            assert_eq!(results[0]["observed"]["via"], "overlay");
+            assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
+            c.on_user_event(UserEvent {
+                kind: UserEventKind::KeyDown { escape: true },
+                t: 3.,
+                tag: 0,
+            })
+            .unwrap();
+            assert!(c.take_guide_escape() && !c.take_guide_escape());
+            c.drawing_event("cleared", &[]).unwrap();
+            assert_eq!(brain.expect("draw.event")["kind"], "cleared");
+        }
+    }
 }

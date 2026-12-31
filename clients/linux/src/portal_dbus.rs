@@ -23,7 +23,7 @@ use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::desktop::{Shortcut, Shortcuts};
-use crate::guard::{Evidence, Guard, UNKNOWN};
+use crate::guard::{Evidence, Guard, UNKNOWN, Visibility};
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
@@ -563,7 +563,7 @@ pub struct PortalCapture {
     guard: Rc<Guard>,
     before: Option<Evidence>,
     hold: Option<&'static str>,
-    see: bool,
+    see: Visibility,
     session: Rc<PortalSession>,
     frames: Box<dyn FrameSource>,
     /// Private mode: the app instance the user picked the window for.
@@ -599,7 +599,7 @@ impl PortalCapture {
             guard,
             before: initial,
             hold: Some(UNKNOWN),
-            see: false,
+            see: Visibility::default(),
             session,
             frames,
             target,
@@ -634,9 +634,17 @@ fn same_scene(before: &Evidence, after: &Evidence) -> bool {
     before.scene == after.scene
         && before.managers == after.managers
         && before.own == after.own
+        && before.drawings == after.drawings
         && before.fields == after.fields
         && before.focus == after.focus
         && before.secure == after.secure
+}
+
+fn retry_layer_change(before: &Evidence, after: &Evidence, retries: u8) -> bool {
+    retries < 2
+        && before.focus == after.focus
+        && !after.secure
+        && (before.own != after.own || before.drawings != after.drawings || (retries > 0 && same_scene(before, after)))
 }
 
 // KWin stamps the buffer at submission with the last completed presentation.
@@ -653,7 +661,7 @@ fn retry_baseline(before: Evidence, after: Evidence) -> Evidence {
 fn mask(
     canvas: &mut Canvas,
     plan: &CapturePlan,
-    see: bool,
+    see: Visibility,
     before: &Evidence,
     after: &Evidence,
     previous: Option<&Evidence>,
@@ -694,8 +702,15 @@ impl Capture for PortalCapture {
         self.guard.foreground_process()
     }
 
-    fn set_see_freefall(&mut self, see: bool) {
-        self.see = see;
+    fn set_visibility(&mut self, controls: bool, drawings: bool) -> bool {
+        // A legacy guard reports both surfaces as ordinary windows.
+        // Never unmask all windows to satisfy a drawing request.
+        if drawings && !self.guard.read("drawingLayers", &()).is_ok_and(|v| v == ["osd"]) {
+            self.see = Visibility::default();
+            return false;
+        }
+        self.see = Visibility { controls, drawings };
+        drawings
     }
     fn request_fresh_frame(&mut self) {
         // Start a new verification interval. The next refresh discards
@@ -923,10 +938,7 @@ impl PortalCapture {
             // Mapping a Freefall layer changes KWin's scene. Discard that
             // buffer and allow a repaint and a page flip before pausing.
             // Every replacement still needs two stable probes and masking.
-            let retry = retries < 2
-                && before.focus == after.focus
-                && !after.secure
-                && (before.own != after.own || (retries > 0 && same_scene(&before, &after)));
+            let retry = retry_layer_change(&before, &after, retries);
             let before_stamp = before.presented;
             self.before = Some(retry_baseline(before, after));
             self.hold = Some(if presented <= before_stamp {
@@ -2039,6 +2051,7 @@ mod guarded_tests {
             secure: true,
             fields: vec![[15., 5., 10., 10.]],
             managers: vec![[25., 5., 10., 10.]],
+            drawings: vec![],
             own: vec![[45., 5., 10., 10.]],
         };
         let mut after = before.clone();
@@ -2054,38 +2067,107 @@ mod guarded_tests {
         // A queued image can show the vault between the sampled positions.
         // Neither endpoint alone covers those pixels.
         after.managers[0][0] = 65.;
-        assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
+        assert!(mask(&mut pixels, &plan, Visibility::default(), &before, &after, None, 14).is_err());
         after.managers = before.managers.clone();
         let mut previous = before.clone();
         previous.managers[0][0] = 35.;
         for stale in [0, 11, 12, 16] {
-            assert!(mask(&mut pixels, &plan, false, &before, &after, None, stale).is_err());
+            assert!(mask(&mut pixels, &plan, Visibility::default(), &before, &after, None, stale).is_err());
         }
         // The first damage after idle is stamped *before* page flip.
         // Its replacement must still be newer than the original probe.
         let retry = retry_baseline(before.clone(), after.clone());
-        assert!(mask(&mut pixels, &plan, false, &retry, &after, None, 12).is_err());
-        mask(&mut pixels, &plan, false, &retry, &after, None, 15).unwrap();
+        assert!(mask(&mut pixels, &plan, Visibility::default(), &retry, &after, None, 12).is_err());
+        mask(&mut pixels, &plan, Visibility::default(), &retry, &after, None, 15).unwrap();
         after.scene += 1;
         assert!(after.same_target(Some(&before)));
         assert!(!after.matches_frame(Some(&before)));
         assert_eq!(retry_baseline(before.clone(), after.clone()), after);
-        assert!(mask(&mut pixels, &plan, false, &before, &after, None, 14).is_err());
+        assert!(mask(&mut pixels, &plan, Visibility::default(), &before, &after, None, 14).is_err());
         after.scene = before.scene;
-        mask(&mut pixels, &plan, false, &before, &after, Some(&previous), 14).unwrap();
+        mask(
+            &mut pixels,
+            &plan,
+            Visibility::default(),
+            &before,
+            &after,
+            Some(&previous),
+            14,
+        )
+        .unwrap();
         for x in [12, 32, 52, 72] {
             assert_eq!(pixels.rgb[(200 * 12 + x) * 3], 0);
         }
         assert_eq!(pixels.rgb[(200 * 12 + 94) * 3], 255);
         let jpeg = pixels.jpeg(pixels::JPEG_QUALITY).unwrap();
         assert!(!jpeg.windows(10).any(|s| s == b"only local"));
+        let mut layer = before.clone();
+        layer.drawings = vec![[55., 5., 10., 10.]];
+        let mut idle = before.clone();
+        idle.secure = false;
+        let mut marked = layer.clone();
+        marked.secure = false;
+        assert!(!retry_layer_change(&idle, &layer, 0));
+        assert!(retry_layer_change(&idle, &marked, 0));
+        assert!(retry_layer_change(&marked, &idle, 0));
+        assert!(!retry_layer_change(&idle, &marked, 2));
+        let mut later = layer.clone();
+        later.presented = 15;
+        for visible in [true, false] {
+            pixels.rgb.fill(255);
+            mask(
+                &mut pixels,
+                &plan,
+                Visibility {
+                    controls: false,
+                    drawings: visible,
+                },
+                &layer,
+                &later,
+                None,
+                15,
+            )
+            .unwrap();
+            assert_eq!(pixels.rgb[(200 * 12 + 92) * 3], if visible { 255 } else { 0 });
+            for x in [12, 32, 72] {
+                assert_eq!(pixels.rgb[(200 * 12 + x) * 3], 0);
+            }
+        }
         after.focus = "new".into();
         assert!(!after.same_target(Some(&before)));
-        assert!(mask(&mut pixels, &plan, true, &before, &after, None, 14).is_err());
+        assert!(
+            mask(
+                &mut pixels,
+                &plan,
+                Visibility {
+                    controls: true,
+                    drawings: false
+                },
+                &before,
+                &after,
+                None,
+                14
+            )
+            .is_err()
+        );
         after = before.clone();
         after.presented = 15;
         after.fields.clear();
-        assert!(mask(&mut pixels, &plan, true, &before, &after, None, 14).is_err());
+        assert!(
+            mask(
+                &mut pixels,
+                &plan,
+                Visibility {
+                    controls: true,
+                    drawings: false
+                },
+                &before,
+                &after,
+                None,
+                14
+            )
+            .is_err()
+        );
     }
 }
 

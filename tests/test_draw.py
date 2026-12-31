@@ -3,7 +3,7 @@ failures, draw.event feedback and the answer card (docs/draw.md).
 
 No model calls, no OS input: the server runs on a unix socket (loopback TCP on
 Windows, ws_test_server.py), the planner is the scripted fake provider and the
-test plays a Mac client: only the Mac client draws so far.
+test plays a client with the advertised drawing capabilities.
 """
 
 import asyncio
@@ -382,12 +382,11 @@ async def client(mode="guide", capabilities=("ax.query", "ax.elements", "draw", 
     hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-            # A Mac client: drawing is not in the Windows and Linux clients yet.
             create = dict(
                 mode=mode,
                 modes=["dry-run", "background", mode],
                 capabilities=list(capabilities),
-                platform="macos",
+                platform="linux" if "draw.guide" in capabilities else "macos",
             )
             if target:
                 create["target_app"] = target
@@ -534,5 +533,24 @@ def test_bad_draw_events_are_refused(bad):
         async with client(target=None) as (ws, s):
             with pytest.raises(ValueError):
                 s.draw_event(bad)
+
+    asyncio.run(run())
+
+
+def test_guide_layer_has_pixel_commands_and_no_freehand_or_element_delegation(monkeypatch):
+    as_brain_host(monkeypatch, "linux")
+    planner = FakeProvider(
+        script=['answer "Next"\nstep 2 30 20 "Open" @go\ncard 50 30 "This one"\npen 10 40 30 0\nclear\n']
+    )
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(capabilities=("draw.guide", "draw.visible"), target=None) as (ws, s):
+            await send(ws, "input.text.append", text="how do I search")
+            lines = await answer_all(ws, 4)
+            assert lines == ['answer "Next"', 'step 2 30 20 "Open" @go', 'card 50 30 "This one"', "clear"]
+            assert not s.acted
+            prompt = planner.calls[0]["messages"][0].content
+            assert "step K" in prompt and "pen X" not in prompt and DRAW_VISIBLE_NOTE in prompt
 
     asyncio.run(run())

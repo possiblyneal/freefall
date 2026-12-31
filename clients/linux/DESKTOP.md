@@ -155,16 +155,29 @@ own surfaces unless **Let the model see Freefall** is enabled.
 
 ## Guide
 
-Guide never sends input. The panel shows the answer and a plain text
-direction. On a verified shared display, the client can also show a
-labeled pointer, arrow, highlight or circle. It keeps the original v1
-command set and does not request the extended drawing protocol. The
-companion preference controls the Drop independently of Guide.
+Guide never sends input. On a verified display, Guide can show numbered
+steps, labels, notes and a written answer alongside pointers, arrows,
+highlights and circles. Open the panel to read a long answer in full.
+Choose **Dismiss** in Freefall Controls to remove one direction and its
+mark. Press Escape once to clear them all. Press Escape twice within one
+second to stop the session.
 
-Marks expire together after eight seconds without new ink. Stop,
-a sharing pause, loss of the source or disconnect clears them. An
-unverified frame gets no placement. If a mark would cover Stop or
-the layer module is unavailable, follow the direction in the panel.
+Marks expire together after eight seconds without new ink. Opening the
+panel or losing the source frame removes placements while preserving
+the written directions. Stop, a sharing pause or disconnect clears both.
+If a mark would cover Stop, follow the direction in the panel.
+Without LayerShellQt the brain gets the original Guide command set.
+
+Under **Settings → Privacy**, enable **Show Guide drawings to the model
+on shared screens** to let the model see its marks. The KWin plugin
+identifies Freefall's on-screen display layers separately from its
+controls. With the setting off, Guide hides Freefall windows too,
+because the panel repeats the drawing text. Private always captures
+only approved app windows. The drawing setting never expands that grant.
+
+The automated checks use offscreen Qt, synthetic frames and a scripted
+brain. They do not exercise live Plasma layer placement, physical Escape
+or compositor capture of the marks.
 
 The design adapts upstream Freefall ideas for
 [vector marks](https://github.com/walidboulanouar/freefall/pull/3022),

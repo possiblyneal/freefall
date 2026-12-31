@@ -105,6 +105,8 @@ class Runtime(QObject):
         generation = self.generation
         try:
             self.start = p.start()
+            if self.start["mode"] == "guide":
+                self.start["guide_layer"] = getattr(self, "guide_supported", lambda: False)()
             if self.start["mode"] == "drive" and not self.start["private"]:
                 output = drive_output(QApplication.screens())
                 if generation != self.generation:
