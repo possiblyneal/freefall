@@ -138,3 +138,45 @@ def test_private_guide_anchors_crop_to_screen_and_stays_in_verified_window(app, 
         assert not layers.guide(dict(neighbor, coords=[300 + 0.5 / scale, 180]))
     assert not layers.guide(dict(event, private=False))
     layers.clear()
+
+
+def test_extended_marks_are_individually_dismissible_without_accepting_input(app):
+    if not os.getenv("FREEFALL_TEST_LAYER"):
+        pytest.skip("requires the Debian LayerShellQt QML module")
+    layers = Layers(app)
+    screen = app.primaryScreen().geometry()
+    assert layers.supported()
+    for shape in ["step", "card", "answer", "label"]:
+        mark = dict(
+            region=screen.getRect(), coords=[110, 110], shape=shape, number=2, label="Next step", id=shape, avoid=[]
+        )
+        assert not layers.guide(dict(mark, avoid=[screen.getRect()]))
+        assert layers.guide(mark)
+        assert layers.windows[-1].flags() & Qt.WindowTransparentForInput
+    badge, card, answer, tag = layers.windows
+    assert badge.width() > 60
+    assert badge.property("offsetX") <= 110 <= badge.property("offsetX") + badge.width()
+    layers.dismiss("card")
+    assert not card.isVisible() and layers.windows == [badge, answer, tag]
+    assert layers.guide(mark)
+    assert not tag.isVisible() and len(layers.windows) == 3
+    layers.clear()
+    assert not layers.windows
+
+
+def test_missing_layer_keeps_guide_on_basic_directions(app, monkeypatch):
+    from freefall_desktop import visuals
+    from freefall_desktop.runtime import Runtime
+
+    class Prefs(dict):
+        def start(self):
+            return dict(mode="guide", private=None)
+
+    monkeypatch.setattr(visuals, "_LAYER", b"import MissingFreefallLayer 1.0\nWindow {}")
+    layers = Layers(app)
+    runtime = Runtime(app, Prefs(auto=False, brain="ws://127.0.0.1:8765/v1/session"))
+    runtime.guide_supported = layers.supported
+    starts = []
+    runtime.run_client = lambda: starts.append(runtime.start.copy())
+    runtime.launch()
+    assert not starts[0]["guide_layer"] and not layers.windows

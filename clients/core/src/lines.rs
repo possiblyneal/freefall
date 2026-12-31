@@ -16,8 +16,8 @@
 //! That holds for key names too: `press pgdn` is `press pagedown`
 //! (`KEY_ALIASES`). Element lines always arrive in the form above.
 //!
-//! Linux desktop shows v1 Guide ink. Do not advertise the richer draw
-//! capability until its complete grammar and event contract are supported.
+//! Linux desktop negotiates the pixel-based draw.guide subset. The full
+//! draw grammar also includes freehand ink and element tracking.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -332,49 +332,93 @@ fn canonical(verb: &str) -> &str {
     }
 }
 
-/// Only the coordinate forms in GUIDE_PROMPT_V1. Never interpret a pointer
-/// delegation, an element reference or a richer draw command as a position.
-pub enum Guide {
-    Point(i64, i64, String),
+/// Pixel-based Guide annotations. No pointer delegation or element lookup.
+pub struct Guide {
+    pub shape: Shape,
+    pub label: String,
+    pub id: Option<String>,
+}
+
+pub enum Shape {
+    Point(i64, i64),
     Arrow(i64, i64, i64, i64),
     Highlight(i64, i64, i64, i64),
     Circle(i64, i64, i64),
+    Step(i64, i64, u8),
+    Card(i64, i64),
+    Label(i64, i64),
+    Answer,
+    Erase,
     Clear,
 }
 
 pub fn guide(line: &str) -> Option<Guide> {
     let line = line.trim();
-    let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    let (numbers, label) = rest.split_at(rest.find(['"', '\'']).unwrap_or(rest.len()));
-    let mut coords = tokens(numbers.trim_end().strip_suffix(':').unwrap_or(numbers));
-    let mut next = || int(coords.next()).ok().filter(|v| *v >= 0);
-    let mark = match verb.to_ascii_lowercase().as_str() {
-        "point" => {
-            let text = unquote(label).ok()?;
-            if (!label.is_empty() && !is_quoted(label))
-                || text.chars().count() > 120
-                || text
-                    .chars()
-                    .any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    let (body, id) = match line.rsplit_once(char::is_whitespace) {
+        Some((body, tag)) if tag.starts_with('@') => {
+            let id = &tag[1..];
+            if !(1..=24).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             {
                 return None;
             }
-            Guide::Point(next()?, next()?, text)
+            (body.trim_end(), Some(id.to_owned()))
         }
-        _ if !label.is_empty() => return None,
+        _ => (line, None),
+    };
+    let (verb, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+    let (numbers, quoted) = rest.split_at(rest.find(['"', '\'']).unwrap_or(rest.len()));
+    let mut coords = tokens(numbers.trim_end().strip_suffix(':').unwrap_or(numbers));
+    let mut next = || int(coords.next()).ok().filter(|v| *v >= 0);
+    let shape = match verb.to_ascii_lowercase().as_str() {
+        "point" => Shape::Point(next()?, next()?),
+        "step" => {
+            let k = coords.next()?.parse::<u8>().ok().filter(|k| (1..=99).contains(k))?;
+            let x = int(coords.next()).ok()?;
+            let y = int(coords.next()).ok()?;
+            if x < 0 || y < 0 {
+                return None;
+            }
+            Shape::Step(x, y, k)
+        }
+        "label" => Shape::Label(next()?, next()?),
+        "card" => Shape::Card(next()?, next()?),
+        "answer" => Shape::Answer,
         "arrow" => {
             let (x, y, u, v) = (next()?, next()?, next()?, next()?);
             if (x, y) == (u, v) {
                 return None;
             }
-            Guide::Arrow(x, y, u, v)
+            Shape::Arrow(x, y, u, v)
         }
-        "highlight" => Guide::Highlight(next()?, next()?, next().filter(|v| *v > 0)?, next().filter(|v| *v > 0)?),
-        "circle" => Guide::Circle(next()?, next()?, next().filter(|v| *v > 0)?),
-        "clear" if rest.is_empty() => Guide::Clear,
+        "highlight" | "box" => {
+            Shape::Highlight(next()?, next()?, next().filter(|v| *v > 0)?, next().filter(|v| *v > 0)?)
+        }
+        "circle" => Shape::Circle(next()?, next()?, next().filter(|v| *v > 0)?),
+        "clear" if rest.is_empty() && id.is_none() => Shape::Clear,
+        "erase" if rest.is_empty() && id.is_some() => Shape::Erase,
         _ => return None,
     };
-    coords.next().is_none().then_some(mark)
+    let limit = match shape {
+        Shape::Answer => 4000,
+        Shape::Card(..) => 600,
+        _ => 120,
+    };
+    let label = unquote(quoted).ok()?;
+    if coords.next().is_some()
+        || (!quoted.is_empty() && !is_quoted(quoted))
+        || (matches!(shape, Shape::Answer | Shape::Card(..) | Shape::Label(..)) && label.trim().is_empty())
+        || label.chars().count() > limit
+        || label.chars().any(|c| {
+            (c.is_control() && !(limit > 120 && matches!(c, '\n' | '\t')))
+                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return None;
+    }
+    Some(Guide { shape, label, id })
 }
 
 pub fn parse(line: &str) -> Result<Line, String> {
@@ -475,7 +519,11 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
-        "arrow" | "highlight" | "circle" | "clear" if guide(line).is_some() => Line::NoInput { verb: verb.into() },
+        "arrow" | "highlight" | "circle" | "clear" | "box" | "step" | "label" | "card" | "answer" | "erase"
+            if guide(line).is_some() =>
+        {
+            Line::NoInput { verb: verb.into() }
+        }
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),

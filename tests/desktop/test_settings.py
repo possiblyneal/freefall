@@ -867,3 +867,14 @@ def test_manual_remote_brain_is_distinct_from_provider(monkeypatch, prefs):
 def test_invalid_remote_brain(host):
     with pytest.raises(ValueError):
         endpoint(f"wss://{host}/v1/session", False)
+
+
+def test_drawing_visibility_is_opt_in_and_never_enables_private_sharing(prefs):
+    prefs.set("mode", "guide")
+    assert not prefs.start()["see_drawings"]
+    prefs.set("see_drawings", True)
+    assert prefs.start()["see_drawings"] and not prefs.start()["see_freefall"]
+    prefs.set("private", True)
+    prefs.set("app", "kate")
+    assert not prefs.start()["see_drawings"]
+    assert "drawings" in prefs.consent_summary()

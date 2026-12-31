@@ -541,6 +541,17 @@ def to_frame(cmd, width: int, height: int):
     return out
 
 
+def guide_supported(cmd) -> bool:
+    """The coordinate-only draw.guide subset of the drawing protocol."""
+    if cmd.verb == "erase":
+        return set(cmd.args) == {"id"}
+    if cmd.verb == "answer":
+        return set(cmd.args) <= {"id", "text"}
+    return cmd.verb in {"step", "box", "circle", "highlight", "arrow", "card", "label", "clear"} and not (
+        {"el", "color", "width", "icon", "speed", "keep", "straight"} & cmd.args.keys()
+    )
+
+
 def is_legacy(cmd) -> bool:
     """True for the four v1 ink lines with nothing new on them: every client draws these."""
     keys = LEGACY_KEYS.get(cmd.verb)

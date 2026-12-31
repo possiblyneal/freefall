@@ -27,6 +27,7 @@ struct Window {
     vault: bool,
     own: bool,
     indicator: bool,
+    drawing: bool,
 }
 
 pub(crate) fn manager(name: &str) -> bool {
@@ -138,6 +139,7 @@ impl Desktop {
                 pid,
                 rect,
                 own,
+                drawing: pid == parent && ind == "2",
                 indicator: pid == parent && ind == "1",
                 vault: manager(class) || manager(app) || names.iter().any(|s| manager(s)),
             });
@@ -268,6 +270,13 @@ pub struct Evidence {
     pub fields: Vec<Rect>,
     pub managers: Vec<Rect>,
     pub own: Vec<Rect>,
+    pub drawings: Vec<Rect>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Visibility {
+    pub controls: bool,
+    pub drawings: bool,
 }
 
 impl Evidence {
@@ -282,12 +291,15 @@ impl Evidence {
         self.same_target(frame) && frame.is_some_and(|f| f.scene == self.scene)
     }
 
-    pub fn masks(&self, hide_managers: bool, see: bool) -> Vec<Rect> {
+    pub fn masks(&self, hide_managers: bool, see: Visibility) -> Vec<Rect> {
         let mut masks = self.fields.clone();
         if hide_managers {
             masks.extend(&self.managers);
         }
-        if !see {
+        if !see.drawings {
+            masks.extend(&self.drawings);
+        }
+        if !see.controls {
             masks.extend(&self.own);
         }
         masks
@@ -652,7 +664,13 @@ impl Guard {
             secure: info.secure,
             fields: info.masks,
             managers: desk.windows.iter().filter(|w| w.vault).map(|w| w.rect).collect(),
-            own: desk.windows.iter().filter(|w| w.own).map(|w| w.rect).collect(),
+            drawings: desk.windows.iter().filter(|w| w.drawing).map(|w| w.rect).collect(),
+            own: desk
+                .windows
+                .iter()
+                .filter(|w| w.own && !w.drawing)
+                .map(|w| w.rect)
+                .collect(),
         })
     }
 
@@ -773,7 +791,13 @@ impl Guard {
         if fresh.secure {
             return None;
         }
-        let mut masks = fresh.masks(true, false);
+        let mut masks = fresh.masks(
+            true,
+            Visibility {
+                controls: false,
+                drawings: true,
+            },
+        );
         if self.private.is_some() {
             // snapshotV3 lists surfaces from back to front.
             masks.extend(
@@ -781,6 +805,7 @@ impl Guard {
                     .iter()
                     .rev()
                     .take_while(|w| w.id != desk.front)
+                    .filter(|w| !w.drawing)
                     .map(|w| w.rect),
             );
         }
@@ -1019,6 +1044,23 @@ mod tests {
     }
 
     #[test]
+    fn only_parent_osd_surfaces_are_drawing_layers() {
+        let pid = std::process::id();
+        let id = pid.to_string();
+        let mut raw = [
+            "10", "15", "40", "30", "7", "12", "0", "3", "0", "{a}5", "{a}5", "0", "12", "19", "{a}5", &id, "freefall",
+            "freefall", "8", "0", "44", "46", "2",
+        ]
+        .map(str::to_owned);
+        assert!(Desktop::parse(&raw, pid).unwrap().windows[0].drawing);
+        assert!(!Desktop::parse(&raw, 0).unwrap().windows[0].drawing);
+        for role in ["0", "1"] {
+            *raw.last_mut().unwrap() = role.into();
+            assert!(!Desktop::parse(&raw, pid).unwrap().windows[0].drawing);
+        }
+    }
+
+    #[test]
     fn private_needs_live_owner_window_client_and_topmost_hit() {
         let pid = std::process::id().to_string();
         let raw = [
@@ -1063,6 +1105,7 @@ mod tests {
             rect: [10., 15., 20., 20.],
             own: false,
             indicator: false,
+            drawing: false,
             vault: false,
         });
         assert_ne!(visible, desk.guide_context(0, &[]));

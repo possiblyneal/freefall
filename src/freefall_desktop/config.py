@@ -64,6 +64,7 @@ DEFAULTS = dict(
     share="",
     speed=1,
     see_freefall=False,
+    see_drawings=False,
     companion=True,
 )
 
@@ -291,6 +292,7 @@ class Preferences(QObject):
         return dict(
             type="start",
             mode=self.mode,
+            see_drawings=self.mode == "guide" and not private and self["see_drawings"],
             private=private,
             private_pixels=bool(
                 private and (self.mode in ("guide", "drive") or (self["private_pixels"] and self.mode == "background"))
@@ -329,7 +331,12 @@ class Preferences(QObject):
             summary += "\nMemory is on. Recent requests, results and stated preferences may reach the selected model. Change this in Settings > Memory."
         if not self["hide_password_managers"]:
             summary += "\nPassword manager windows are visible."
-        if self["see_freefall"]:
+        if self.mode == "guide":
+            if self["private"] or not self["see_drawings"]:
+                summary += "\nGuide drawings and Freefall windows stay hidden."
+            else:
+                summary += "\nGuide drawings can appear on the shared screen."
+        if self["see_freefall"] and not self["private"] and (self.mode != "guide" or self["see_drawings"]):
             summary += "\nFreefall windows are visible."
         if self.voice_local:
             summary += (

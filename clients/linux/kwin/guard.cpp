@@ -395,6 +395,13 @@ public Q_SLOTS:
         return boxes;
     }
 
+    // The desktop uses the on-screen-display layer only for its
+    // click-through marks. Older guards cannot separate them from controls.
+    Q_SCRIPTABLE QStringList drawingLayers()
+    {
+        return authorized() ? QStringList{QStringLiteral("osd")} : QStringList{};
+    }
+
     Q_SCRIPTABLE QStringList snapshotV3(double x, double y, uint kind, uint selected, quint64 layout)
     {
         if (!authorized())
@@ -441,7 +448,7 @@ public Q_SLOTS:
             result << w->internalId().toString() + QString::number(generation) << QString::number(w->pid())
                    << w->resourceClass() << w->desktopFileName() << QString::number(box.x())
                    << QString::number(box.y()) << QString::number(box.width()) << QString::number(box.height())
-                   << QString::number(indicator);
+                   << QString::number(indicator ? 1 : (w->isOnScreenDisplay() ? 2 : 0));
         }
         return result;
     }

@@ -486,6 +486,8 @@ class Settings(QWidget):
         f = self.group("What the model sees")
         self.toggle(f, "Hide password managers", "hide_password_managers")
         self.toggle(f, "Let the model see Freefall", "see_freefall")
+        self.toggle(f, "Show Guide drawings to the model on shared screens", "see_drawings")
+        f.addRow(label("Hiding drawings also hides Freefall windows during Guide. Private always excludes drawings."))
         f.addRow(label("Browser extension popups are not covered."))
         f = self.group("Permissions")
         f.addRow(label("Plasma asks before sharing your screen or allowing remote control."))

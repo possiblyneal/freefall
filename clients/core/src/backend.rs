@@ -45,7 +45,10 @@ pub trait Capture {
         None
     }
 
-    fn set_see_freefall(&mut self, _see: bool) {}
+    /// Return whether the capture backend can include the drawing layer.
+    fn set_visibility(&mut self, _controls: bool, _drawings: bool) -> bool {
+        false
+    }
     /// A capture privacy check failed. Send no frame, table or input until recovery.
     fn privacy_hold(&self) -> Option<&'static str> {
         None

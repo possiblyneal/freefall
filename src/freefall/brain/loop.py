@@ -1114,6 +1114,7 @@ class BrainConfig:
     # The model sees its own drawings in the screenshots (the client lets
     # the drawing layer into capture). The prompt says which marks are its own.
     draw_visible: bool = False
+    guide_layer: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
@@ -3914,6 +3915,8 @@ class Brain:
 
     def _draw_refusal(self, cmd: Command) -> str | None:
         """Why a draw line may not go out (capability, limits), or None."""
+        if self.cfg.guide_layer and not draw.guide_supported(cmd):
+            return "use pixel coordinates and Guide drawings with only an optional @id"
         if not self.cfg.draw and not draw.is_legacy(cmd):
             return (
                 "this client cannot draw that; use say, point, or plain circle, arrow and highlight "
@@ -8441,6 +8444,7 @@ class Brain:
             app_client=self.cfg.app_client,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
+            guide_layer=self.cfg.guide_layer,
             named=self.cfg.named_press,
         )
         messages = [Message("system", prompt), Message("user", context)]
