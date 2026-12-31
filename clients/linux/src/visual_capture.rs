@@ -177,6 +177,15 @@ impl VisualCapture {
         }
     }
 
+    fn visual_identity(&self, focus: String) -> String {
+        if self.devices.is_some() {
+            return focus;
+        }
+        // Keep the original capture masks in the Guide identity as well
+        // as the active field masks checked by Guard.
+        format!("{focus}:{:?}", self.masked.borrow())
+    }
+
     fn snapshot(&self) -> Option<VisualGrant> {
         VisualGrant::read(&self.guard, self.owner)
     }
@@ -255,13 +264,17 @@ impl Capture for VisualCapture {
         self.layout.borrow_mut().clear();
     }
     fn frame_focus_identity(&self) -> Option<String> {
-        self.guard.frame.borrow().as_ref().map(|f| f.focus.clone())
+        self.guard
+            .frame
+            .borrow()
+            .as_ref()
+            .map(|f| self.visual_identity(f.focus.clone()))
     }
     fn visual_context(&self) -> Option<(String, Vec<[f64; 4]>)> {
         self.guard.private?;
         let (focus, mut masks) = self.guard.visual_context()?;
         masks.extend_from_slice(&self.masked.borrow());
-        Some((focus, masks))
+        Some((self.visual_identity(focus), masks))
     }
     fn private_visual_bounds(&self) -> Option<[f64; 4]> {
         self.guard.private_client.get()
@@ -270,7 +283,10 @@ impl Capture for VisualCapture {
         if self.guard.private.is_none() {
             return Ok(None);
         }
-        self.guard.verify().map(Some).map_err(String::from)
+        self.guard
+            .verify()
+            .map(|focus| Some(self.visual_identity(focus)))
+            .map_err(String::from)
     }
     fn editable_focus_identity(&mut self) -> Result<Option<String>, String> {
         if self.guard.private.is_none() {

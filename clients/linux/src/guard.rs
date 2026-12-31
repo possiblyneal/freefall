@@ -71,7 +71,11 @@ struct Desktop {
 
 // Private text goes through the verified AT-SPI field. Permit navigation
 // and editing keys, but never a desktop modifier or a raw typing fallback.
-fn private_key(keysym: u32, editable: bool) -> bool {
+fn private_key(keysym: u32, editable: bool, modifiers: u32) -> bool {
+    if modifiers & 0x04000000 != 0 {
+        // Ctrl+Esc and similar combinations belong to the desktop.
+        return editable && matches!(keysym, 0x61 | 0x63 | 0x76 | 0x78 | 0x79 | 0x7a);
+    }
     match keysym {
         0xff09 | 0xff0d | 0xff1b | 0xff50..=0xff57 | 0xffe1..=0xffe4 => true,
         0xff08 | 0xffff | 0x20..=0x7e => editable,
@@ -192,7 +196,7 @@ impl Desktop {
 
     // The drawing layer itself belongs to our desktop parent. A new
     // obstruction, even without a focus change, invalidates the old mark.
-    fn guide_context(&self, parent: u32) -> String {
+    fn guide_context(&self, parent: u32, fields: &[Rect]) -> String {
         let above: Vec<_> = self
             .windows
             .iter()
@@ -201,7 +205,7 @@ impl Desktop {
             .filter(|w| w.pid != parent || w.indicator)
             .map(|w| (&w.id, w.rect))
             .collect();
-        format!(":{}:{above:?}", self.activity)
+        format!(":{}:{above:?}:{fields:?}", self.activity)
     }
 
     fn check_private(&self, output: [i32; 4], grant: &VisualGrant, op: Option<&Op>) -> Result<(), &'static str> {
@@ -684,7 +688,9 @@ impl Guard {
             // frame coordinates even with an unchanged active client.
             evidence.focus.push_str(&format!(":{:?}", pinned.windows));
             if self.guide {
-                evidence.focus.push_str(&after.guide_context(self.parent));
+                evidence
+                    .focus
+                    .push_str(&after.guide_context(self.parent, &evidence.fields));
             }
             self.private_client.set(Some(after.client));
         }
@@ -812,7 +818,11 @@ impl Guard {
         let (_, desk) = self.verified(Some(op))?;
         if self.private.is_some()
             && let Op::Key { keysym, press: true } = op
-            && !private_key(*keysym, self.frame.borrow().as_ref().is_some_and(|e| e.field.is_some()))
+            && !private_key(
+                *keysym,
+                self.frame.borrow().as_ref().is_some_and(|e| e.field.is_some()),
+                desk.modifiers,
+            )
         {
             return Err(OFF_TARGET);
         }
@@ -995,15 +1005,17 @@ mod tests {
 
     #[test]
     fn private_keys_require_the_field_and_exclude_desktop_modifiers() {
+        assert!(!private_key(crate::keysyms::keysym("esc").unwrap(), true, 0x04000000));
+        assert!(private_key(crate::keysyms::keysym("a").unwrap(), true, 0x04000000));
         for key in ["a", "space", "del"] {
             let sym = crate::keysyms::keysym(key).unwrap();
-            assert!(!private_key(sym, false));
-            assert!(private_key(sym, true));
+            assert!(!private_key(sym, false, 0));
+            assert!(private_key(sym, true, 0));
         }
         for key in ["cmd", "super", "option", "alt", "rightwin", "mute", "f12"] {
-            assert!(!private_key(crate::keysyms::keysym(key).unwrap(), true));
+            assert!(!private_key(crate::keysyms::keysym(key).unwrap(), true, 0));
         }
-        assert!(private_key(crate::keysyms::keysym("tab").unwrap(), false));
+        assert!(private_key(crate::keysyms::keysym("tab").unwrap(), false, 0));
     }
 
     #[test]
@@ -1039,9 +1051,10 @@ mod tests {
         desk.client[0] += 1.;
         assert!(desk.check_private(output, &grant, None).is_err());
         desk.client[0] -= 1.;
-        let visible = desk.guide_context(0);
+        let visible = desk.guide_context(0, &[]);
+        assert_ne!(visible, desk.guide_context(0, &[[20., 20., 10., 10.]]));
         desk.activity += 1;
-        assert_ne!(visible, desk.guide_context(0));
+        assert_ne!(visible, desk.guide_context(0, &[]));
         desk.activity -= 1;
         desk.hit = "overlay".into();
         desk.windows.push(Window {
@@ -1052,8 +1065,8 @@ mod tests {
             indicator: false,
             vault: false,
         });
-        assert_ne!(visible, desk.guide_context(0));
-        assert_eq!(visible, desk.guide_context(9));
+        assert_ne!(visible, desk.guide_context(0, &[]));
+        assert_eq!(visible, desk.guide_context(9, &[]));
         assert!(desk.check_private(output, &grant, Some(&motion)).is_err());
         assert!(desk.check_private(output, &grant, Some(&click)).is_err());
     }
