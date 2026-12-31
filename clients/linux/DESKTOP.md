@@ -159,8 +159,8 @@ Guide never sends input. On a verified display, Guide can show numbered
 steps, labels, notes and a written answer alongside pointers, arrows,
 highlights and circles. Open the panel to read a long answer in full.
 Choose **Dismiss** in Freefall Controls to remove one direction and its
-mark. Press Escape once to clear them all. A second Escape still stops
-the session.
+mark. Press Escape once to clear them all. Press Escape twice within one
+second to stop the session.
 
 Marks expire together after eight seconds without new ink. Opening the
 panel or losing the source frame removes placements while preserving
