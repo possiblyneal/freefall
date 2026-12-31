@@ -9,9 +9,10 @@ model and supplies its credentials. The desktop sends neither the local
 ownership token nor your saved provider keys.
 
 When the brain reports no hosted services, the connection is active.
-Check **Models** for the selected planner. Freefall can see a local
-server address, but a proxy or SSH tunnel at that address may forward
-requests and shared frames to another computer.
+With automatic startup, **Models** shows the desktop's preferred planner.
+For a separately started brain, check that brain's configuration instead.
+A proxy or SSH tunnel at a local server address may forward requests
+and shared frames to another computer.
 
 Use `wss://brain.example.org:9443/v1/session` with a trusted TLS server.
 Use a DNS name or IPv4 address. The port defaults to 443. The certificate
