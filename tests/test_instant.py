@@ -71,6 +71,11 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("right\u2003click", "click", dict(button="right")),
         ("type hello world", "type", dict(text="hello world")),
         ('type "see you at 5, ok"', "type", dict(text="see you at 5, ok")),
+        ('type "Meet at 5, then call"', "type", dict(text="Meet at 5, then call")),
+        ('type "She said "then press Tab" twice"', "type", dict(text='She said "then press Tab" twice')),
+        ("type 'Don't stop, we'll call'", "type", dict(text="Don't stop, we'll call")),
+        ('type "Say "yes" and "no""', "type", dict(text='Say "yes" and "no"')),
+        ('type "["yes", "no"]"', "type", dict(text='["yes", "no"]')),
         ("type\thello", "type", dict(text="hello")),
         ("type\u00a0hello", "type", dict(text="hello")),
         ("open Safari", "open", dict(text="Safari")),
@@ -97,6 +102,13 @@ def test_grammar_matches(text, kind, extra):
         "open the file in Preview",
         "type a reply to Anna",
         "type thanks, see you then",
+        'type "Ada" then press Tab and type "Lovelace"',
+        'type "Ada" into "First Name"',
+        'type "Ada" into First Name',
+        "type 'O'Neil' in James' 'Last Name'",
+        "type 'Ada' into John's 'First Name'",
+        r'type "Say \"yes\"" then type "no"',
+        "type “Ada”, THEN type “Lovelace”",
         "press the blue button",
         "scroll down and click buy",
         "scroll down 500",
@@ -206,9 +218,11 @@ def test_ascii_commands_in_any_case_are_unchanged(text, expected):
 
 @pytest.mark.parametrize("gap", [" \t\u00a0", " " * 600], ids=["mixed", "padded"])
 def test_strip_only_the_separators_of_trailing_words(gap):
-    assert instant.match(f"open my Rain  Notes{gap}APP,{gap}Please.!") == instant.Intent("open", text="Rain  Notes")
+    assert instant.match(f"open my Rain  Notes{gap}APP,{gap}Please.!") == instant.Intent(
+        "open", text="Rain  Notes", local=True
+    )
     assert instant.match(f"open the Downloads{gap}folder{gap}application", platform="linux") == instant.Intent(
-        "open", text="Downloads"
+        "open", text="Downloads", local=True
     )
     assert instant.match(f"press the ctrl+t{gap}keys{gap}please") == instant.Intent("press", keys=("control", "t"))
     assert instant.match(f'type "hello  there"{gap}please') == instant.Intent("type", text="hello  there")
@@ -224,7 +238,9 @@ def test_padded_requests_match_or_fall_through_promptly():
         start = time.perf_counter()
         assert instant.match(f'type "A{gap}B"') == instant.Intent("type", text=f"A{gap}B")
         assert instant.match(f"press ctrl{gap}t") == instant.Intent("press", keys=("control", "t"))
-        assert instant.match(f"open Downloads{gap}folder", platform="linux") == instant.Intent("open", text="Downloads")
+        assert instant.match(f"open Downloads{gap}folder", platform="linux") == instant.Intent(
+            "open", text="Downloads", local=True
+        )
         assert instant.match(f"open Notes{gap}and type hello") is None
         assert instant.match(f"scroll down,{gap}please continue") is None
         elapsed.append(time.perf_counter() - start)
@@ -687,6 +703,12 @@ def test_spoken_click_lands_at_the_pointer_from_push_to_talk(monkeypatch):
 
 
 def test_unmatched_text_still_goes_to_the_model(monkeypatch):
+    requests = (
+        "find the cheapest flight",
+        "again",  # no scroll in the last 15 s
+        'type "Ada" then press Tab and type "Lovelace"',
+        'type "Ada" into "First Name"',
+    )
     built = []
 
     class Planner:
@@ -707,18 +729,16 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
 
     async def run():
         async with client("dry-run", decider="fake") as (ws, s):
-            await send(ws, "input.text.append", text="find the cheapest flight")
-            await until(ws, "computer.label.updated", label="Thinking")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])  # the model's done line
-            await asyncio.wait_for(s.job, 3)
-            # "again" with no scroll in the last 15 s is not instant either.
-            await send(ws, "input.text.append", text="again")
-            await until(ws, "computer.label.updated", label="Thinking")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            await asyncio.wait_for(s.job, 3)
+            for text in requests:
+                await send(ws, "input.text.append", text=text)
+                await until(ws, "computer.label.updated", label="Thinking")
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                assert cmd["line"] == 'done "ok"'
+                await ack(ws, cmd)
+                await asyncio.wait_for(s.job, 3)
 
     asyncio.run(run())
-    assert built == ["openai:gpt-6-luna", "openai:gpt-6-luna"]
+    assert built == ["openai:gpt-6-luna"] * len(requests)
 
 
 @pytest.mark.parametrize("text", ['type #8 "hello"', 'type #8"hello"', 'type #8: "hello"', "type #8 hello"])
@@ -930,18 +950,34 @@ def mac_home(tmp_path):
     ],
 )
 def test_open_folder_phrase_names_a_folder_of_home(mac_home, said, opens):
-    assert instant.match(said, home=mac_home, platform="macos") == instant.Intent("open", text=opens)
+    local = "folder" in said.lower() or said.endswith(" app")
+    assert instant.match(said, home=mac_home, platform="macos") == instant.Intent("open", text=opens, local=local)
 
 
 @pytest.mark.parametrize("platform", ["windows", "linux"])
 def test_other_clients_get_the_folder_name_as_before(mac_home, platform):
     assert instant.match("open the Music folder", home=mac_home, platform=platform) == instant.Intent(
-        "open", text="Music"
+        "open", text="Music", local=True
     )
 
 
 def test_open_folder_phrase_without_a_home_is_unchanged():
-    assert instant.match("open my Projects folder") == instant.Intent("open", text="Projects")
+    assert instant.match("open my Projects folder") == instant.Intent("open", text="Projects", local=True)
+
+
+@pytest.mark.parametrize(
+    "said, text, local",
+    [
+        ("open my Google Drive folder", "Google Drive", True),
+        ("open the Google Drive app", "Google Drive", True),
+        ("open Google Drive application", "Google Drive", True),
+        ("open Google Drive", "Google Drive", False),
+        ("open my Google Drive", "Google Drive", False),
+        ("open the Google Drive website", "Google Drive website", False),
+    ],
+)
+def test_open_preserves_explicit_local_qualifier(said, text, local):
+    assert instant.match(said) == instant.Intent("open", text=text, local=local)
 
 
 @pytest.mark.parametrize("platform, line", [("macos", 'open "~/Projects"'), ("windows", 'open "Projects"')])
@@ -1155,3 +1191,91 @@ def test_refused_repeat_needs_a_delivered_error_to_keep_going(monkeypatch, stall
             assert states == ["stopped", "stopped", "stopped" if stall else "done"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "site, prefix",
+    [
+        ("YouTube", "https://www.youtube.com/results?search_query="),
+        ("Google", "https://www.google.com/search?q="),
+        ("GitHub", "https://github.com/search?q="),
+        ("Wikipedia", "https://en.wikipedia.org/wiki/Special:Search?search="),
+    ],
+)
+def test_search_encodes_only_one_query(site, prefix):
+    intent = instant.match(f"Search {site} for C++ café &x=1#frag")
+    lines = instant.plan(intent, 64, 48)
+    assert lines == [f'open "{prefix}C%2B%2B+caf%C3%A9+%26x%3D1%23frag"']
+    assert isinstance(parse_line(lines[0]), Command)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "search docs for birds",
+        "search google for ",
+        "search google for x and open it",
+        "search github for cats then download them",
+        "search youtube for x\npress return",
+        "search google for a\rb",
+        "search wikipedia for " + "ü" * 100,
+        "open sound settings and change volume",
+    ],
+)
+def test_compound_or_invalid_opens_fall_through(text):
+    assert instant.match(text, platform="macos") is None
+
+
+@pytest.mark.parametrize(
+    "pane, canonical",
+    [
+        ("wifi", "Wi-Fi"),
+        ("Bluetooth", "Bluetooth"),
+        ("appearance", "Appearance"),
+        ("sound", "Sound"),
+        ("privacy", "Privacy & Security"),
+        ("display", "Displays"),
+        ("notifications", "Notifications"),
+        ("keyboard", "Keyboard"),
+        ("trackpad", "Trackpad"),
+    ],
+)
+def test_pane_open_is_one_named_mac_command(pane, canonical):
+    text = f"open {pane} settings"
+    intent = instant.match(text, platform="macos")
+    assert intent.direct and instant.plan(intent, 64, 48) == [f'open "{canonical} Settings"']
+    assert not instant.match(text, platform="linux").direct
+    assert isinstance(parse_line('open "x-apple.systempreferences:com.apple.BluetoothSettings"'), Rejected)
+
+
+def test_fixed_opens_post_one_gated_line_without_remote_models(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    net = NoNetwork(monkeypatch)
+    from freefall.server import session
+
+    get_decider = session.get_decider
+    specs = []
+
+    def decider(spec, cfg):
+        specs.append(spec)
+        return get_decider(spec, cfg)
+
+    monkeypatch.setattr(session, "get_decider", decider)
+
+    async def run():
+        async with client("drive") as (ws, s):
+            s.platform = "macos"
+            for request, target in [
+                ("search youtube for red fox", "https://www.youtube.com/results?search_query=red+fox"),
+                ("open wifi settings", "Wi-Fi Settings"),
+            ]:
+                await send(ws, "input.text.append", text=request)
+                assert (await until(ws, "computer.safety.finished"))["outcome"] == "allow"
+                (cmd,) = (await until(ws, "computer.commands"))["cmds"]
+                assert cmd["line"] == f'open "{target}"'
+                await ack(ws, cmd)
+                await until(ws, "task.updated", state="done")
+                await asyncio.wait_for(s.job, 1)
+
+    asyncio.run(run())
+    assert specs == ["local", "local"] and net.calls == []

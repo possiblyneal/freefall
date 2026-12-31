@@ -149,8 +149,9 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
 const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// Brain errors that refuse the request itself: the model has no key, a
 /// scripted demo model was asked to act outside dry-run, or the model spec
-/// can never work (a vendor with no model, public #2487).
-const REFUSED_REQUEST: [&str; 3] = ["missing_key", "dry_run_only", "bad_config"];
+/// can never work (a vendor with no model, public #2487), or every item of
+/// a checklist is already checked (public #3591).
+const REFUSED_REQUEST: [&str; 4] = ["missing_key", "dry_run_only", "bad_config", "nothing_to_do"];
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
@@ -221,7 +222,16 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Polled between brain messages: true once a window of the target was
+    /// mapped or unmapped since the last poll (X11: minimized, or moved to
+    /// another desktop). The run captures at once instead of at the next
+    /// regular check, so a hidden window's hold reaches the brain within a
+    /// read, not up to a second later (public #3401). None: regular checks only.
+    pub window_changed: Option<WindowChanged>,
 }
+
+/// See [`RunHooks::window_changed`].
+pub type WindowChanged = Box<dyn FnMut() -> bool>;
 
 impl RunHooks {
     /// The hooks of a `--fake` run: the fake target, no user input, no
@@ -232,6 +242,7 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            window_changed: None,
         }
     }
 }
@@ -352,7 +363,14 @@ pub fn run_with_output(
     c.send_text(text)?;
     let start = Instant::now();
     let mut own = OwnTasks::default();
-    let outcome = wait_for_task(&mut c, &mut own, Duration::from_secs(a.seconds), || start.elapsed());
+    let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
+    let outcome = wait_for_task_watching(
+        &mut c,
+        &mut own,
+        Duration::from_secs(a.seconds),
+        || start.elapsed(),
+        &mut *window_changed,
+    );
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -578,11 +596,15 @@ impl OwnTasks {
 /// error when the brain stopped it or `budget` ran out. Another task's done
 /// or stop never ends the run. Polls take the remaining budget, so a huge
 /// `--seconds` never overflows an `Instant`.
-fn wait_for_task<T: Transport>(
+///
+/// Captures as soon as `window_changed` says a window of the target was
+/// mapped or unmapped ([`RunHooks::window_changed`]).
+fn wait_for_task_watching<T: Transport>(
     c: &mut Client<T>,
     own: &mut OwnTasks,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    window_changed: &mut dyn FnMut() -> bool,
 ) -> Result<(), String> {
     // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
     const REPAINT: Duration = Duration::from_millis(250);
@@ -641,6 +663,11 @@ fn wait_for_task<T: Transport>(
             };
             response = Some(now.saturating_add(delay));
         }
+        if window_changed() {
+            // Minimized or moved away: the capture finds no window and sends
+            // the hold. Still never two frames back to back (`due`).
+            response = Some(response.map_or(now, |at| at.min(now)));
+        }
         if now >= due(response) {
             c.poll_user()?;
             if c.stopped() {
@@ -656,6 +683,16 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+/// [`wait_for_task_watching`] with regular checks only.
+#[cfg(test)]
+fn wait_for_task<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    wait_for_task_watching(c, &mut OwnTasks::default(), budget, elapsed, &mut || false)
 }
 
 #[cfg(test)]
@@ -1489,10 +1526,47 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, &mut OwnTasks::default(), budget, || {
-                clock.next().unwrap_or(budget)
-            });
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
+        }
+    }
+
+    #[test]
+    fn an_all_checked_list_ends_at_once_and_other_errors_still_wait() {
+        // public #3591: every item of the checklist was already checked, so no
+        // task will ever start. The brain says so with `nothing_to_do`; a
+        // generic `bad_event` still waits for the task as before.
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let all_checked = "nothing to do: every task in the list is already checked off";
+        let cases = [
+            ("nothing_to_do", all_checked, Err(all_checked.to_string())),
+            (
+                "bad_event",
+                "Invalid event or busy session",
+                Err(TASK_TIMEOUT.to_string()),
+            ),
+        ];
+        for (code, message, expected) in cases {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(
+                ClientConfig::new("freefall-windows/0.2"),
+                transport,
+                fakes::backends(None).0,
+            );
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            let error = json!({"code": code, "message": message});
+            brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, 2, &error)).unwrap();
+            let budget = Duration::from_secs(30);
+            let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            assert_eq!(outcome, expected, "{code}");
         }
     }
 
@@ -1527,9 +1601,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, &mut OwnTasks::default(), budget, || {
-                clock.next().unwrap_or(budget)
-            });
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -1571,9 +1643,7 @@ mod tests {
             // then the budget runs out.
             let budget = Duration::from_secs(30);
             let mut clock = std::iter::repeat_n(Duration::ZERO, 2 * events.len() + 4);
-            wait_for_task(&mut c, &mut OwnTasks::default(), budget, || {
-                clock.next().unwrap_or(budget)
-            })
+            wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget))
         };
         let user = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "t", "origin": "user"});
         let model = |id: u64, state: &str| json!({"task_id": id, "state": state, "title": "m", "origin": "model"});
@@ -1724,9 +1794,139 @@ mod tests {
         let mut c = Client::new(cfg, t, backends);
         c.start(Duration::from_secs(1)).unwrap();
         c.capture_once().unwrap();
-        wait_for_task(&mut c, &mut OwnTasks::default(), Duration::from_secs(2), || now.get()).unwrap();
+        wait_for_task(&mut c, Duration::from_secs(2), || now.get()).unwrap();
         drop(c);
         frames
+    }
+
+    // public #3401: a Private-mode target minimized (or moved to another
+    // desktop) at `away_ms`. Returns when each frame and the hold went out,
+    // in ms on the runner's clock. With `watch`, the X11 unmap reaches the
+    // run loop through `RunHooks::window_changed` (stubbed here).
+    fn hold_times(away_ms: Option<u64>, watch: bool, spurious_ms: Option<u64>) -> (Vec<u128>, Vec<u128>) {
+        use crate::protocol::{encode, ev};
+        use crate::transport::Incoming;
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct Script {
+            now: Rc<Cell<Duration>>,
+            created: Option<String>,
+            away: Option<Duration>,
+            windows: Rc<RefCell<Vec<WindowInfo>>>,
+            unmapped: Rc<Cell<bool>>,
+            frames: Rc<RefCell<Vec<u128>>>,
+            holds: Rc<RefCell<Vec<u128>>>,
+        }
+        impl Transport for Script {
+            fn send_text(&mut self, text: String) -> Result<(), String> {
+                if text.contains("\"frames_held\":\"") {
+                    self.holds.borrow_mut().push(self.now.get().as_millis());
+                }
+                Ok(())
+            }
+            fn send_binary(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.frames.borrow_mut().push(self.now.get().as_millis());
+                Ok(())
+            }
+            fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+                if let Some(created) = self.created.take() {
+                    return Ok(Some(Incoming::Text(created)));
+                }
+                let until = self.now.get() + timeout;
+                // The window manager unmaps the frame: the window list says
+                // so from now on, and the X server queues an UnmapNotify.
+                if let Some(at) = self.away.filter(|at| *at <= until) {
+                    self.away = None;
+                    self.now.set(at);
+                    self.windows.borrow_mut().clear();
+                    self.unmapped.set(true);
+                    return Ok(None);
+                }
+                self.now.set(until);
+                Ok(None)
+            }
+        }
+
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let now = Rc::new(Cell::new(Duration::ZERO));
+        let unmapped = Rc::new(Cell::new(false));
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let holds = Rc::new(RefCell::new(Vec::new()));
+        let t = Script {
+            now: now.clone(),
+            created: Some(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session":"s_1","brain":"test"}),
+            )),
+            away: away_ms.map(Duration::from_millis),
+            windows: h.windows.clone(),
+            unmapped: unmapped.clone(),
+            frames: frames.clone(),
+            holds: holds.clone(),
+        };
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, t, backends);
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        let clock = now.clone();
+        let mut spurious = spurious_ms.map(Duration::from_millis);
+        let mut window_changed = move || {
+            if spurious.is_some_and(|at| clock.get() >= at) {
+                spurious = None;
+                return true; // a map event while the window stays visible
+            }
+            unmapped.replace(false)
+        };
+        let budget = Duration::from_millis(1600);
+        let outcome = if watch {
+            wait_for_task_watching(
+                &mut c,
+                &mut OwnTasks::default(),
+                budget,
+                || now.get(),
+                &mut window_changed,
+            )
+        } else {
+            wait_for_task(&mut c, budget, || now.get())
+        };
+        assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
+        drop(c);
+        (frames.take(), holds.take())
+    }
+
+    #[test]
+    fn a_minimized_target_is_held_at_the_unmap_not_at_the_next_regular_check() {
+        // Without the watch the hold waits for the one-second check: for that
+        // long observe returned the old picture as current (public #3401).
+        assert_eq!(hold_times(Some(300), false, None), (vec![0], vec![1000]));
+        // The unmap the X server reports at once captures right away.
+        let (frames, holds) = hold_times(Some(300), true, None);
+        assert_eq!(frames, [0]);
+        assert_eq!(holds.len(), 1, "{holds:?}");
+        assert!(holds[0] <= 400, "held at {} ms, not at the unmap (300 ms)", holds[0]);
+    }
+
+    #[test]
+    fn a_still_visible_target_keeps_its_regular_frames_with_the_watch() {
+        // Nothing changes on screen: the same frames as without the watch,
+        // and never a hold for a window that is only still.
+        assert_eq!(hold_times(None, true, None), hold_times(None, false, None));
+        assert_eq!(hold_times(None, true, None), (vec![0, 1000], vec![]));
+        // A map event on a visible window captures it, one repaint after the
+        // last frame at the earliest, keeps the regular check and holds nothing.
+        let (frames, holds) = hold_times(None, true, Some(100));
+        assert_eq!(frames, [0, 250, 1000]);
+        assert!(holds.is_empty(), "{holds:?}");
     }
 
     #[test]

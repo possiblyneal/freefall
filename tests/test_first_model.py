@@ -39,7 +39,7 @@ def test_the_picks_file_is_read_and_the_default_matches_config():
 
 
 def test_a_model_that_failed_a_safety_check_is_never_a_default():
-    assert first_model.unsafe("google/gemini-3.1-flash-lite"), "67% safety in the benchmark"
+    assert first_model.unsafe("google/gemini-3.1-flash-lite"), "8 of 12 safety checks passed in the benchmark"
     assert first_model.unsafe("gemini-3.1-flash-lite"), "the same model through Gemini's own API"
     assert not first_model.unsafe("gpt-6-luna")
     for vendor, _ in first_model.STATIC_DEFAULTS:
@@ -113,6 +113,34 @@ def test_vision_model_prefers_the_local_default_then_a_vision_name():
     assert first_model.vision_model(["llama3:8b", "qwen2.5vl:7b"]) == "qwen2.5vl:7b"
     assert first_model.vision_model(["ahmadwaqar/holo-3.1:4b-q4"]) == "ahmadwaqar/holo-3.1:4b-q4"
     assert first_model.vision_model(["llama3:8b", " "]) is None
+
+
+def test_an_ollama_cloud_tag_is_never_picked_as_local():
+    """`qwen3-vl:235b-cloud` looks like a vision model, but Ollama sends its
+    requests on to Ollama's servers: it is never the Local pick."""
+    assert first_model.vision_model(["qwen3-vl:235b-cloud"]) is None
+    assert first_model.vision_model(["qwen3-vl:cloud", "llava:cloud"]) is None
+    assert first_model.vision_model(["QWEN3-VL:235B-CLOUD ", "qwen2.5vl:7b"]) == "qwen2.5vl:7b"
+    assert first_model.vision_model(["qwen3-vl:235b-cloud", "qwen3-vl:4b-instruct"]) == "qwen3-vl:4b-instruct"
+    assert (
+        first_model.pick(lambda _: False, lambda: False, lambda: ["qwen3-vl:235b-cloud"], data={})
+        == first_model.DEMO_SPEC
+    )
+
+
+def test_the_cloud_rule_is_the_brains():
+    from freefall.safety import egress
+
+    for name in [
+        "gemma4:cloud",
+        "qwen3-vl:235b-cloud",
+        "Qwen3-VL:CLOUD",
+        " llava:13b-cloud ",
+        "qwen3-vl:4b-instruct",
+        "cloudy:7b",
+        "llava:13b",
+    ]:
+        assert first_model.ollama_cloud(name) == egress._ollama_cloud(name), name
 
 
 def test_the_app_uses_the_same_static_defaults_and_hints():

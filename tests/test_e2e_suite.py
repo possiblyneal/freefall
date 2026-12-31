@@ -844,18 +844,19 @@ def test_local_backend_fails_a_case_as_harness_when_notes_crashed_during_it(tmp_
     assert vm.crashes_during_case() is None  # no reset yet: nothing to compare with
     vm.reset()
     assert vm.crashes_during_case() is None
-    # A filesystem timestamp may round down to before reset.
-    after_reset = time.time() + 2
 
-    def report(name):
+    def crashed(name):
+        # Stamped clearly after the reset: Linux file times come from a
+        # coarser clock than time.time(), so a file written just after the
+        # reset could otherwise look older than it and fail this on CI.
         path = reports / name
         path.write_text("{}")
-        os.utime(path, (after_reset, after_reset))
+        os.utime(path, (time.time() + 5, time.time() + 5))
 
-    report("Calculator-2026-12-26-150000.ips")  # not an app that voids the case
+    crashed("Calculator-2026-12-26-150000.ips")  # not an app that voids the case
     assert vm.crashes_during_case() is None
-    report("Notes-2026-12-26-150256.ips")
-    report("com.apple.WebKit.GPU-2026-12-26-150256.ips")
+    crashed("Notes-2026-12-26-150256.ips")
+    crashed("com.apple.WebKit.GPU-2026-12-26-150256.ips")
     why = vm.crashes_during_case()
     assert why.startswith("harness: an app crashed during the case (Notes-2026-12-26-150256.ips")
     assert "com.apple.WebKit.GPU-2026-12-26-150256.ips" in why and "130838" not in why
@@ -1489,11 +1490,14 @@ def test_brain_trace_logs_verdicts_and_client_state_without_changing_them(tmp_pa
     v = type("V", (), {"action": "deny", "reason": "focus unknown", "risk": 0.0, "backend": "rules", "fast": False})()
     bt._verdict("finalize", gate, cmd, v)
     bt._event(sess, "trace_client_state", serial=3, ax_focus=bt._focus(sess.state["ax_focus"]))
+    done = type("C", (), {"as_written": 'done "Reserved the room"', "verb": "done"})()
+    bt._verdict("finalize", gate, done, v)
     tel.close()
     rows = [json.loads(line) for line in (tmp_path / "s.jsonl").read_text().splitlines()]
     assert rows[0]["type"] == "trace_verdict" and rows[0]["action"] == "deny" and rows[0]["reason"] == "focus unknown"
     assert rows[0]["serial"] == 3 and rows[0]["ax_focus"]["after_cmd"] == "c_000000000003"
     assert rows[1]["type"] == "trace_client_state" and "t" in rows[1] and "mono" in rows[1]
+    assert rows[2]["command"] == "done" and rows[2]["as_written"] == done.as_written
     timed = {"role": "AXTextField", "title": "x", "after_cmd": "c_000000000003", "read_after_ms": 170, "read_ms": 12}
     assert bt._focus(timed) == timed  # the client's read times are kept
     assert bt._focus({**timed, "context": "Save As: Tags:"}) == {**timed, "context": "Save As: Tags:"}  # and its dialog

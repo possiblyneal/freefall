@@ -406,11 +406,41 @@ public final class Executor {
 
     /// The frontmost app's pid: where drive-mode key events land.
     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
-    /// The app of an open menu bar panel (Control Center, a menu extra), or
-    /// nil: with no target app in Drive, element lines and the whole-screen
-    /// table use it instead of the app in front, which the panel never is.
-    /// Replaceable in tests.
-    public var menuBarPanelPID: () -> pid_t? = { Apps.menuBarPanelApp()?.processIdentifier }
+    /// Candidate apps of open menu bar panels (Control Center, a menu extra),
+    /// front to back: with no target app in Drive, element lines and the
+    /// whole-screen table use the first candidate that lists elements instead
+    /// of the app in front, which the panel never is. Replaceable in tests.
+    public var menuBarPanelPIDs: () -> [pid_t] = { Apps.menuBarPanelPIDs() }
+    /// Whether the app of a menu bar panel candidate lists any element in a
+    /// whole-screen table (`screenPanelPID`). Replaceable in tests.
+    public var panelHasElements: (pid_t) -> Bool = { Executor.listsElements($0) }
+    /// Tight walk and IPC timeout budgets for probing panel candidates off
+    /// the main thread, so a slow or hung accessory never stalls table reads.
+    static let panelProbeMaxNodes = 200
+    static let panelProbeTimeout: Float = 0.1
+    /// At least one element of `pid` lands on a display, as a whole-screen
+    /// table would list it. One element is enough; the walk stops there.
+    static func listsElements(_ pid: pid_t) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        return Displays.all().contains {
+            !AXSearch.elements(of: app, mapping: Displays.mapping(for: $0), limit: 1,
+                               maxNodes: panelProbeMaxNodes, messagingTimeout: panelProbeTimeout).1.isEmpty
+        }
+    }
+    /// The first open menu bar panel candidate (`menuBarPanelPIDs`, front to
+    /// back) that is not Freefall and lists at least one element, or nil. A
+    /// candidate that lists no element is skipped so a real panel behind it
+    /// (such as Control Center behind an invisible accessory window) still
+    /// wins, and if none lists elements the app in front is read. Every panel
+    /// window still covers what lies under it (ScreenTableFilter.covers,
+    /// `covered(at:)`), so nothing behind a panel, readable or not, is listed
+    /// or clicked.
+    public func screenPanelPID() -> pid_t? {
+        for panel in menuBarPanelPIDs() {
+            if panel != ownPID, panelHasElements(panel) { return panel }
+        }
+        return nil
+    }
     /// Background: the element under a click in the target app, and selecting
     /// a row or cell through Accessibility. Replaceable so tests need no app.
     public var backgroundHit: (pid_t, CGPoint) -> AXNode? = { pid, p in Executor.appForHitTest(pid).elementOrDeepest(at: p) }
@@ -524,6 +554,9 @@ public final class Executor {
     var bundleOfPID: (pid_t) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
     /// Reads an app's keyboard focus. Replaceable in tests.
     var readFocus: (pid_t) -> FocusRead = { Executor.readAXFocus($0) }
+    /// Event-driven macOS AXObserver watcher shared from `ClientSession` for
+    /// instant wakeup on focus/window notifications.
+    public weak var axWatcher: AXUIWatcher?
     /// Hit-tests an app at a Quartz global point. Replaceable in tests.
     var readElementAt: (pid_t, CGPoint) -> FocusRead = { Executor.readAXElement($0, at: $1) }
     /// The drive-mode left click just before, for the focus check of the next 'type'.
@@ -600,7 +633,7 @@ public final class Executor {
     /// Without it, typing into a password field is refused (`secure_field`).
     /// `activate` (`WireCommand.activate`): a Background `open` brings the
     /// app or folder forward; ignored for every other line and mode.
-    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false, activate: Bool = false) -> ExecOutcome {
+    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false, localMenu: Bool = false, activate: Bool = false) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         commandDepth += 1
@@ -633,6 +666,19 @@ public final class Executor {
         }
         if !confirmed, mode == .background || mode == .drive, Self.goesToFocusedField(cmd), typesIntoSecureField() {
             return Self.secureFieldRefusal
+        }
+        if case .menu(let path) = cmd {
+            if mode == .dryRun { return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now()) }
+            guard confirmed || (localMenu && MenuPath.isLocal(path)), held.keys.isEmpty, let pid = targetPID(at: nil), pid != ownPID,
+                  frontmostPID() == pid, let item = MenuPath.resolve(path, pid: pid),
+                  frontmostPID() == pid else {
+                return ExecOutcome(ok: false, error: "menu unavailable or unconfirmed", via: "none")
+            }
+            let posted = clock.now()
+            guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else {
+                return ExecOutcome(ok: false, error: "menu press failed", via: "ax-menu")
+            }
+            return ExecOutcome(ok: true, via: "ax-menu", postedAt: posted)
         }
         if case .open(let name) = cmd { return open(name, activate: activate) }
         // The picture travels with the wire command; the session calls copyPicture.
@@ -1319,6 +1365,12 @@ public final class Executor {
     /// The part of a menu an element is, by its role: an item, or the
     /// button that opens one. Nil for anything else.
     enum WebMenuPart: Equatable { case item, opener }
+    static func pageSelect(role: String, inPage: Bool, bundle: String?) -> Bool {
+        guard inPage, role == "AXPopUpButton", let bundle else { return false }
+        return bundle == "com.apple.Safari" || bundle == "com.apple.SafariTechnologyPreview"
+            || SecureFieldMask.chromiumBrowsers.contains(bundle)
+    }
+
     static func webMenuPart(role: String) -> WebMenuPart? {
         switch role {
         case "AXMenuItem": return .item
@@ -1423,13 +1475,79 @@ public final class Executor {
     /// How long apart the two frame reads of a page's menu item are.
     var webSettle: Double = 0.05
 
+    /// Chrome can expose a tab title through AXChildren without exposing
+    /// its AXParent. Require the exact hit in the tab's own subtree in that
+    /// case. Never infer ownership from overlapping frames or a common window.
+    static func tabHit(_ hit: AXNode, tab: AXNode, parent: (AXNode) -> AXNode?,
+                       role: (AXNode) -> String = { $0.role }, children: (AXNode) -> [AXNode] = { $0.children }) -> Bool {
+        if CFEqual(hit.element, tab.element) { return true }
+        let labels = ["AXStaticText", "AXGroup", "AXImage"]
+        guard labels.contains(role(hit)) else { return false }
+        if isWithin(hit, tab, parent: parent) { return true }
+        var pending = Array(children(tab).prefix(16))
+        for _ in 0..<32 {
+            guard let child = pending.popLast() else { break }
+            if CFEqual(child.element, hit.element) { return true }
+            if role(child) == "AXGroup" { pending.append(contentsOf: children(child).prefix(16)) }
+        }
+        return false
+    }
+
+    /// Chrome can stop at the tab strip in both hit tests.
+    lazy var systemTabHit: (CGPoint) -> AXNode? = { point in
+        let system = AXNode.systemWide
+        AXUIElementSetMessagingTimeout(system.element, 0.2)
+        return system.element(at: point)
+    }
+
+    static func passiveTabGroup(_ node: AXNode) -> Bool {
+        let read = node.reads([kAXTitleAttribute, kAXDescriptionAttribute, kAXSubroleAttribute])
+        guard !read.failed.contains(true), (AXNode.text(read.values[0]) ?? "").isEmpty,
+              (AXNode.text(read.values[1]) ?? "").isEmpty,
+              ["", "AXUnknown", "AXTabGroup"].contains(AXNode.text(read.values[2]) ?? "") else { return false }
+        var actions: CFArray?
+        guard AXUIElementCopyActionNames(node.element, &actions) == .success, let actions else { return false }
+        return CFArrayGetCount(actions) == 0
+    }
+
+    func browserTabHit(_ hit: AXNode?, tab: AXNode, centre: CGPoint,
+                       pid: (AXNode) -> pid_t = { $0.pid }, role: (AXNode) -> String = { $0.role },
+                       passive: (AXNode) -> Bool = Executor.passiveTabGroup) -> Bool {
+        let owner = pid(tab)
+        guard owner > 0 else { return false }
+        let strip = ["AXGroup", "AXTabGroup"]
+        func onStrip(_ node: AXNode) -> Bool {
+            if Self.isWithin(tab, node, parent: parentOf) { return true }
+            // Chrome can hit a transparent group beside the AXTabGroup
+            // under the very same parent. A common window is insufficient.
+            guard role(node) == "AXGroup", let tabs = parentOf(tab), role(tabs) == "AXTabGroup",
+                  pid(tabs) == owner, let shared = parentOf(tabs), role(shared) == "AXGroup",
+                  pid(shared) == owner, let parent = parentOf(node), CFEqual(parent.element, shared.element),
+                  let a = itemFrame(tabs), let b = itemFrame(node), a.contains(centre), b.contains(centre),
+                  abs(a.minX - b.minX) <= 2, abs(a.maxX - b.maxX) <= 2,
+                  abs(a.minY - b.minY) <= 2, abs(a.maxY - b.maxY) <= 2 else { return false }
+            return passive(node)
+        }
+        if let hit {
+            guard pid(hit) == owner else { return false }
+            if Self.tabHit(hit, tab: tab, parent: parentOf, role: role) { return true }
+            guard (strip.contains(role(hit)) || ["AXWindow", "AXApplication"].contains(role(hit))),
+                  onStrip(hit) else { return false }
+        }
+        guard let actual = systemTabHit(centre), pid(actual) == owner else { return false }
+        if Self.tabHit(actual, tab: tab, parent: parentOf, role: role) { return true }
+        // Both answers must identify this tab's strip.
+        guard let hit, strip.contains(role(hit)), strip.contains(role(actual)) else { return false }
+        return CFEqual(actual.element, hit.element) || onStrip(actual)
+    }
+
     /// Before a click at the centre of a page's menu item: nil when it may
     /// go, else why not (the line is refused with `stale_target` and nothing
     /// is posted). Its frame must be the one the press was checked against
     /// (`checked`, x y w h) and stay so over two reads `webSettle` apart,
     /// and the app's hit test at its centre must be the item or inside it.
     /// `what` names the element in the reason.
-    func webItemSteady(_ node: AXNode, checked: [Double], what: String = "menu item") -> String? {
+    func webItemSteady(_ node: AXNode, checked: [Double], what: String = "menu item", browserTab: Bool = false) -> String? {
         guard checked.count == 4 else { return "the \(what) has no frame" }
         let seen = CGRect(x: checked[0], y: checked[1], width: checked[2], height: checked[3])
         guard let first = itemFrame(node), Self.sameFrame(first, seen) else {
@@ -1440,7 +1558,10 @@ public final class Executor {
             return what == "menu item" ? "the menu is still moving; nothing was clicked" : "the \(what) is still moving; nothing was clicked"
         }
         let centre = CGPoint(x: second.midX, y: second.midY)
-        guard let hit = hitAt(node.pid, centre), Self.isWithin(hit, node, parent: parentOf) else {
+        let hit = hitAt(node.pid, centre)
+        let inside = browserTab ? browserTabHit(hit, tab: node, centre: centre)
+            : hit.map { Self.isWithin($0, node, parent: parentOf) } ?? false
+        guard inside else {
             return "another element is at the \(what)'s centre; nothing was clicked"
         }
         return nil
@@ -2312,8 +2433,11 @@ public final class Executor {
     // MARK: - open "name"
 
     /// Name -> app or folder on this Mac (OpenTarget), else a running app by
-    /// name or bundle id. Replaceable in tests.
-    public var resolveOpen: (String) -> OpenTarget? = { name in
+    /// name or bundle id. Throws `ApplicationNames.DidYouMean` when nothing
+    /// has that name and one installed app's is close: the only way a guess
+    /// reaches `open`, so a test that replaces this never reads the Mac's
+    /// app folders. Replaceable in tests.
+    public var resolveOpen: (String) throws -> OpenTarget? = { name in
         let fm = FileManager.default
         let isFolder: (String) -> Bool = { p in
             var dir: ObjCBool = false
@@ -2324,7 +2448,7 @@ public final class Executor {
             return t
         }
         if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }
-        return ApplicationNames.installed(name)
+        return try ApplicationNames.find(name)
     }
 
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
@@ -2409,6 +2533,23 @@ public final class Executor {
         return Bundle(url: url)?.bundleIdentifier?.lowercased() == t
     }
 
+    // Only these names reach System Settings. Never accept a scheme, query
+    // or extension identifier from an open line, or use a custom URL handler.
+    static let settingsPanes = [
+        "Accessibility Settings": "Accessibility-Settings.extension",
+        "Appearance Settings": "Appearance-Settings.extension",
+        "Bluetooth Settings": "BluetoothSettings",
+        "Displays Settings": "Displays-Settings.extension",
+        "Keyboard Settings": "Keyboard-Settings.extension",
+        "Mouse Settings": "Mouse-Settings.extension",
+        "Notifications Settings": "Notifications-Settings.extension",
+        "Privacy & Security Settings": "settings.PrivacySecurity.extension",
+        "Sound Settings": "Sound-Settings.extension",
+        "Trackpad Settings": "Trackpad-Settings.extension",
+        "Wallpaper Settings": "Wallpaper-Settings.extension",
+        "Wi-Fi Settings": "wifi-settings-extension",
+    ]
+
     /// `open "name"`: no input events. Dry-run resolves and reports only.
     /// Background opens without bringing anything forward; drive brings it
     /// forward. A session with a target app opens only that app. Drive
@@ -2420,7 +2561,12 @@ public final class Executor {
         if mode == .guide { return fail(Self.guideRefusal) }
         let target: OpenTarget
         do {
-            if let url = try OpenTarget.linkURL(name) {
+            if let pane = Self.settingsPanes[name] {
+                let settings = URL(fileURLWithPath: "/System/Applications/System Settings.app")
+                guard isTargetApp(settings.path) else { return fail("off_target_app") }
+                guard let url = URL(string: "x-apple.systempreferences:com.apple.\(pane)") else { return fail("open_failed") }
+                target = .link(url: url, browser: settings)
+            } else if let url = try OpenTarget.linkURL(name) {
                 var browser: URL?
                 if targetApp != nil {
                     guard url.scheme?.lowercased() != "mailto", let app = targetBrowser() else {
@@ -2441,18 +2587,28 @@ public final class Executor {
                 }
                 target = .link(url: url, browser: browser)
             } else {
-                guard let resolved = resolveOpen(name) else { return fail("open_not_found") }
+                guard let resolved = try resolveOpen(name) else { return fail("open_not_found") }
                 target = resolved
             }
         } catch let error as OpenTarget.LinkError {
             return fail(error.rawValue)
+        } catch let close as ApplicationNames.DidYouMean {
+            // Never opened: the brain asks the user, or hands the name to the
+            // planner's one recovery turn. Private mode sends no guess at all,
+            // not even the shared app's name: whether one came back, or which,
+            // could tell of an app the user did not share.
+            return fail(targetApp == nil ? "open_not_found: did_you_mean=\(close.name)" : "open_not_found")
         } catch {
             return fail("open_invalid_url")
         }
         let kind: String
         switch target {
         case .link(let url, _):
-            kind = url.scheme?.lowercased() == "mailto" ? "draft" : "url"
+            switch url.scheme?.lowercased() {
+            case "x-apple.systempreferences": kind = "app"
+            case "mailto": kind = "draft"
+            default: kind = "url"
+            }
         case .app(let path):
             kind = "app"
             if !isTargetApp(path) { return fail("off_target_app") }
@@ -2514,7 +2670,7 @@ public final class Executor {
         // A link or a draft in Drive: name the app it was handed to (the
         // browser, Mail), so the brain sends keys only once a report names
         // that app, never to the app still in front while it comes forward.
-        if mode == .drive, case .link(let url, let browser) = target,
+        if forward, case .link(let url, let browser) = target,
            let path = (browser ?? defaultHandler(url))?.path, let pid = pidOpened(path), let name = appName(pid) {
             observed["opened_app"] = name
         }
@@ -2593,12 +2749,8 @@ public final class Executor {
 
     static func readSelection(pid: pid_t?) -> (text: String?, via: String) {
         let none: (text: String?, via: String) = (nil, selectionReads.none)
-        guard let pid else { return none }
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute as CFString,
-                                            &focused) == .success,
-              let f = focused, CFGetTypeID(f) == AXUIElementGetTypeID() else { return none }
-        let el = f as! AXUIElement  // swiftlint:disable:this force_cast
+        guard let pid, let node = AXFocusReader.focusedNode(pid: pid, timeout: 0.2) else { return none }
+        let el = node.element
         var text: CFTypeRef?
         if AXUIElementCopyAttributeValue(el, kAXSelectedTextAttribute as CFString, &text) == .success,
            let s = text as? String, !s.isEmpty {
@@ -2768,7 +2920,7 @@ public final class Executor {
     public func elementApp() -> pid_t? {
         if let name = targetApp { return Apps.find(name)?.processIdentifier }
         if mode == .background || mode == .dryRun, let last = lastPID, last != ownPID, isRunning(last) { return last }
-        if mode != .background, mode != .dryRun, let panel = menuBarPanelPID(), panel != ownPID { return panel }
+        if mode != .background, mode != .dryRun, let panel = screenPanelPID() { return panel }
         guard let f = frontmostPID(), f != ownPID else { return nil }
         return f
     }
@@ -2837,6 +2989,14 @@ public final class Executor {
     /// AX-only lines keep AXPress: no click may go out for them.
     static func pressesByClick(role: String, axOnly: Bool) -> Bool {
         !axOnly && role == "AXStaticText"
+    }
+
+    /// Chrome can update the selected radio and address bar on AXPress
+    /// without activating the tab's web contents. Only native browser
+    /// controls qualify. Web forms keep their ordinary press semantics.
+    static func browserTab(role: String, bundleID: String?, native: () -> Bool) -> Bool {
+        guard role == "AXRadioButton" || role == "AXTab", let bundleID, addressBarBrowsers.contains(bundleID) else { return false }
+        return native()
     }
 
     /// A to-do row whose name starts with its done state (Reminders:
@@ -2924,6 +3084,15 @@ public final class Executor {
 
         switch cmd {
         case .pressElement:
+            // A page can name its own controls Back or Forward. Only the
+            // browser's own controls may use the navigation shortcut.
+            if axOnly, !node.isText || now.name.lowercased().contains("address") {
+                guard let bundle = bundleIDOf(pid) else { return Self.axFocusFailed }
+                if bundle != "com.apple.systempreferences" && bundle != "com.apple.finder" {
+                    guard Self.addressBarBrowsers.contains(bundle), let center,
+                          onNativeUI(pid, center), !inWebPage(node) else { return Self.axFocusFailed }
+                }
+            }
             // An element in a window behind another of the app's windows, in
             // Drive: that window comes to the front first. A click at the
             // centre went to the window in front, and a press on a tab there
@@ -2976,6 +3145,23 @@ public final class Executor {
                 guard axSelect(node) else { return fail(Self.notSelected, Self.todoNotSelectedDetail) }
                 out = ExecOutcome(ok: true, via: "ax-select", postedAt: t, observed: node.summary, cursor: center)
                 out.observed["selected"] = "true"
+            } else if mode == .drive, now.role == "AXRadioButton" || now.role == "AXTab",
+                      Self.browserTab(role: now.role, bundleID: bundleIDOf(pid), native: {
+                          guard let window = node.node(kAXWindowAttribute) else { return false }
+                          return ElementReader.inChrome(node, window: window)
+                      }) {
+                // Refuse the AX-only attempt so the normal checked click
+                // path can retry. Never post a click on an AX-only line.
+                if axOnly { return Self.axFocusFailed }
+                if let why = webItemSteady(node, checked: now.frame, what: "browser tab", browserTab: true) { return fail("stale_target", why) }
+                out = atCenter(.click(x: 0, y: 0, button: .left, count: 1))
+            } else if opener, Self.pageSelect(role: now.role, inPage: inPage, bundle: bundleIDOf(pid)) {
+                // AXPress can block while a native select is tracking its
+                // menu, starving the next focus and table reads. Open once
+                // through the checked event path, never retry a blind press.
+                if axOnly { return Self.axFocusFailed }
+                if let why = webItemSteady(node, checked: now.frame, what: "list button") { return fail("stale_target", why) }
+                out = atCenter(.click(x: 0, y: 0, button: .left, count: 1))
             } else if Self.pressesByClick(role: now.role, axOnly: axOnly) {
                 // Page text (AXStaticText) is clicked at its centre, not AXPress, and
                 // only where it holds still and is what the app hits there: a list

@@ -117,7 +117,7 @@ def run(
     brain.executor.execute = execute
     task = "Append result to Name then open Inbox" if new_table == "updated" else "open search results"
     result = asyncio.run(brain.run(task))
-    second = planner.calls[1]["messages"][1].content if len(planner.calls) > 1 else ""
+    second = planner.calls[1]["messages"][-1].content if len(planner.calls) > 1 else ""
     judged = [c["text"] for c in decider.calls if "step_done" in c["questions"]]
     return result, planner, second, judged
 
@@ -154,8 +154,9 @@ def test_a_table_read_before_the_post_action_frame_keeps_the_refusal():
 
 
 def test_a_frame_captured_before_the_click_backs_nothing():
+    # Never judged; with no frame after the click, no new plan either (#2840).
     result, planner, second, judged = run(captured=1.4)
-    assert len(planner.calls) == 2 and REFUSED in second and not judged
+    assert len(planner.calls) == 1 and result.status == "unverified" and not judged
 
 
 def test_no_post_action_frame_backs_nothing():
@@ -188,13 +189,15 @@ def test_linux_background_press_requires_a_fresh_change_on_the_target(monkeypatc
         assert result.status != "done" and REFUSED in second and not judged
 
 
-def test_linux_background_press_with_cached_pixels_needs_a_post_action_read(monkeypatch):
+def test_linux_background_press_needs_a_post_action_frame_even_with_a_fresh_read(monkeypatch):
     as_brain_host(monkeypatch, "linux")
-    result, _, _, judged = run(linux=True, captured=1.2, read_t=1.8)
-    assert result.status == "done" and judged and "3 results" in judged[-1]
-    for read_t in (None, 1.4, 1.5):
-        result, _, second, judged = run(linux=True, captured=1.2, read_t=read_t)
-        assert result.status != "done" and REFUSED in second and not judged
+    # Even a fresh table cannot make pre-action pixels evidence that the
+    # click worked. Do not judge those pixels or repeat the action.
+    for read_t in (None, 1.4, 1.5, 1.8):
+        result, planner, _, judged = run(linux=True, captured=1.2, read_t=read_t)
+        assert result.status == "unverified" and not judged
+        assert "no screen captured after" in result.error
+        assert len(planner.calls) == 1
 
 
 def test_verified_linux_write_never_prompts_for_another_copy(monkeypatch):

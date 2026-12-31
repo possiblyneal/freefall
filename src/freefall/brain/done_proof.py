@@ -59,7 +59,7 @@ from ..named_press import AD_MARK
 from ..safety.gate import has_line_break
 from . import table_proof
 
-# How long after the judged frame the second look is taken.
+# Maximum wait for a fresh frame after the one already judged.
 SECOND_FRAME_S = 1.0
 # How long a written done's check waits for a frame captured after the turn's
 # last input when the newest one came before it (loop._written_done_check).
@@ -328,15 +328,15 @@ _SHOWN_COUNT = re.compile(
 )
 
 
-def _counts(rows: list[dict]) -> dict[str, tuple[int, str]]:
-    """Each count label the rows show ("count", "quantity", "qty"): its
-    number and the text it was read from (the first one per label)."""
-    out: dict[str, tuple[int, str]] = {}
+def _counts(rows: list[dict]) -> dict[str, list[tuple[int, str]]]:
+    """Each count label the rows show ("count", "quantity", "qty"): every
+    number shown for it, with the text it was read from, in table order."""
+    out: dict[str, list[tuple[int, str]]] = {}
     for row in rows:
         for v in row.values():
             if isinstance(v, str):
                 for m in _SHOWN_COUNT.finditer(v):
-                    out.setdefault(m.group(1).casefold(), (int(m.group(2).replace(",", "")), m.group(0)))
+                    out.setdefault(m.group(1).casefold(), []).append((int(m.group(2).replace(",", "")), m.group(0)))
     return out
 
 
@@ -346,17 +346,34 @@ def count_mismatch(task: str, rows: list[dict], before: list[dict] | None = None
     why, or None. `before`: the rows the run's first line was planned on; a
     count missing there started at 0, so "add 2" with 1 there and
     "Quantity: 3" now is done. A count that did not move (a spreadsheet's
-    "Count: 57" status) is not about the task. A task with no number, more
-    than one, or a number that is not a quantity to add is left alone."""
+    "Count: 57" status) is not about the task. Every row of a label counts,
+    whatever its order: a cart's unchanged "Qty: 1" row listed first does
+    not hide the moved one (#3623). A value that moved must be one that went
+    away plus the task's number, or, on a row the label did not have
+    before, the number itself. A task
+    with no number, more than one, or a number that is not a quantity to
+    add is left alone."""
     named = {int(m) if m.isdigit() else _NUMBER_WORDS[m.casefold()] for m in _TASK_NUMBER.findall(task)}
     if before is None or len(named) != 1 or not _TASK_QUANTITY.search(task):
         return None  # no table from before the run: where a count started is unknown
     want = named.pop()
-    start = {k: n for k, (n, _) in _counts(before).items()}
-    for label, (now, text) in _counts(rows).items():
-        was = start.get(label, 0)
-        if now != was and now != was + want:
-            return f"the screen shows {text!r}, not the {want} the task asks for"
+    start = _counts(before)
+    for label, shown in _counts(rows).items():
+        gone = [n for n, _ in start.get(label, [])]
+        new_rows = len(shown) - len(gone)  # rows the label gained: they started at 0
+        moved = []
+        for now, text in shown:
+            if now in gone:
+                gone.remove(now)  # the same value still there: that row did not move
+            else:
+                moved.append((now, text))
+        for now, text in moved:
+            if now - want in gone:
+                gone.remove(now - want)
+            elif now == want and new_rows > 0:
+                new_rows -= 1
+            else:
+                return f"the screen shows {text!r}, not the {want} the task asks for"
     return None
 
 
@@ -744,6 +761,15 @@ def name_not_committed(task: str, lines: list[Any]) -> str | None:
     return "the name was typed and Return was never pressed: it is still being edited"
 
 
+def revision_task(task: str) -> bool:
+    """A screenshot alone cannot distinguish the saved copy from an edited buffer."""
+    return bool(
+        re.search(r"\b(?:save|duplicate|revise|revision|overwrite)\b", task, re.I)
+        or re.search(r"\b(?:edit|update|change|replace)\b", task, re.I)
+        and re.search(r"\b(?:file|document|original|copy|textedit|editor|version)\b|\.\w{2,5}\b", task, re.I)
+    )
+
+
 def unsaved(task: str, lines: list[Any]) -> str | None:
     """A task that asks to save, and no line of the run saved: no cmd+s or
     ctrl+s, no press on a control named Save. Why, or None."""
@@ -753,6 +779,8 @@ def unsaved(task: str, lines: list[Any]) -> str | None:
         if not r.ok:
             continue
         if r.verb == "press" and "s" in r.keys and set(r.keys) & {"cmd", "ctrl", "command", "control"}:
+            return None
+        if r.verb == "menu" and r.text.split(">")[-1].strip() == "Save":
             return None
         if r.verb == "el_press" and _SAVE_NAMES.search(_name(r.element)):
             return None
@@ -1013,13 +1041,20 @@ def text_in_older_document(task: str, lines: list[Any], rows_after: list[dict] |
     return None
 
 
+def _copy_row_key(el: dict) -> tuple[Any, tuple[str, ...], tuple[float, float] | None]:
+    return (el.get("role"), tuple(_row_texts(el)), _xy(el))
+
+
 def copy_not_pasted(task: str, lines: list[Any], rows_after: list[dict] | None) -> str | None:
     """A copy-into task whose last copy (the text the client read from the
     clipboard after the run's own copy chord) is only the start of a longer
     row of the table it was copied from (a selection cut short), or is in no
     row of the table read after the last input (it never arrived). Why, or
     None. multi-005: "Local library" copied by a drag that stopped short of
-    "Local library opens late"."""
+    "Local library opens late". A row after the paste that is the copy's own
+    source, unchanged (same role, text and position, counted per source row),
+    is not where it arrived: an empty Memo beside the still-visible Reference
+    it was copied from is not done (#3624)."""
     if not _COPY_INTO.search(task):
         return None
     copies = [r for r in lines if r.ok and getattr(r, "copied", "")]
@@ -1040,10 +1075,25 @@ def copy_not_pasted(task: str, lines: list[Any], rows_after: list[dict] | None) 
             f"the copy is only the start of a longer line on the screen it came from ({_copy_description(r.copied)}): "
             "select all of it and copy again"
         )
+    unchanged = (
+        Counter(_copy_row_key(el) for el in source.values() if isinstance(el, dict))
+        if isinstance(source, dict)
+        else Counter()
+    )
     # Table values come capped (the client keeps 120 characters): look for the start only.
     start = copied[:COMPARED_CHARS]
-    if rows_after is not None and not any(start in t for el in rows_after for t in _row_texts(el)):
-        return f"no field after the paste holds {_copy_description(r.copied)}: paste it where the task asks"
+    if rows_after is not None:
+        arrived = False
+        for el in rows_after:
+            key = _copy_row_key(el)
+            if unchanged[key]:
+                unchanged[key] -= 1
+                continue
+            if any(start in t for t in _row_texts(el)):
+                arrived = True
+                break
+        if not arrived:
+            return f"no field after the paste holds {_copy_description(r.copied)}: paste it where the task asks"
     return None
 
 
@@ -1403,6 +1453,62 @@ _BACK_TASK = re.compile(r"\bgo\s+back\b|\bprevious\s+page\b|\bback\s+to\s+the\s+
 _PAGE_ROLES = frozenset({"AXWebArea", "webarea"})
 
 
+_SWITCH_TAB = re.compile(
+    r"\b(?:switch(?:\s+(?:back\s+)?to)?|go\s+(?:back\s+)?to|open|select)\s+"
+    r"(?!(?:a\s+)?new\s+tab\b)(?P<target>(?:(?!command\b|cmd\b|in\b)\S+\s+){0,8})tabs?\b",
+    re.I,
+)
+_PREFERENCE = re.compile(
+    r"\b(hidden files|(?:all )?file extensions|natural scrolling|dark mode|light mode|24[- ]hour time|"
+    r"dock magnification|automatically hide and show the dock|reduce motion|night shift|do not disturb)\b",
+    re.I,
+)
+_SET_PREF = re.compile(r"\b(?:show|hide|turn|toggle|enable|disable|switch|change|set|use|activate|deactivate)\b", re.I)
+TAB_CHECK = "verify the requested tab is still active before finishing"
+PREFERENCE_UNREAD = "the requested preference was not verified after the action"
+
+
+def tab_target(task: str) -> str | None:
+    match = _SWITCH_TAB.search(task)
+    if not match:
+        return None
+    target = match["target"].casefold().strip().removeprefix("the ").strip('"“”')
+    return "" if target in {"next", "previous", "first", "last", "other", "browser"} else target
+
+
+def switch_task(task: str) -> bool:
+    return bool(_SWITCH_TAB.search(task) or (_SET_PREF.search(task) and _PREFERENCE.search(task)))
+
+
+def switch_unconfirmed(task: str, after: list[dict], controls: list[dict] | None = None) -> str | None:
+    """Only for an early step_done. A shortcut or a confident screenshot does not prove a switch."""
+    if _SWITCH_TAB.search(task):
+        # Chrome can briefly report the requested URL and selected radio
+        # button during a switch. Let the next planner turn verify the tab.
+        return TAB_CHECK
+    if not _SET_PREF.search(task) or not (prefs := _PREFERENCE.findall(task)):
+        return None
+    # Without an explicit direction (toggle), the planner must compare states.
+    if len(prefs) != 1:
+        return PREFERENCE_UNREAD
+    name = prefs[0].casefold().replace("-", " ")
+    values = [
+        str(r.get("value", "")).strip().casefold()
+        for r in controls or after
+        if r.get("role") in TOGGLE_ROLES
+        and not r.get("covered")
+        and not r.get("offscreen")
+        and _name(r).strip().casefold().replace("-", " ") in {name, "show " + name, "use " + name}
+    ]
+    on, off = bool(_GOAL_ON.search(task)), bool(_GOAL_OFF.search(task))
+    if not (on or off):
+        off = bool(re.search(r"\b(?:hide|off)\b", task, re.I))
+        on = bool(re.search(r"\b(?:show|use|on)\b", task, re.I))
+    if on == off or len(values) != 1 or values[0] not in (_ON_VALUES if on else _OFF_VALUES):
+        return PREFERENCE_UNREAD
+    return None
+
+
 def _page(rows: list[dict]) -> tuple[str, ...]:
     """What names the page shown: the address fields' values and the web areas' titles."""
     out = []
@@ -1483,7 +1589,14 @@ def address_unchanged(task: str, rows_after: list[dict], rows_before: list[dict]
     either time (not a browser) says nothing."""
     if not _NAV_TASK.search(task) or rows_before is None:
         return None
+    from . import done_state
+
     before, after = _address(rows_before), _address(rows_after)
+    if before and before == after and done_state.open_target(task) is not None:
+        # A browser can show only the host. A different page title or
+        # document URL still has to match the target in navigation_reason.
+        if done_state.active_page(rows_before) != done_state.active_page(rows_after):
+            return None
     if before and before == after:
         return f"the address is still {after[0][:80]}, where the run started: no other page was opened"
     return None

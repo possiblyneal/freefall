@@ -27,6 +27,7 @@ pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod launch;
+pub mod layout;
 pub mod uia;
 pub mod winlist;
 
@@ -158,6 +159,7 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
+        window_changed: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -169,6 +171,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
+        window_changed: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

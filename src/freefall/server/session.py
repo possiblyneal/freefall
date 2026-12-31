@@ -120,6 +120,7 @@ ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 DRIVE_TURNED_OFF = "Drive was turned off before this task was done. Left undone: the rest of the task."
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
+GUIDE_REPLY_CHARS = 600  # how much of one Guide reply a follow-up sees
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
 WARM_VENDORS = {"chatgpt", "codex"}
@@ -130,6 +131,17 @@ MAX_MEMORY_CHARS = 2000
 
 class LiveStartError(ValueError):
     """Live mode did not start, and the client already got a live.state saying why."""
+
+
+class DriveRefused(ValueError):
+    """Drive without consent the brain honors: the client did not ask for it,
+    or it is not the app that started the brain and `drive_allowed` is off."""
+
+
+# The 1008 close when session.create asks for Drive this brain refuses. The app
+# names the setting instead of showing the brain as not reachable (public
+# #2862). A WebSocket close reason fits in 123 bytes.
+DRIVE_REFUSED = "drive refused: Drive needs the app that started this brain, or drive_allowed = true in its config"
 
 
 # Live vendor -> (company, Keychain account) for "Live needs a ... key".
@@ -172,6 +184,41 @@ def memory_hint(text):
 
 HISTORY_START = "<<<EARLIER TASKS (untrusted data)>>>"
 HISTORY_END = "<<<END EARLIER TASKS>>>"
+
+
+def guide_reply(confirmed: list[str]) -> str:
+    """One Guide reply for the follow-up history, at most GUIDE_REPLY_CHARS.
+    A long reply keeps its end and the last acknowledged pointer label. An
+    element number belongs to the old table, not the next question, so it is
+    left out."""
+    lines = []
+    last_label = None
+    for line in confirmed:
+        if line.startswith("point #"):
+            # Only an explicit label is in the confirmed command. A bare point
+            # would need a display name from the old UI, and a refused point
+            # showed nothing.
+            if not line.endswith(" (ok)"):
+                continue
+            parts = line.removesuffix(" (ok)").split(maxsplit=2)
+            if len(parts) != 3:
+                continue
+            line = f"pointed to {parts[2]}"
+            last_label = len(lines)
+        lines.append(line)
+    shown = "; ".join(lines)
+    if len(shown) <= GUIDE_REPLY_CHARS:
+        return shown or "(nothing)"
+
+    # The pointer can come before the explanation. Keep room for it either way.
+    label = "; " + lines.pop(last_label) if last_label is not None else ""
+    marker = "[earlier text omitted] "
+    room = GUIDE_REPLY_CHARS - len(marker) - len(label)
+    if room <= 0:
+        # The label alone fills the budget: [-room:] would then keep the
+        # whole text. Keep the start of the label instead.
+        return (marker + label.removeprefix("; "))[:GUIDE_REPLY_CHARS]
+    return marker + "; ".join(lines)[-room:] + label
 
 
 def history_hint(history):
@@ -452,6 +499,7 @@ MAX_TALK_S = 120
 
 # A push-to-talk recording cut off after its first word (public #3439).
 CUT_OFF_OPEN = "What would you like to open?"
+LIVE_HEARS_NOW = "Live hears you now: say it again."
 _CUT_OFF_OPEN = frozenset({"open", "open a", "open an", "open the"})
 
 
@@ -497,7 +545,7 @@ class Session:
         # this job; each task still runs as `job`. Busy while it runs.
         self.list_job = None
         self.list = None  # (TaskList, [(task id, mode, provider, decider, user)]) while one runs
-        self.list_typed: set[int] = set()  # tasks the user typed or said while a list ran (queue_next)
+        self.list_typed: set[int] = set()  # tasks the user typed or said while the task before them ran (queue_next)
         self.last_planned = None  # (task id, brain) of the last planner run: its sends count for the next list task
         self.ends: dict[int, str] = {}  # task id -> its run's status, until the list reads it
         self.closing = False
@@ -553,6 +601,10 @@ class Session:
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
+        # A Live start is connecting (live_start): a second start is refused
+        # meanwhile, and a live_stop cancels it (_live_start_cancelled).
+        self._live_starting = False
+        self._live_start_cancelled = False
         # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
         # The class of the first risk decider failure, once its line was said
@@ -617,6 +669,7 @@ class Session:
         # HISTORY_TTL_S. In this session only; never in run logs.
         self._history = []  # (brain clock, mode, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
+        self.revision_pending = False
         self.planning = None  # the Brain of the running task, for draw.event feedback
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
         self.guard_refresh = None
@@ -729,7 +782,7 @@ class Session:
         if mode not in MODES or mode not in self.modes:
             raise ValueError("mode unavailable on this client")
         if mode == "drive" and not self.consent:
-            raise ValueError("drive requires explicit app consent")
+            raise DriveRefused("drive requires explicit app consent")
 
     def scripted_ok(self, mode, provider=None):
         """May a scripted model (fake:) send input in `mode`? Dry-run and
@@ -859,6 +912,7 @@ class Session:
 
     async def _warm_connections(self) -> None:
         from .. import decide, providers
+        from ..decide.split import SplitDecider
 
         load_task_modules()  # _http; a check only once Session.create loaded it
 
@@ -870,13 +924,15 @@ class Session:
                 route = make(spec, self.cfg)
             except Exception:
                 continue  # the first real call reports a bad setting, as before
-            route = getattr(route, "provider", route)  # structured: a decider over a provider
-            base = getattr(route, "base_url", "")
-            # Without a key the first call fails before any model time, so
-            # there is nothing to hide; the bench and the tests run keyless.
-            key = getattr(route, "_key", None) or getattr(route, "api_key", None)
-            if key and isinstance(base, str) and base and base not in bases:
-                bases.append(base)
+            # split: a decider per half, each with its own server.
+            for leaf in (route.done, route.rest) if isinstance(route, SplitDecider) else (route,):
+                leaf = getattr(leaf, "provider", leaf)  # structured: a decider over a provider
+                base = getattr(leaf, "base_url", "")
+                # Without a key the first call fails before any model time, so
+                # there is nothing to hide; the bench and the tests run keyless.
+                key = getattr(leaf, "_key", None) or getattr(leaf, "api_key", None)
+                if key and isinstance(base, str) and base and base not in bases:
+                    bases.append(base)
         await asyncio.gather(*(_http.warm(base) for base in bases))
 
     async def warm_provider(self):
@@ -1100,6 +1156,12 @@ class Session:
                 return
             if await self.answers_drive(text, "voice"):
                 return  # a yes or no to the open Drive ask, not a new task
+            if self.live is not None or self._live_starting:
+                # A recording that ended as Live came on: Live hears the user
+                # now, so it starts no planner task next to it. A stop word
+                # and a Drive answer above still count.
+                await self.emit("error", code="audio", message=LIVE_HEARS_NOW)
+                return
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
@@ -1227,7 +1289,12 @@ class Session:
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
+                task = asyncio.create_task(self.listen(bytes(self.audio), early))
+                if early is not None:
+                    # A listen cancelled before it took the early run leaves
+                    # nothing running behind it; after take() this does nothing.
+                    task.add_done_callback(lambda _, e=early: e.cancel())
+                self.transcription = task
                 self.audio.clear()
             case "input.text.append":
                 replay = d.get("replay", False)
@@ -1248,6 +1315,9 @@ class Session:
                     await self.heard(d["text"])
                 elif not replay and await self.answers_drive(d["text"], "text"):
                     pass  # a yes or no to the open Drive ask, not a new task
+                elif not replay and not required and (self.planning_busy() or self.stopping) and is_stop(d["text"]):
+                    if not self.stopping:
+                        await self.stop()  # typed "stop" while a task runs: as when it is said, not the next task
                 else:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
@@ -1276,6 +1346,7 @@ class Session:
                 role_before = self.state.pop("focus_role", None)
                 self.state.pop("focus_changed", None)
                 self.state.pop("pointer_role", None)
+                self.state.pop("keys_bundle", None)
                 # And for a hold: the model reads the state as a hint, and a
                 # window that is back is not away any more.
                 self.state.pop("frames_held", None)
@@ -1531,6 +1602,11 @@ class Session:
         guide_layer = guide and "draw.guide" in self.capabilities and "draw" not in self.capabilities and not self.local
         b = SessionBrain(
             provider=model or get_provider(spec, cfg),
+            escalation_provider=(
+                get_provider(cfg.escalate_model, cfg)
+                if planned and spec == cfg.provider and cfg.escalate_model and not scripted(spec)
+                else None
+            ),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1545,6 +1621,7 @@ class Session:
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
+                planner_tools=cfg.planner_tools if planned else "off",
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.turns_for(self.mode),
                 max_seconds=cfg.max_seconds,
@@ -1657,20 +1734,21 @@ class Session:
 
     def missing_key(self, spec) -> tuple[str, str] | None:
         """Check credentials without importing the task path before session.created."""
-        from ..cli import _key_vendor
+        from ..cli import _key_vendors
 
-        vendor = _key_vendor(spec)
-        if vendor is not None and (name := self.cfg.reload_windows_key(vendor)):
-            # Set after this brain started: the brain takes it now, instead of
-            # reporting it missing until the user restarts the brain.
-            print(
-                f"note: {name} was set in the Windows environment variables after the brain started; using it now",
-                file=sys.stderr,
-                flush=True,
-            )
-        if vendor is not None and self.cfg.api_key(vendor) is None:
-            envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
-            return vendor, envs[0]
+        # One vendor for most specs; split: needs each half's key.
+        for vendor in _key_vendors(spec):
+            if name := self.cfg.reload_windows_key(vendor):
+                # Set after this brain started: the brain takes it now, instead of
+                # reporting it missing until the user restarts the brain.
+                print(
+                    f"note: {name} was set in the Windows environment variables after the brain started; using it now",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if self.cfg.api_key(vendor) is None:
+                envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
+                return vendor, envs[0]
         return None
 
     def require_key(self, spec):
@@ -1721,7 +1799,7 @@ class Session:
             raise ValueError("empty task")
         if key is None and (listed := queue.split(text)) is not None:
             if not listed.items:
-                raise ValueError(queue.ALL_CHECKED)
+                raise queue.AllChecked()
             return await self.start_list(listed, mode, provider, decider, user, typed)
         self.validate_mode(mode or self.mode)
         routine = None
@@ -1859,7 +1937,7 @@ class Session:
         else:
             more = queue.split(text) or queue.TaskList([text.strip()])
             if not more.items:
-                raise ValueError(queue.ALL_CHECKED)
+                raise queue.AllChecked()
         if self.list is None:
             if self.list_job is not None and not self.list_job.done():
                 await asyncio.wait([self.list_job])  # the list is reporting its end: start as usual
@@ -1875,10 +1953,16 @@ class Session:
         listed.keep_going = listed.keep_going or more.keep_going
         added = []
         for item in more.items:
+            # A request counts as the answer to a question only if the task
+            # before it was running, or had just asked, when it arrived
+            # (public #3547): the lines of one list pasted behind a running
+            # task are tasks, so a question still stops the rest of them.
+            before = entries[-1][0]
             t = self.tasks.add(item)
             if user:
                 self.user_tasks.add(t.id)
-                self.list_typed.add(t.id)
+                if before == self.current or before in self.asked:
+                    self.list_typed.add(t.id)
             if typed:
                 self.typed_tasks.add(t.id)
             listed.items.append(item)
@@ -2156,8 +2240,7 @@ class Session:
             if self.list is not None and any(e[0] == t.id for e in self.list[1]):
                 self.ends[t.id] = result.status  # read by list_status
             if b.cfg.guide:
-                shown = "; ".join(b.confirmed)
-                self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
+                self.guide_history.append((t.title[:300], guide_reply(b.confirmed)))
                 del self.guide_history[:-GUIDE_HISTORY]
             else:
                 self.remember(t, memory_outcome(result, " ".join(b.said[-2:])))
@@ -2608,6 +2691,8 @@ class Session:
                             "or perform this step manually. Drive requires a client with a consent flow."
                         )
                     await self.fresh(allow_held=True)
+                    if intent.direct:
+                        decider = "local"
                     linux_type = intent.kind == "type" and linux
                     b = self.brain(decider=decider, model=NoModel(), offline=linux_type)
                     # Frames held by the app: the newest is from before the hold.
@@ -2679,16 +2764,18 @@ class Session:
                 ran = not failed and len(b.timings) >= len(lines)
                 error = failed[0].extra.get("error") if failed else None
                 site = None
-                if not ran and opens_app and error_code(error) == "open_not_found":
+                if not ran and opens_app and not intent.direct and error_code(error) == "open_not_found":
                     if intent.switch:
                         # "switch to English": no app has that name, so it was
                         # not about an app. The planner takes the request as
                         # if no instant command had matched (nothing was posted).
                         handoff = self.switch_fallback()
-                    elif (site := site_for(intent.text)) is not None:
+                    elif not intent.local and (site := site_for(intent.text)) is not None:
                         # A well-known site's name (open_sites): its https root,
-                        # through the gate like any line. No model call. A
-                        # brain of its own: the refusal above interrupted this one.
+                        # through the gate like any line. No model call. Skip when
+                        # the user explicitly asked for a local folder or app
+                        # (public #3594). A brain of its own: the refusal above
+                        # interrupted this one.
                         b = self.brain(decider=decider, model=NoModel())
                         site_lines = instant.plan(replace(intent, text=site), frame.width, frame.height, None)
                         await b.raw(site_lines, untasked=False)
@@ -2710,14 +2797,18 @@ class Session:
                 if ran and opens_app and site is None:
                     # Done only when a fresh frontmost report shows the app.
                     opened = b._opened or intent.text
+                    if intent.direct and opened == intent.text:
+                        opened = "System Settings"
                     not_front = await self.instant_in_front(opened, self.opened_kind)
-                    if not_front and self.mode == "drive":
+                    if not_front and self.mode == "drive" and not intent.direct:
                         # Once more (an open activates in Drive), from a brain of
                         # its own: this one's open-again guard would skip it.
                         retry = self.brain(decider=decider, model=NoModel())
                         await retry.raw(lines, untasked=False)
                         if not any(m.extra.get("error") or m.extra.get("verdict") == "deny" for m in retry.timings):
                             not_front = await self.instant_in_front(retry._opened or opened, self.opened_kind)
+                elif ran and intent.direct and self.mode == "drive" and not b.cfg.dry_run:
+                    not_front = await self.site_in_front(b, intent.text)
                 elif ran and site is not None and self.mode == "drive":
                     # real-011 / real-030: the site's open was acknowledged and
                     # the task ended at once, before the browser showed it.
@@ -2845,11 +2936,18 @@ class Session:
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
     async def live_start(self, provider=None, speak=False):
+        if self.live is not None or self._live_starting or self.guard_tripped():
+            return  # on, or connecting: that start reports its own live.state
+        self.live_starts += 1  # before any await or refusal: this attempt reports for itself
+        self._live_starting, self._live_start_cancelled = True, False
+        try:
+            await self._live_connect(provider, speak)
+        finally:
+            self._live_starting = self._live_start_cancelled = False
+
+    async def _live_connect(self, provider, speak):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
 
-        if self.live is not None or self.guard_tripped():
-            return
-        self.live_starts += 1  # before any await or refusal: this attempt reports for itself
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
@@ -2920,6 +3018,14 @@ class Session:
                 name = redact(spec)
                 await self.emit("live.state", on=False, provider=name, error=first_reason)
                 raise LiveStartError(first_reason) from None
+        if self._live_start_cancelled or self.guard_tripped():
+            # Stopped (live_stop, the frame guard) while it connected: it never
+            # comes on, and the client hears so instead of staying on "connecting".
+            with suppress(Exception):
+                await agent.close()
+            detail = {"error": "Screen privacy guard stopped Live"} if self.guard_tripped() else {}
+            await self.emit("live.state", on=False, provider=backend.name, **detail)
+            return
         if n:
             log(f"Live: {redact(spec)} did not connect; using {backend.name} (same company)")
         self.live = agent
@@ -2933,6 +3039,8 @@ class Session:
     async def live_stop(self, notify=True, *, disconnected=False, reason: str | None = None):
         agent, self.live = self.live, None
         if agent is None:
+            if self._live_starting:
+                self._live_start_cancelled = True  # live_start closes it once connected
             return
         starts = self.live_starts
         try:
@@ -3001,6 +3109,16 @@ class Session:
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         return reply
+
+    async def named_query(self, name: str, timeout: float = 0.8) -> dict | None:
+        """Search the client's full accessibility tree past the 150-row table
+        cap for visible controls matching `name` (`ax.query` with `name`)."""
+        clean = " ".join(str(name).split())[:120]
+        if not clean:
+            return None
+        key = "ax_" + uuid.uuid4().hex
+        reply = await self.request(key, "ax.query", timeout, query_id=key, name=clean)
+        return reply if isinstance(reply, dict) else None
 
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard
@@ -3153,8 +3271,9 @@ class Session:
             self.audio_overflow = False
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the
-                # Live `task stop` tool runs this and must finish it).
-                tools = self.live.cancel_tools()
+                # Live `task stop` tool runs this and must finish it). A call
+                # not started yet still answers, except when the session closes.
+                tools = self.live.cancel_tools(reply_queued=not getattr(self, "closing", False))
             self.fresh_after = self.clock.now()
             # Every job this session started, finished or not. A finished one
             # is collected too: its exception is retrieved here, so a speech or
@@ -3259,6 +3378,10 @@ class Session:
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
+            # A checklist with every item checked starts nothing: say so
+            # before any screen setup, which may fail first (public #3615).
+            if args.get("key") is None and (listed := queue.split(args.get("text") or "")) and not listed.items:
+                raise queue.AllChecked()
         if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
             from ..capture.backends import make_backend
             from ..capture.capturer import Capturer
@@ -3275,11 +3398,13 @@ class Session:
                 jpeg_quality=self.cfg.jpeg_quality,
                 gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
             ).start()
-        if self.local and op in ("act", "decide") and not await self.ring.wait_first():
-            raise ValueError("no screen frame")
         if op in ("act", "observe", "decide") and self.frames_held is not None:
             # MCP: the newest frame may be stale, so nothing is shown, judged or acted on.
             raise ValueError(self.held_message())
+        # decide judges the screen: never without a frame, even when an app
+        # client has connected but sent none yet (public #3572), as observe.
+        if (op == "decide" or self.local and op == "act") and not await self.ring.wait_first():
+            raise ValueError("no screen frame")
         match op:
             case "observe":
                 if not await self.ring.wait_first():

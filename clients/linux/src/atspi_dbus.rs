@@ -1278,7 +1278,8 @@ impl DbusSource {
         while let Some(first) = stack.pop() {
             let second = stack.pop();
             budget = budget.checked_sub(1 + usize::from(second.is_some())).ok_or(UNKNOWN)?;
-            let read = async |entry: Option<(ObjRef, [f64; 4], bool, Option<(f64, f64)>)>| {
+            type Branch = (ObjRef, [f64; 4], bool, Option<(f64, f64)>);
+            let read = async |entry: Option<Branch>| {
                 let Some(entry) = entry else { return Ok(None) };
                 let node = self.mask_node(&entry.0, &root, &check).await?;
                 Ok::<_, &'static str>(node.map(|n| (entry, n)))
