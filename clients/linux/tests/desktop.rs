@@ -71,11 +71,15 @@ impl Desktop {
     }
 
     fn event(&self, kind: &str) -> Value {
+        self.event_within(kind, LIMIT)
+    }
+
+    fn event_within(&self, kind: &str, limit: Duration) -> Value {
         let start = Instant::now();
         loop {
             let v = self
                 .events
-                .recv_timeout(LIMIT.saturating_sub(start.elapsed()))
+                .recv_timeout(limit.saturating_sub(start.elapsed()))
                 .unwrap_or_else(|e| panic!("waiting for {kind}: {e}"));
             if v["type"] == kind {
                 return v;
@@ -416,6 +420,21 @@ fn stop_during_handshake_exits_promptly() {
         d.events.recv_timeout(Duration::from_secs(2)).unwrap()["type"],
         "stopped"
     );
+}
+
+#[test]
+fn a_stalled_microphone_discards_partial_speech_while_talk_is_held() {
+    let mut d = Desktop::with_settings(json!({"type":"start","mode":"dry-run","microphone":"fixture:stalled"}));
+    let mut b = d.ready(false);
+    d.send(json!({"type":"ptt","down":true}));
+    b.expect("audio");
+    d.event("microphone_warning");
+    let error = d.event_within("error", Duration::from_secs(14));
+    assert_eq!(error["message"], "Microphone stopped: no sound");
+    b.expect("computer.input.nack");
+    d.send(json!({"type":"ptt","down":false}));
+    d.send(json!({"type":"text","text":"next"}));
+    assert_eq!(b.expect("input.text.append")["text"], "next");
 }
 
 #[test]
