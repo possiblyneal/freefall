@@ -241,7 +241,11 @@ def test_a_drive_site_open_is_done_only_once_the_browser_shows_it(monkeypatch, c
     if comes_forward:
         assert end["state"] == "done", end
     else:
-        assert end["state"] == "stopped" and "youtube.com" in message, (message, end)
+        assert end["state"] == "stopped", end
+        assert message == (
+            "“open YouTube” is not done: “youtube.com” was sent to the browser, "
+            "but no browser window came to the front."
+        )
 
 
 def test_a_handoff_to_the_planner_writes_no_run_done(monkeypatch):
