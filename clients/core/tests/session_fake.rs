@@ -3247,3 +3247,30 @@ fn careful_finishes_the_drag_before_waiting_for_its_result() {
         c.user_stop().unwrap();
     }
 }
+
+#[test]
+fn careful_timeout_releases_input_even_when_idle_or_waiting() {
+    for waiting in [false, true] {
+        let (mut c, mut brain, h) = drive_session();
+        c.set_automation_speed(0);
+        let mut batch = vec![cmd("hold", "hold control"), cmd("first", "press a")];
+        if waiting {
+            batch.extend([cmd("pause", "wait 5000"), cmd("next", "press b")]);
+        }
+        assert_eq!(command(&mut brain, &mut c, json!(batch)).len(), 2);
+        assert_eq!(h.held.borrow().names(), ["control"]);
+        std::thread::sleep(Duration::from_millis(2010));
+        c.pump(Duration::ZERO).unwrap();
+        assert!(h.held.borrow().is_empty(), "waiting={waiting}");
+        if waiting {
+            let reply = brain.expect("computer.command.results");
+            let results = reply["results"].as_array().unwrap();
+            assert_eq!(results.len(), 2);
+            assert!(
+                results
+                    .iter()
+                    .all(|r| r["error"] == "bad_command: screen did not settle")
+            );
+        }
+    }
+}

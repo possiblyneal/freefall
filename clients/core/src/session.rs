@@ -897,10 +897,8 @@ impl<T: Transport> Client<T> {
         }
         // Capture precedes the queue pump. A late repaint must not grant
         // another attempt to input that already waited out its deadline.
-        if self.frames_held.is_none()
-            && (self.queue.is_empty() || !self.pace.timed_out())
-            && self.pace.new_scene(frame.captured.unwrap_or(grab_started), &frame.jpeg)
-        {
+        self.expire_settle()?;
+        if self.frames_held.is_none() && self.pace.new_scene(frame.captured.unwrap_or(grab_started), &frame.jpeg) {
             // Dimensions alone do not protect a delayed click from landing
             // on different content in the same window.
             self.frames.retain(|(id, _)| *id == seq);
@@ -1015,6 +1013,7 @@ impl<T: Transport> Client<T> {
             Some(unread) => Some(unread?),
             None => self.t.recv(timeout)?,
         };
+        self.expire_settle()?;
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
@@ -1356,9 +1355,32 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// A shortcut can leave a modifier down even when the brain sends
+    /// nothing else or asks us to wait. Expire independently of dispatch.
+    fn expire_settle(&mut self) -> Result<(), String> {
+        if !self.pace.timed_out() || (self.queue.is_empty() && self.b.input.held().is_empty()) {
+            return Ok(());
+        }
+        self.release_input();
+        self.pending_insert = None;
+        self.insert_approval = None;
+        self.approved = None;
+        self.wake = None;
+        let at = self.now();
+        self.finished.extend(self.queue.drain(..).map(|cmd| CommandResult {
+            cmd_id: cmd.cmd_id,
+            ok: false,
+            at,
+            error: Some("bad_command: screen did not settle".into()),
+            observed: None,
+        }));
+        self.send_results()
+    }
+
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
+        self.expire_settle()?;
         while let Some(c) = self.queue.front().cloned() {
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
@@ -1374,21 +1396,6 @@ impl<T: Transport> Client<T> {
                     .as_ref()
                     .is_ok_and(|line| line.posts_input() && !matches!(line, Line::Release { .. }))
             {
-                if self.pace.timed_out() {
-                    // The rest of the batch may include a release.
-                    self.release_input();
-                    self.pending_insert = None;
-                    self.insert_approval = None;
-                    self.approved = None;
-                    let at = self.now();
-                    self.finished.extend(self.queue.drain(..).map(|cmd| CommandResult {
-                        cmd_id: cmd.cmd_id,
-                        ok: false,
-                        at,
-                        error: Some("bad_command: screen did not settle".into()),
-                        observed: None,
-                    }));
-                }
                 break;
             }
             if let Ok(Line::Wait { ms }) = parsed
