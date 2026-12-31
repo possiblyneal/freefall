@@ -430,8 +430,12 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     tag = selected_model.rsplit("/", 1)[-1].partition(":")[2].lower()
     local_ollama_model = selected_model if tag != "cloud" and not tag.endswith("-cloud") else ""
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
+    # A closed local port still fails in 0.5 s, but a running server gets 5 s
+    # to send its model list: Ollama with ~200 models takes over 2 s (public
+    # #1838). A configured remote address keeps the 0.5 s limit.
+    local_timeout = httpx.Timeout(5.0, connect=0.5)
     async with (
-        httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
+        httpx.AsyncClient(timeout=local_timeout, trust_env=False, transport=transport) as local_c,
         httpx.AsyncClient(timeout=0.5, transport=transport) as remote_c,
     ):
         for vendor in ("ollama", "lmstudio", "vllm"):

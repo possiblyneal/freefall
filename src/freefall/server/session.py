@@ -1038,16 +1038,28 @@ class Session:
         except AudioTooLong:
             raise
         except Exception as exc:
-            spec = local_speech.downloaded(exclude=self.cfg.stt)
-            if spec is None:
-                raise
-            log(
-                f"push to talk: {self.cfg.stt} could not transcribe ({type(exc).__name__}); using {spec} on this computer"
-            )
-            try:
-                return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
-            except Exception:
-                raise exc from None
+            skipped = {self.cfg.stt}
+            while spec := await asyncio.to_thread(
+                local_speech.downloaded, exclude=skipped, language_hint=self.cfg.stt_language
+            ):
+                try:
+                    fallback = make_stt(spec, self.cfg)
+                    if isinstance(fallback, local_speech.LocalTranscription):
+                        await fallback.warm()
+                except Exception:
+                    # Loader errors can include local paths. Only log the catalog ID.
+                    log(f"push to talk: could not start {spec} on this computer")
+                    if "stt" in self.cfg.named:
+                        raise exc from None
+                    skipped.add(spec)
+                    continue
+                # Once a fallback gets the recording, never give it to another.
+                log(f"push to talk: {self.cfg.stt} failed ({type(exc).__name__}), using {spec} on this computer")
+                try:
+                    return await fallback.transcribe(pcm, 24000)
+                except Exception:
+                    raise exc from None
+            raise
 
     async def heard(self, text: str) -> None:
         """A transcript the app made on device after this brain could not

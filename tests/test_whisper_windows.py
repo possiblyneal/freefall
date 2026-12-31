@@ -22,7 +22,7 @@ def test_whisper_keeps_the_final_instruction(monkeypatch, spec):
             assert hint == "es" and sample_rate == rate
             assert len(pcm) <= 30 * rate * 2
             seen.append(pcm)
-            return "draft" if pcm.startswith(first) else "do not send"
+            return "do not send" if pcm.endswith(last) else "draft"
 
     decoder = Decoder()
     decoder.spec = spec

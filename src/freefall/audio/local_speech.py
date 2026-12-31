@@ -33,6 +33,8 @@ from typing import TYPE_CHECKING, Callable, Iterable
 
 from ..private_dir import make_private_dir
 from .speech_worker import SpeechWorker
+from .utterance import heard_speech
+from .vad import rms_dbfs
 
 if TYPE_CHECKING:
     import httpx
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
 RATE = 16_000
 THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
+WHISPER_S = 30  # onnx-asr gives Whisper the first 30 s of a recording and drops the rest without an error
 
 
 UNSUPPORTED = (
@@ -254,11 +257,51 @@ def problem(spec: str) -> str | None:
     return None
 
 
-def downloaded(exclude: str = "") -> str | None:
+# Parakeet detects these languages itself and takes no language option.
+# https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+_PARAKEET_V3_LANGUAGES = frozenset("en es fr de bg hr cs da nl et fi el hu it lv lt mt pl pt ro sk sl sv ru uk".split())
+
+
+def _whisper_languages(spec: str) -> set[str]:
+    """The codes a Whisper export knows: one <|xx|> token per language (Turbo
+    adds <|yue|>)."""
+    tokens = json.loads((model_dir(spec) / "added_tokens.json").read_text(encoding="utf-8"))
+    if not isinstance(tokens, dict):
+        raise ValueError("invalid Whisper token table")
+    return {t[2:-2] for t in tokens if re.fullmatch(r"<\|[a-z]{2,3}\|>", t)}
+
+
+def _knows(spec: str, code: str) -> bool:
+    model = MODELS[spec]
+    if code in model.languages or (spec == "parakeet:v3" and code in _PARAKEET_V3_LANGUAGES):
+        return True
+    if model.kind != "whisper":
+        return False
+    try:
+        return code in _whisper_languages(spec)
+    except (OSError, ValueError):
+        return False  # not downloaded, being removed, or unreadable: no match
+
+
+def _by_language(language_hint: str) -> list[str]:
+    """The catalog with the models that know the spoken language first. Ties,
+    automatic detection and a language no model knows keep catalog order."""
+    from .languages import normalize_language
+
+    try:
+        code = normalize_language(language_hint)
+    except ValueError:
+        code = ""  # a bad setting must not replace the configured speech's error
+    return sorted(MODELS, key=lambda spec: not _knows(spec, code)) if code else list(MODELS)
+
+
+def downloaded(exclude: str | set[str] = "", *, language_hint: str = "") -> str | None:
     """A speech model on this computer that can run now, other than `exclude`:
-    push to talk's fallback when the configured speech-to-text cannot work."""
-    for spec in MODELS:
-        if spec != exclude and problem(spec) is None:
+    push to talk's fallback when the configured speech-to-text cannot work.
+    One that knows `language_hint` comes before one that does not."""
+    skipped = {exclude} if isinstance(exclude, str) else exclude
+    for spec in _by_language(language_hint):
+        if spec not in skipped and problem(spec) is None:
             return spec
     return None
 
@@ -321,6 +364,29 @@ def ca_problem() -> str | None:
     return None
 
 
+def _mb_hint(size: int) -> str:
+    """Add a decimal estimate for large files alongside the exact byte count."""
+    return f" ({size / 1_000_000:.1f} MB)" if size >= 1_000_000 else ""
+
+
+def _check_install_space(folder: Path, model: LocalModel) -> None:
+    """Reject a definite shortfall before copying or requesting the first file."""
+    try:
+        free = shutil.disk_usage(folder).free
+        # Count only absent files. Existing files may be reusable or need
+        # replacing, and the actual writes still handle changes in free space.
+        needed = sum(size for name, (_, size, _) in model.files.items() if not (folder / name).exists())
+    except OSError:
+        return
+    if free < needed:
+        shortfall = needed - free
+        raise LocalSpeechError(
+            f"Not enough disk space for the speech model. Missing files need {needed} bytes{_mb_hint(needed)}, "
+            f"{free} bytes{_mb_hint(free)} are free. Free at least {shortfall} more bytes{_mb_hint(shortfall)} "
+            "and try again."
+        )
+
+
 def install(
     spec: str,
     progress: Callable[[float], None] = lambda _: None,
@@ -341,6 +407,7 @@ def install(
             make_private_dir(folder)
     except OSError as exc:
         raise LocalSpeechError(f"Cannot create the speech model folder: {exc.strerror or exc}") from exc
+    _check_install_space(folder, model)
     total = sum(size for _, size, _ in model.files.values())
     done = 0
     client = http
@@ -485,8 +552,7 @@ class Model:
         # onnx-asr refuses a code without one, so any other hint detects.
         self.hint_languages = set(m.languages)
         if m.kind == "whisper":
-            tokens = json.loads((model_dir(spec) / "added_tokens.json").read_text(encoding="utf-8"))
-            self.hint_languages = {t[2:-2] for t in tokens if re.fullmatch(r"<\|[a-z]{2,3}\|>", t)}
+            self.hint_languages = _whisper_languages(spec)
         self.asr = onnx_asr.load_model(
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )
@@ -582,25 +648,26 @@ def preload(spec: str) -> None:
         threading.Thread(target=_run, args=(spec, None), name="speech-model", daemon=True).start()
 
 
-def _whisper_windows(pcm: bytes, rate: int):
-    """Whisper drops sound after 30 seconds. Cut at a quiet point, leaving
-    at least five seconds of context for the last window (adapted from
-    Theskr142, walidboulanouar/freefall#2762)."""
-    from .utterance import heard_speech
-    from .vad import rms_dbfs
+def whisper_pieces(pcm: bytes, rate: int) -> list[bytes]:
+    """The recording in pieces Whisper hears to the end, each cut in a pause.
 
-    second = 2 * rate
-    span = 2 * max(1, rate // 10)
-    while len(pcm) > 30 * second:
-        end = min(30 * second, len(pcm) - 5 * second)
-        starts = range(end - 5 * second, end - span + 1, span)
-        quiet = min(starts, key=lambda i: rms_dbfs(pcm[i : i + span]))
-        cut = quiet + 2 * (span // 4)
-        piece, pcm = pcm[:cut], pcm[cut:]
-        if heard_speech(piece, rate):
-            yield piece
-    if heard_speech(pcm, rate):
-        yield pcm
+    A cut goes in the quietest 0.1 s of a 5 s stretch that ends by the limit.
+    What is left is halved once it fits in two pieces: Whisper guesses the
+    language and the words badly from a second or two of sound. A piece without
+    any sound is left out, because Whisper writes words for silence too."""
+    pcm = pcm[: len(pcm) // 2 * 2]
+    limit = WHISPER_S * rate * 2
+    if len(pcm) <= limit:
+        return [pcm]
+    window, half_search = max(4, rate // 10 * 2), rate * 5 // 2 * 2
+    pieces = []
+    while len(pcm) > limit:
+        middle = min(len(pcm) // 4 * 2, limit - half_search)
+        starts = range(middle - half_search, middle + half_search - window + 1, window // 4 * 2)
+        cut = min(starts, key=lambda i: rms_dbfs(pcm[i : i + window])) + window // 4 * 2
+        pieces.append(pcm[:cut])
+        pcm = pcm[cut:]
+    return [piece for piece in (*pieces, pcm) if heard_speech(piece, rate)]
 
 
 class LocalTranscription:
@@ -615,10 +682,10 @@ class LocalTranscription:
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         t0 = time.perf_counter()
-        if MODELS[self.name].kind == "whisper" and rate > 0 and len(pcm) // 2 > 30 * rate:
+        if MODELS[self.name].kind == "whisper" and rate > 0 and len(pcm) // 2 > WHISPER_S * rate:
             # Cancellation between windows must discard the entire request.
             words = []
-            for piece in _whisper_windows(pcm[: len(pcm) // 2 * 2], rate):
+            for piece in whisper_pieces(pcm, rate):
                 words.append(await asyncio.to_thread(_run, self.name, piece, rate, self.language_hint))
             text = " ".join(filter(None, words))
         else:
