@@ -77,8 +77,9 @@ to a monitor. Other compositors cannot supply the required KWin checks.
 ### Frame freshness and password fields
 
 When a frame cannot be distinguished from a queued image, Freefall
-withholds it and requests a repaint from KWin. PipeWire must provide
-a presentation timestamp. For Qt windows that report local coordinates,
+withholds it and requests a repaint from KWin. Cursor updates and stale
+frames share one 180 ms wait for newer video. PipeWire must provide
+a presentation timestamp. When a target Qt app reports local coordinates,
 the active window must be the process’s only visible window. Its accessible
 size must match KWin’s client area and the reported coordinate systems
 must agree. The mask covers the rounding margin at fractional origins.
@@ -87,10 +88,25 @@ must agree. The mask covers the rounding margin at fractional origins.
 
 If sharing pauses, check accessibility and focus a supported field in the
 intended app. Close sensitive windows or continue without screen sharing
-if the app cannot report its focused control. The client checks the active
-tree by process and AT-SPI bus owner, without reading names, field values
-or text. It masks password fields independently of the setting for password
-manager windows.
+if the app cannot report its focused control. The client verifies the active
+accessibility tree by process and AT-SPI bus owner. It checks up to two
+controls at a time within the 300 ms timeout. It reads state and role
+information and skips names, field values and text. It masks password
+fields independently of the setting for password manager windows.
+
+If the field check fails after capture, the client discards that image.
+For a previously verified nonsecure field it can start over once, provided
+the focused field, window layout and masks still match. Sharing stays paused
+if the client cannot verify the replacement.
+
+When the Freefall launcher has focus, the client masks all of its windows
+using KWin bounds, including the command box and Stop. This applies even
+when Freefall is normally visible in captures. KWin must identify the focused
+window as belonging to the client's parent process. Its class and desktop
+file name must both be `ai.freefall.app`. These windows cannot receive
+automated input. When a pause warning resizes the launcher, the client
+discards the affected frame and checks up to two replacements. Only
+a fresh frame with stable window bounds and masks can pass.
 
 KWin supplies window bounds, class and process IDs, a
 focus generation and activity counters over the local session bus. These

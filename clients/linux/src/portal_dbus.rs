@@ -278,9 +278,8 @@ impl Portal {
             if remote {
                 let devices = results.get("devices").and_then(|v| u32::try_from(v).ok());
                 validate_drive(stream, devices, private)?;
-            }
-            if private {
-                portal::validate_private_source(stream)?;
+            } else {
+                validate_source(stream, private)?;
             }
         }
         let new_token = results.get("restore_token").and_then(|v| match &**v {
@@ -302,6 +301,17 @@ impl Portal {
             .map_err(e)?;
         Ok((streams, fd, new_token))
     }
+}
+
+// Reject a virtual display before restore::start_with saves its replacement token.
+fn validate_source(stream: &Stream, private: bool) -> Result<(), String> {
+    if private {
+        return portal::validate_private_source(stream);
+    }
+    if stream.source_type != Some(portal::SOURCE_MONITOR) {
+        return Err("Reconnect and choose an existing monitor. Freefall cannot share a new virtual screen.".into());
+    }
+    Ok(())
 }
 
 fn validate_drive(stream: &Stream, devices: Option<u32>, private: bool) -> Result<(), String> {
@@ -604,7 +614,20 @@ fn same_scene(before: &Evidence, after: &Evidence) -> bool {
         && before.own == after.own
         && before.fields == after.fields
         && before.focus == after.focus
+        && before.launcher == after.launcher
         && before.secure == after.secure
+}
+
+// Showing or hiding a pause warning changes the launcher's own masks.
+// Discard the triggering frame and require fresh, stable evidence again.
+fn retry_overlay(before: &Evidence, after: &Evidence, retries: u8) -> bool {
+    if retries >= 2 || before.focus != after.focus {
+        return false;
+    }
+    if before.launcher && after.launcher {
+        return before.fields != after.fields || before.scene != after.scene || retries > 0;
+    }
+    !after.secure && (before.own != after.own || (retries > 0 && same_scene(before, after)))
 }
 
 // KWin stamps the buffer at submission with the last completed presentation.
@@ -654,6 +677,40 @@ fn frame_time(now: Instant, now_ns: i64, pts: i64) -> Option<Instant> {
         return None;
     }
     now.checked_sub(Duration::from_nanos((now_ns - pts) as u64))
+}
+
+// Cursor updates and stale timestamps can span several buffers before a
+// page flip. Keep one deadline for the whole wait. After damage, silence
+// cannot establish that the last frame is still valid.
+fn fresh_video(
+    lower: i64,
+    mut take: impl FnMut(Duration) -> Result<FrameRead, String>,
+    mut repaint: impl FnMut() -> bool,
+) -> Result<FrameRead, String> {
+    let deadline = Instant::now() + Duration::from_millis(180);
+    let mut repainted = false;
+    loop {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() || freefall_client_core::session::input_interrupted() {
+            return Ok(FrameRead::NeedsRepaint);
+        }
+        match take(wait)? {
+            video @ FrameRead::Video(_, pts) if pts > lower => return Ok(video),
+            FrameRead::Quiet => {
+                return Ok(if repainted {
+                    FrameRead::NeedsRepaint
+                } else {
+                    FrameRead::Quiet
+                });
+            }
+            _ => {
+                if Instant::now() >= deadline || freefall_client_core::session::input_interrupted() || !repaint() {
+                    return Ok(FrameRead::NeedsRepaint);
+                }
+                repainted = true;
+            }
+        }
+    }
 }
 
 impl Capture for PortalCapture {
@@ -753,41 +810,24 @@ impl Capture for PortalCapture {
             self.hold = Some(reason);
             return;
         }
-        // Keep the original wait budget even when KWin submits a cursor
-        // update or stamps a repaint with the previous presentation time.
-        // grab() still verifies the scene and masks across the entire gap.
-        let deadline = Instant::now() + Duration::from_millis(180);
         let lower = self.before.as_ref().map_or(0, |e| e.presented);
-        let mut retries = 0;
-        let next = loop {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            if wait.is_zero() || freefall_client_core::session::input_interrupted() {
-                return;
-            }
-            match self.frames.take_frame(wait) {
-                Ok(FrameRead::Video(frame, pts)) if pts > lower => break Ok(Some((frame, pts))),
-                Ok(FrameRead::Quiet) if retries == 0 => break Ok(None),
-                Ok(FrameRead::Quiet) => return,
-                Err(err) => break Err(err),
-                _ => {
-                    if retries == 2 || Instant::now() >= deadline || freefall_client_core::session::input_interrupted()
-                    {
-                        return;
-                    }
-                    retries += 1;
-                    if let Err(reason) = self.guard.repaint() {
-                        self.hold = Some(reason);
-                        return;
-                    }
-                }
-            }
-        };
+        let next = fresh_video(
+            lower,
+            |wait| self.frames.take_frame(wait),
+            || {
+                self.guard
+                    .repaint()
+                    .inspect_err(|reason| self.hold = Some(*reason))
+                    .is_ok()
+            },
+        );
         match next {
-            Ok(Some(frame)) => {
-                self.last_size = [frame.0.width, frame.0.height];
-                self.pending = Some(Ok(frame));
+            Ok(FrameRead::Video(frame, pts)) => {
+                self.last_size = [frame.width, frame.height];
+                self.pending = Some(Ok((frame, pts)));
             }
-            Ok(None) => {
+            Ok(FrameRead::NeedsRepaint) => {}
+            Ok(FrameRead::Quiet) => {
                 if was_ready && self.guard.verify().is_ok() {
                     self.hold = None;
                 } else {
@@ -835,6 +875,29 @@ impl Capture for PortalCapture {
 }
 
 impl PortalCapture {
+    fn replacement(
+        &mut self,
+        plan: &CapturePlan,
+        size: [u32; 2],
+        retries: u8,
+        expected: Option<&Evidence>,
+    ) -> Option<Result<Frame, String>> {
+        self.frames.discard_cached();
+        self.refresh();
+        if let Some(expected) = expected
+            && !self.before.as_ref().is_some_and(|fresh| same_scene(expected, fresh))
+        {
+            self.pending = None;
+            return None;
+        }
+        if let Some(Ok((frame, _))) = &self.pending
+            && [frame.width, frame.height] == size
+        {
+            return Some(self.grab_checked(plan, retries + 1));
+        }
+        None
+    }
+
     fn grab_checked(&mut self, plan: &CapturePlan, retries: u8) -> Result<Frame, String> {
         let before = self.before.take().ok_or(UNKNOWN)?;
         self.hold = None;
@@ -877,7 +940,24 @@ impl PortalCapture {
         };
         self.hold = Some(UNKNOWN);
         self.session.active()?;
-        let after = self.guard.probe().inspect_err(|reason| self.hold = Some(*reason))?;
+        let after = match self.guard.probe() {
+            Ok(after) => after,
+            Err(reason) => {
+                self.hold = Some(reason);
+                // A control can disappear during an accessibility walk.
+                // Throw away this image and both probes. Start over once
+                // only if a fresh baseline still matches the previous scene.
+                if reason == UNKNOWN
+                    && retries == 0
+                    && !before.secure
+                    && !freefall_client_core::session::input_interrupted()
+                    && let Some(result) = self.replacement(plan, [f.width, f.height], retries, Some(&before))
+                {
+                    return result;
+                }
+                return Err(reason.into());
+            }
+        };
         let previous = self.guard.frame.borrow().clone();
         if let Err(reason) = mask(
             &mut canvas,
@@ -888,13 +968,7 @@ impl PortalCapture {
             previous.as_ref(),
             presented,
         ) {
-            // Mapping a Freefall layer changes KWin's scene. Discard that
-            // buffer and allow a repaint and a page flip before pausing.
-            // Every replacement still needs two stable probes and masking.
-            let retry = retries < 2
-                && before.focus == after.focus
-                && !after.secure
-                && (before.own != after.own || (retries > 0 && same_scene(&before, &after)));
+            let retry = retry_overlay(&before, &after, retries);
             let before_stamp = before.presented;
             self.before = Some(retry_baseline(before, after));
             self.hold = Some(if presented <= before_stamp {
@@ -902,14 +976,8 @@ impl PortalCapture {
             } else {
                 reason
             });
-            if retry {
-                self.frames.discard_cached();
-                self.refresh();
-                if let Some(Ok((frame, _))) = &self.pending
-                    && [frame.width, frame.height] == [f.width, f.height]
-                {
-                    return self.grab_checked(plan, retries + 1);
-                }
+            if retry && let Some(result) = self.replacement(plan, [f.width, f.height], retries, None) {
+                return result;
             }
             return Err(reason.into());
         }
@@ -1767,6 +1835,30 @@ mod tests {
     }
 
     #[test]
+    fn restored_virtual_display_reopens_the_picker_and_only_saves_the_monitor() {
+        let dir = std::env::temp_dir().join(format!("freefall-virtual-display-{}", std::process::id()));
+        let store = restore::Store::at(dir.clone());
+        let key = restore::Key::new(false, None);
+        store.save(&key, "virtual").unwrap();
+        let (source, restored) = restore::start_with(Some(&store), &key, |token| {
+            let (kind, next) = match token {
+                Some("virtual") => (4u32, "virtual-again"),
+                None => (portal::SOURCE_MONITOR, "monitor"),
+                _ => panic!("unexpected token"),
+            };
+            let grant = streams(HashMap::from([("source_type", Value::from(kind))]));
+            validate_source(&grant[0], false)?;
+            Ok((kind, Some(next.to_owned())))
+        })
+        .unwrap();
+        assert_eq!(source, portal::SOURCE_MONITOR);
+        assert!(!restored);
+        assert_eq!(store.load(&key).as_deref(), Some("monitor"));
+        store.forget(&key);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn a_stream_keeps_its_pipewire_serial() {
         let props = HashMap::from([
             ("source_type", Value::from(portal::SOURCE_MONITOR)),
@@ -1961,6 +2053,44 @@ mod guarded_tests {
     }
 
     #[test]
+    fn repaint_burst_waits_for_new_video_within_one_deadline() {
+        let video = |pts| {
+            FrameRead::Video(
+                RawFrame {
+                    width: 1,
+                    height: 1,
+                    stride: 4,
+                    format: pixels::PixelFormat::BGRX,
+                    data: vec![0; 4],
+                },
+                pts,
+            )
+        };
+        let mut reads = [video(9), FrameRead::NeedsRepaint, video(10), video(11)].into_iter();
+        let mut repaints = 0;
+        let next = fresh_video(
+            10,
+            |_| Ok(reads.next().unwrap()),
+            || {
+                repaints += 1;
+                true
+            },
+        );
+        assert_eq!(next, Ok(video(11)));
+        assert_eq!(repaints, 3);
+
+        let mut idle = [video(10), FrameRead::Quiet].into_iter();
+        assert_eq!(
+            fresh_video(10, |_| Ok(idle.next().unwrap()), || true),
+            Ok(FrameRead::NeedsRepaint)
+        );
+        assert_eq!(
+            fresh_video(10, |_| Ok(FrameRead::Quiet), || false),
+            Ok(FrameRead::Quiet)
+        );
+    }
+
+    #[test]
     fn scaled_capture_masks_fields_and_both_manager_positions_before_encoding() {
         let mut pixels = Canvas {
             width: 200,
@@ -1976,11 +2106,23 @@ mod guarded_tests {
             app: None,
             role: "field",
             hit: None,
+            launcher: false,
             secure: true,
             fields: vec![[15., 5., 10., 10.]],
             managers: vec![[25., 5., 10., 10.]],
             own: vec![[45., 5., 10., 10.]],
         };
+        let mut panel = before.clone();
+        panel.launcher = true;
+        let mut warning = panel.clone();
+        warning.scene += 1;
+        warning.fields[0][3] += 38.;
+        assert!(retry_overlay(&panel, &warning, 0));
+        assert!(retry_overlay(&warning, &panel, 0));
+        assert!(!retry_overlay(&panel, &warning, 2));
+        assert!(!retry_overlay(&before, &warning, 0));
+        warning.focus = "other".into();
+        assert!(!retry_overlay(&panel, &warning, 0));
         let mut after = before.clone();
         after.presented = 15;
         let plan = CapturePlan {

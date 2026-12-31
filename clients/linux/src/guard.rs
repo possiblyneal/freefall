@@ -25,6 +25,7 @@ struct Window {
     rect: Rect,
     vault: bool,
     own: bool,
+    launcher: bool,
     indicator: bool,
 }
 
@@ -123,6 +124,7 @@ impl Desktop {
                 pid,
                 rect,
                 own,
+                launcher: pid == parent && class == "ai.freefall.app" && app == "ai.freefall.app",
                 indicator: pid == parent && ind == "1",
                 vault: manager(class) || manager(app) || names.iter().any(|s| manager(s)),
             });
@@ -212,6 +214,7 @@ pub struct Evidence {
     pub app: Option<String>,
     pub role: &'static str,
     pub hit: Option<(&'static str, Rect)>,
+    pub launcher: bool,
     pub secure: bool,
     pub fields: Vec<Rect>,
     pub managers: Vec<Rect>,
@@ -512,6 +515,37 @@ impl Guard {
     fn inspect(&self, desk: &Desktop, point: Option<(f64, f64)>) -> Result<Evidence, &'static str> {
         let front = desk.front()?;
         let started = proc::ProcProbe.start_time(front.pid).ok_or(UNKNOWN)?;
+        let managers = desk.windows.iter().filter(|w| w.vault).map(|w| w.rect).collect();
+        // The command box and Stop can both report local (0, 0) origins.
+        // Treat the entire launcher as sensitive. Use KWin bounds for every
+        // sibling, even if the user normally allows Freefall in captures.
+        if front.launcher {
+            return Ok(Evidence {
+                scene: desk.scene,
+                presented: desk.presented,
+                focus: format!("{}:{}:{started}:launcher", front.id, front.pid),
+                field: None,
+                editable: None,
+                app: None,
+                role: "window",
+                hit: None,
+                launcher: true,
+                secure: true,
+                fields: desk
+                    .windows
+                    .iter()
+                    .filter(|w| w.pid == front.pid)
+                    .map(|w| w.rect)
+                    .collect(),
+                managers,
+                own: desk
+                    .windows
+                    .iter()
+                    .filter(|w| w.own && w.pid != front.pid)
+                    .map(|w| w.rect)
+                    .collect(),
+            });
+        }
         let siblings: Vec<_> = desk
             .windows
             .iter()
@@ -557,9 +591,10 @@ impl Guard {
             app,
             role: info.role,
             hit: info.hit,
+            launcher: false,
             secure: info.secure,
             fields: info.masks,
-            managers: desk.windows.iter().filter(|w| w.vault).map(|w| w.rect).collect(),
+            managers,
             own: desk.windows.iter().filter(|w| w.own).map(|w| w.rect).collect(),
         })
     }
@@ -860,6 +895,32 @@ mod tests {
         assert_eq!((x - left, y - top), (201., 101.));
         generation.store(8, Ordering::Relaxed);
         assert!(guard.desktop(Some(&Op::Motion { x, y })).is_err());
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
+    fn launcher_windows_are_fully_masked_even_without_accessible_coordinates() {
+        let bus = crate::test_bus::TestBus::start();
+        let guard = Guard::fixture(bus.connect(), String::new());
+        let parent = std::process::id();
+        let pid = parent.to_string();
+        let id = "ai.freefall.app";
+        let raw = [
+            "0", "0", "40", "40", "7", "12", "0", "3", "0", "panel", "panel", "0", "12", "3", "panel", &pid, id, id,
+            "0", "0", "40", "40", "0", "controls", &pid, id, id, "50", "20", "30", "15", "1",
+        ]
+        .map(str::to_owned);
+        let desk = Desktop::parse(&raw, parent).unwrap();
+        let evidence = guard.inspect(&desk, None).unwrap();
+        assert!(evidence.launcher && evidence.secure);
+        assert!(evidence.editable.is_none() && evidence.app.is_none() && evidence.field.is_none());
+        assert_eq!(evidence.masks(false, true), [[0., 0., 40., 40.], [50., 20., 30., 15.]]);
+        assert_eq!(desk.check_action([0, 0, 100, 100], [3, 0, 0, 0, 0], 0), Err(OFF_TARGET));
+        // Neither the app ID alone nor a terminal that started the CLI qualifies.
+        let unrelated = Desktop::parse(&raw, 0).unwrap();
+        assert!(guard.inspect(&unrelated, None).is_err());
+        let terminal = Desktop::parse(&raw.map(|v| if v == id { "terminal".into() } else { v }), parent).unwrap();
+        assert!(guard.inspect(&terminal, None).is_err());
     }
 
     #[test]

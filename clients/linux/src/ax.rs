@@ -72,13 +72,16 @@ impl<S: Source> Accessibility for AtspiAx<S> {
 
     fn identity(&self, element: &AxElement) -> Option<String> {
         let row = self.lookup(element)?;
-        Some(format!("{}:{}:{}", row.obj.bus, row.obj.path, row.focused))
+        Some(format!(
+            "{}:{}:{}:{}",
+            row.obj.bus, row.obj.path, row.focused, row.field_focused
+        ))
     }
 
     fn edit_field(&mut self, target: TargetBinding, element: &AxElement, edit: FieldEdit<'_>) -> Result<(), String> {
         let row = self.lookup(element).ok_or("stale_target")?;
         let o = row.obj.clone();
-        let focused = row.focused;
+        let focused = row.field_focused;
         if self.last_target != Some(target)
             || self.probe.start_time(target.pid) != Some(target.start_time)
             || self.src.pid(&o.bus) != Some(target.pid)
@@ -268,6 +271,28 @@ mod tests {
         assert!(ax.tree(target, region, [400, 300]).is_err());
         ax.src.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1 = vec![obj(":1.5", "/go"); 3000];
         assert!(ax.tree(target, region, [400, 300]).is_err());
+    }
+
+    #[test]
+    fn inactive_chromium_rechecks_the_fields_own_focus_before_editing() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        bus.chromium = true;
+        let field = obj(":1.5", "/name");
+        let focused = 1 << atspi::state::FOCUSED;
+        bus.nodes.get_mut(&field).unwrap().0.states[0] |= focused;
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        let roots = ax.tree(target, [100., 100., 400., 300.], [400, 300]).unwrap();
+        assert_eq!(freefall_client_core::privacy::focused_element(&roots, target), None);
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        let name = table.iter().find(|e| e.title.as_deref() == Some("Name")).unwrap();
+        ax.edit_field(target, name, FieldEdit::Bind).unwrap();
+        let original = ax.identity(name).unwrap();
+        ax.src.nodes.get_mut(&field).unwrap().0.states[0] &= !focused;
+        assert!(ax.edit_field(target, name, FieldEdit::Bind).is_err());
+        assert_eq!(ax.src.acted, [("edit".into(), field)]);
+        ax.tree(target, [100., 100., 400., 300.], [400, 300]).unwrap();
+        assert_ne!(ax.identity(name).unwrap(), original);
     }
 
     #[test]

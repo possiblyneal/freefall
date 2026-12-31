@@ -5,6 +5,7 @@
 //! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
 //! end-to-end test exercises it against at-spi2-core and a GTK app.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::RangeEdit;
@@ -86,6 +87,8 @@ fn range_target((min, max, old, step): (f64, f64, f64, Option<f64>), edit: Range
 #[derive(Clone)]
 pub struct DbusSource {
     conn: Connection,
+    // Per target connection, so a tree read never registers the same event twice.
+    chromium: HashMap<String, bool>,
     coordinates: u32,
     read_deadline: Option<Instant>,
 }
@@ -122,13 +125,20 @@ fn check_stop() -> Result<(), String> {
     Ok(())
 }
 
+struct MaskNode {
+    flags: Vec<u32>,
+    role: u32,
+    name: String,
+    secure: bool,
+    children: Vec<ObjRef>,
+}
+
 impl DbusSource {
     // All reads that verify one write share the same remaining time.
     pub(crate) fn reader(&self, deadline: Instant) -> Self {
         Self {
-            conn: self.conn.clone(),
-            coordinates: self.coordinates,
             read_deadline: Some(deadline),
+            ..self.clone()
         }
     }
 
@@ -163,6 +173,7 @@ impl DbusSource {
     pub(crate) fn fixture(conn: Connection) -> Self {
         Self {
             conn,
+            chromium: HashMap::new(),
             read_deadline: None,
             coordinates: COORD_SCREEN,
         }
@@ -218,6 +229,7 @@ impl DbusSource {
         Ok(DbusSource {
             conn,
             coordinates,
+            chromium: HashMap::new(),
             read_deadline: None,
         })
     }
@@ -293,6 +305,30 @@ impl Source for DbusSource {
             &(bus,),
         )
         .ok()
+    }
+
+    fn focus_requires_active_window(&mut self, app: &ObjRef) -> bool {
+        if let Some(&chromium) = self.chromium.get(&app.bus) {
+            return chromium;
+        }
+        let Ok(toolkit) = self.prop::<String>(&app.bus, &app.path, APPLICATION, "ToolkitName") else {
+            return false;
+        };
+        let chromium = toolkit.eq_ignore_ascii_case("Chromium");
+        if chromium {
+            // Chromium can leave ACTIVE unset until an accessibility client
+            // registers interest. Request no properties and only this app.
+            // The registry removes the subscription on disconnect.
+            let _ = self.call::<_, ()>(
+                REGISTRY,
+                "/org/a11y/atspi/registry",
+                REGISTRY,
+                "RegisterEvent",
+                &("object:state-changed:focused", Vec::<&str>::new(), &app.bus),
+            );
+        }
+        self.chromium.insert(app.bus.clone(), chromium);
+        chromium
     }
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
@@ -1017,6 +1053,89 @@ impl DbusSource {
     ) -> Result<WindowInspection, &'static str> {
         self.inspect_window(pid, window, client, siblings, None)
     }
+
+    async fn mask_metadata<T: DeserializeOwned + Type>(&self, node: &ObjRef, method: &str) -> Result<T, &'static str> {
+        use crate::guard::UNKNOWN;
+        self.conn
+            .inner()
+            .call_method(
+                Some(node.bus.as_str()),
+                node.path.as_str(),
+                Some(ACCESSIBLE),
+                method,
+                &(),
+            )
+            .await
+            .map_err(|_| UNKNOWN)?
+            .body()
+            .deserialize()
+            .map_err(|_| UNKNOWN)
+    }
+
+    async fn mask_state(&self, node: &ObjRef) -> Result<Vec<u32>, &'static str> {
+        let flags: Vec<u32> = self.mask_metadata(node, "GetState").await?;
+        if flags.is_empty() {
+            return Err(crate::guard::UNKNOWN);
+        }
+        Ok(flags)
+    }
+
+    async fn mask_role(&self, node: &ObjRef) -> Result<(u32, String), &'static str> {
+        let (role, name): (u32, String) = futures_lite::future::try_zip(
+            self.mask_metadata(node, "GetRole"),
+            self.mask_metadata(node, "GetRoleName"),
+        )
+        .await?;
+        if role == 0 || matches!(name.as_str(), "" | "unknown" | "invalid") {
+            return Err(crate::guard::UNKNOWN);
+        }
+        Ok((role, name))
+    }
+
+    async fn mask_node(
+        &self,
+        node: &ObjRef,
+        root: &ObjRef,
+        check: &impl Fn() -> Result<(), &'static str>,
+    ) -> Result<Option<MaskNode>, &'static str> {
+        use crate::atspi::{ROLE_PASSWORD_TEXT, has_state, state};
+        use crate::guard::UNKNOWN;
+        if node.bus != root.bus {
+            return Err(UNKNOWN);
+        }
+        check()?;
+        let (flags, role) = futures_lite::future::zip(self.mask_state(node), self.mask_role(node)).await;
+        let flags = flags?;
+        if node != root && !has_state(&flags, state::SHOWING) {
+            if has_state(&flags, state::FOCUSED) {
+                return Err(UNKNOWN);
+            }
+            return Ok(None);
+        }
+        let (role, name) = role?;
+        let secure = role == ROLE_PASSWORD_TEXT || name == "password text";
+        let children = if secure {
+            Vec::new()
+        } else {
+            check()?;
+            let children: Vec<(String, OwnedObjectPath)> = self.mask_metadata(node, "GetChildren").await?;
+            children
+                .into_iter()
+                .map(|(bus, path)| ObjRef {
+                    bus,
+                    path: path.as_str().to_owned(),
+                })
+                .collect()
+        };
+        Ok(Some(MaskNode {
+            flags,
+            role,
+            name,
+            secure,
+            children,
+        }))
+    }
+
     /// Like SecureFieldMask, inspect roles and geometry without requesting
     /// names, descriptions, values or text. Bind the walk to one active
     /// top-level object (upstream #2868) and one bus owner.
@@ -1028,7 +1147,7 @@ impl DbusSource {
         siblings: &[[f64; 4]],
         point: Option<(f64, f64)>,
     ) -> Result<WindowInspection, &'static str> {
-        use crate::atspi::{ROLE_PASSWORD_TEXT, has_state, state};
+        use crate::atspi::{has_state, state};
         use crate::guard::UNKNOWN;
         let deadline = std::time::Instant::now() + Duration::from_millis(300);
         let check = || {
@@ -1038,18 +1157,12 @@ impl DbusSource {
             Ok(())
         };
         check()?;
-        let mut budget = 1500;
+        let mut budget: usize = 1500;
         let mut active = None;
         let mut others = Vec::new();
-        let states = |s: &Self, o: &ObjRef| -> Result<Vec<u32>, &'static str> {
+        let states = |s: &Self, o: &ObjRef| {
             check()?;
-            let v: Vec<u32> = s
-                .call(&o.bus, &o.path, ACCESSIBLE, "GetState", &())
-                .map_err(|_| UNKNOWN)?;
-            if v.is_empty() {
-                return Err(UNKNOWN);
-            }
-            Ok(v)
+            async_io::block_on(s.mask_state(o))
         };
         for app in self.apps().map_err(|_| UNKNOWN)? {
             check()?;
@@ -1057,13 +1170,17 @@ impl DbusSource {
                 continue;
             }
             check()?;
+            // Monitor sharing uses a separate connection from the Private tree.
+            // Ask Chromium for focus updates before checking the active window.
+            self.focus_requires_active_window(&app);
+            check()?;
             for top in self.children(&app).map_err(|_| UNKNOWN)? {
                 if top.bus != app.bus || budget == 0 {
                     return Err(UNKNOWN);
                 }
                 budget -= 1;
                 let flags = states(self, &top)?;
-                if has_state(&flags, 1) {
+                if has_state(&flags, state::ACTIVE) {
                     if active.replace(top).is_some() {
                         return Err(UNKNOWN);
                     }
@@ -1122,105 +1239,103 @@ impl DbusSource {
             remaining.swap_remove(i);
             stack.push((other, bounds, false, None));
         }
-        let role_of = |source: &Self, o: &ObjRef| -> Result<(u32, String), &'static str> {
+        let role_of = |source: &Self, o: &ObjRef| {
             check()?;
-            let role: u32 = source
-                .call(&o.bus, &o.path, ACCESSIBLE, "GetRole", &())
-                .map_err(|_| UNKNOWN)?;
-            check()?;
-            let name: String = source
-                .call(&o.bus, &o.path, ACCESSIBLE, "GetRoleName", &())
-                .map_err(|_| UNKNOWN)?;
-            if role == 0 || matches!(name.as_str(), "" | "unknown" | "invalid") {
-                return Err(UNKNOWN);
-            }
-            Ok((role, name))
+            async_io::block_on(source.mask_role(o))
         };
         let mut focus = None;
         // An unrepresented sibling is opaque to AT-SPI. Cover its whole frame.
         let mut masks = remaining;
-        while let Some((o, bounds, primary, point)) = stack.pop() {
-            if o.bus != root.bus || budget == 0 {
-                return Err(UNKNOWN);
-            }
-            budget -= 1;
-            let flags = states(self, &o)?;
-            let focused = has_state(&flags, state::FOCUSED);
-            if o != root && !has_state(&flags, state::SHOWING) {
-                if focused {
-                    return Err(UNKNOWN);
-                }
-                continue;
-            }
-            let (role, name) = role_of(self, &o)?;
-            let secure = role == ROLE_PASSWORD_TEXT || name == "password text";
-            let kind = crate::atspi::role(&name).0;
-            let rect = if secure || focused || (point.is_some() && o != root) {
-                check()?;
-                mapped_rect(self, &o, bounds)
-            } else {
-                None
+        // Keep two independent branches in flight on large trees. Each
+        // branch checks visibility and password status before descending.
+        while let Some(first) = stack.pop() {
+            let second = stack.pop();
+            budget = budget.checked_sub(1 + usize::from(second.is_some())).ok_or(UNKNOWN)?;
+            let read = async |entry: Option<(ObjRef, [f64; 4], bool, Option<(f64, f64)>)>| {
+                let Some(entry) = entry else { return Ok(None) };
+                let node = self.mask_node(&entry.0, &root, &check).await?;
+                Ok::<_, &'static str>(node.map(|n| (entry, n)))
             };
-            if focused {
-                if !primary
-                    || o == root
-                    || rect.is_none()
-                    || matches!(name.as_str(), "document web" | "document frame" | "web area")
-                    || focus.is_some()
+            let (one, two) = async_io::block_on(futures_lite::future::try_zip(read(Some(first)), read(second)))?;
+            for (
+                (o, bounds, primary, point),
+                MaskNode {
+                    flags,
+                    role,
+                    name,
+                    secure,
+                    children,
+                },
+            ) in [one, two].into_iter().flatten()
+            {
+                check()?;
+                let focused = has_state(&flags, state::FOCUSED);
+                let kind = crate::atspi::role(&name).0;
+                let rect = if secure || focused || (point.is_some() && o != root) {
+                    check()?;
+                    mapped_rect(self, &o, bounds)
+                } else {
+                    None
+                };
+                if focused {
+                    if !primary
+                        || o == root
+                        || rect.is_none()
+                        || matches!(name.as_str(), "document web" | "document frame" | "web area")
+                        || focus.is_some()
+                    {
+                        return Err(UNKNOWN);
+                    }
+                    let editable = !secure
+                        && kind == "field"
+                        && has_state(&flags, state::EDITABLE)
+                        && has_state(&flags, state::ENABLED);
+                    let identity = format!("{}:{}:{}:{role}:{kind}:{editable}:{rect:?}", o.bus, root.path, o.path);
+                    focus = Some((
+                        o.clone(),
+                        role,
+                        name.clone(),
+                        flags.clone(),
+                        rect,
+                        identity,
+                        kind,
+                        secure,
+                        editable,
+                    ));
+                }
+                if secure {
+                    let [x, y, w, h] = rect.ok_or("Screen paused: a password field is focused")?;
+                    // Client origins can be fractional on KWin. Cover both possible edges.
+                    masks.push(if local {
+                        [x - 1., y - 1., w + 2., h + 2.]
+                    } else {
+                        [x, y, w, h]
+                    });
+                    continue;
+                }
+                if let (Some((px, py)), Some([x, y, w, h])) = (point, rect)
+                    && !matches!(kind, "window" | "group" | "text" | "image")
+                    && px >= x
+                    && px < x + w
+                    && py >= y
+                    && py < y + h
                 {
+                    hit = Some((o.clone(), role, name, flags, kind, [x, y, w, h]));
+                }
+                if children.len() + stack.len() > budget {
                     return Err(UNKNOWN);
                 }
-                let editable = !secure
-                    && kind == "field"
-                    && has_state(&flags, state::EDITABLE)
-                    && has_state(&flags, state::ENABLED);
-                let identity = format!("{}:{}:{}:{role}:{kind}:{editable}:{rect:?}", o.bus, root.path, o.path);
-                focus = Some((
-                    o.clone(),
-                    role,
-                    name.clone(),
-                    flags.clone(),
-                    rect,
-                    identity,
-                    kind,
-                    secure,
-                    editable,
-                ));
-            }
-            if secure {
-                let [x, y, w, h] = rect.ok_or("Screen paused: a password field is focused")?;
-                // Client origins can be fractional on KWin. Cover both possible edges.
-                masks.push(if local {
-                    [x - 1., y - 1., w + 2., h + 2.]
-                } else {
-                    [x, y, w, h]
+                let at = point.filter(|_| !children.is_empty()).and_then(|(x, y)| {
+                    let pos = if local { (x - client[0], y - client[1]) } else { (x, y) };
+                    let path = self.child_at(&o, pos)?;
+                    hit_path.push((o, pos, path.clone()));
+                    Some(path)
                 });
-                continue;
+                stack.extend(children.into_iter().map(|child| {
+                    let matched = point.filter(|_| at.as_ref() == Some(&child.path));
+                    (child, bounds, primary, matched)
+                }));
             }
-            if let (Some((px, py)), Some([x, y, w, h])) = (point, rect)
-                && !matches!(kind, "window" | "group" | "text" | "image")
-                && px >= x
-                && px < x + w
-                && py >= y
-                && py < y + h
-            {
-                hit = Some((o.clone(), role, name, flags, kind, [x, y, w, h]));
-            }
-            check()?;
-            let children = self.children(&o).map_err(|_| UNKNOWN)?;
-            if children.len() + stack.len() > budget {
-                return Err(UNKNOWN);
-            }
-            let at = point.filter(|_| !children.is_empty()).and_then(|(x, y)| {
-                let pos = if local { (x - client[0], y - client[1]) } else { (x, y) };
-                let path = self.child_at(&o, pos)?;
-                hit_path.push((o, pos, path.clone()));
-                Some(path)
-            });
-            stack.extend(children.into_iter().map(|child| {
-                let matched = point.filter(|_| at.as_ref() == Some(&child.path));
-                (child, bounds, primary, matched)
-            }));
         }
         // The focus may be stationary while another control moves or
         // is covered. Recheck the path and the hit itself before reporting.
@@ -1239,7 +1354,7 @@ impl DbusSource {
         });
         let (field, number, name, flags, bounds, identity, role, secure, editable) = focus.ok_or(UNKNOWN)?;
         // Focus can move between controls without a KWin activation.
-        if !has_state(&states(self, &root)?, 1)
+        if !has_state(&states(self, &root)?, state::ACTIVE)
             || role_of(self, &field)? != (number, name)
             || mapped_rect(self, &field, if local { client } else { window }) != bounds
             || states(self, &field)? != flags
@@ -1317,8 +1432,11 @@ mod privacy_tests {
             }
             vec![self.state, 0]
         }
-        fn get_role(&self) -> u32 {
-            self.role
+        fn get_role(&self) -> zbus::fdo::Result<u32> {
+            if self.role == 0 {
+                return Err(zbus::fdo::Error::Failed("role unavailable".into()));
+            }
+            Ok(self.role)
         }
         fn get_role_name(&self) -> &str {
             match self.role {
@@ -1391,6 +1509,15 @@ mod privacy_tests {
             .inspect_window(pid, window, window, &[], Some((15., 52.)))
             .unwrap();
         assert!(info.hit.is_none(), "the button moved during the walk");
+        // A hidden sibling may lack role metadata. A visible one must provide it.
+        server.remove::<Node, _>("/button").unwrap();
+        server.at("/button", node(None, 1 << state::SHOWING, 0)).unwrap();
+        assert!(source.inspect_window(pid, window, window, &[], None).is_err());
+        server.remove::<Node, _>("/button").unwrap();
+        server.at("/button", node(None, 0, 0)).unwrap();
+        assert!(source.inspect_window(pid, window, window, &[], None).is_ok());
+        server.remove::<Node, _>("/button").unwrap();
+        server.at("/button", node(None, 1 << state::SHOWING, 43)).unwrap();
         server.remove::<BoxAt, _>("/field").unwrap();
         assert!(source.inspect_window(pid, window, window, &[], None).is_err());
         server.remove::<Node, _>("/field").unwrap();
@@ -1437,6 +1564,7 @@ mod privacy_tests {
         server.at("/field", BoxAt(11, 227, 468, 22)).unwrap();
         let mut source = DbusSource {
             conn: bus.connect(),
+            chromium: HashMap::new(),
             read_deadline: None,
             coordinates: COORD_WINDOW,
         };
@@ -1474,6 +1602,56 @@ mod privacy_tests {
 
     #[test]
     #[ignore = "starts a private dbus-daemon"]
+    fn chromium_monitor_registers_once_and_still_requires_active() {
+        use std::sync::{Arc, Mutex};
+
+        struct Browser;
+        #[zbus::interface(name = "org.a11y.atspi.Application")]
+        impl Browser {
+            #[zbus(property)]
+            fn toolkit_name(&self) -> &str {
+                "Chromium"
+            }
+        }
+        struct Registry(Arc<Mutex<Vec<(String, String)>>>);
+        #[zbus::interface(name = "org.a11y.atspi.Registry")]
+        impl Registry {
+            fn register_event(&self, event: String, _props: Vec<String>, owner: String) {
+                self.0.lock().unwrap().push((event, owner));
+            }
+        }
+
+        let bus = crate::test_bus::TestBus::start();
+        let service = bus.connect();
+        service.request_name(REGISTRY).unwrap();
+        let owner = service.unique_name().unwrap().to_string();
+        let server = service.object_server();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        server.at("/org/a11y/atspi/registry", Registry(calls.clone())).unwrap();
+        for (path, child) in [(ROOT, Some("/app")), ("/app", Some("/top")), ("/top", None)] {
+            server
+                .at(
+                    path,
+                    Node {
+                        owner: owner.clone(),
+                        child,
+                        state: 0,
+                        role: 23,
+                    },
+                )
+                .unwrap();
+        }
+        server.at("/app", Browser).unwrap();
+        let mut source = DbusSource::fixture(bus.connect());
+        let window = [10., 20., 80., 60.];
+        for _ in 0..2 {
+            assert!(source.password_fields(std::process::id(), window, window, &[]).is_err());
+        }
+        assert_eq!(*calls.lock().unwrap(), [("object:state-changed:focused".into(), owner)]);
+    }
+
+    #[test]
+    #[ignore = "starts a private dbus-daemon"]
     fn masks_only_with_a_live_owner_and_verified_screen_coordinates() {
         use crate::atspi::state;
         let bus = crate::test_bus::TestBus::start();
@@ -1495,6 +1673,7 @@ mod privacy_tests {
             .unwrap();
         let mut source = DbusSource {
             conn: bus.connect(),
+            chromium: HashMap::new(),
             read_deadline: None,
             coordinates: COORD_WINDOW,
         };
