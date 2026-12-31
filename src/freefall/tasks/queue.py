@@ -196,6 +196,8 @@ def split(text: str) -> TaskList | None:
     owner_indent = 0
     owner_number: int | None = None
     steps_indent: int | None = None  # the least indent of the numbered lines inside that item
+    ambiguous = False
+    checklist = False
     trimmed_bullets = bool(lines) and lines[0].startswith("•\t")  # a macOS list without its first TAB
     for i, line in enumerate(lines):
         if m := ITEM.match(line):
@@ -217,11 +219,14 @@ def split(text: str) -> TaskList | None:
                 if number is not None:
                     steps_indent = indent if steps_indent is None else min(steps_indent, indent)
                 continue
-            # Mixed top-level bullets and numbers may be note content.
-            # Defer ambiguous requests unless a checklist is explicit.
-            if owner is not None and not box and not checked and (number is None) != (owner_number is None):
-                return None
+            # Look through the whole list before falling back to one
+            # request. A later checkbox can mark an action already done.
+            if owner is not None and not box:
+                ambiguous |= (number is None) != (owner_number is None) or (
+                    "\n" not in owner[-1] and owner[-1].endswith((":", "："))
+                )
             if box:
+                checklist = True
                 owner = items if box["mark"] == " " else checked
                 owner.append(box["text"])
             else:
@@ -235,6 +240,8 @@ def split(text: str) -> TaskList | None:
             continue
         else:
             return None
+    if ambiguous and not checklist:
+        return None
     # None hands the entire request to the planner. Never put a checked
     # item back into that text. First let any surrounding prose rule out a list.
     if checked:

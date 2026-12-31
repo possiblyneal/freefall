@@ -1277,6 +1277,18 @@ def test_ambiguous_list_stays_whole(text):
     assert queue.split(text) is None
 
 
+def test_mixed_markers_do_not_hide_a_later_checked_item():
+    text = "1. Open Mail\n- Review drafts\n- [x] Send invoice"
+    assert queue.from_texts([text]) == queue.TaskList(["Open Mail", "Review drafts"], checked=["Send invoice"])
+    with pytest.raises(ValueError, match="at most"):
+        queue.from_texts([text + "\n- draft" * queue.MAX_ITEMS])
+
+
+def test_same_level_bullets_after_a_colon_are_not_separate_actions():
+    text = "- Write this note:\n- Send invoice\n- Open Mail"
+    assert queue.from_texts([text]).items == [text]
+
+
 def test_an_indented_bullet_without_a_colon_is_content():
     assert queue.split("1. a\n   - b\n2. c") == queue.TaskList(["a\n   - b", "c"])
 
