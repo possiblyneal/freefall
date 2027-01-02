@@ -166,3 +166,20 @@ def test_anthropic_planner_tools_rejects_invalid_partial_json(monkeypatch, delta
 
     with pytest.raises(ProviderError, match="invalid content block delta"):
         asyncio.run(stream())
+
+
+def test_native_planner_reports_reasoning_only_without_leaking_text(monkeypatch):
+    from freefall.providers.planner_tools import TOOLS
+
+    body = 'data: {"choices":[{"delta":{"reasoning":"secret"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n'
+
+    async def stream():
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url="": client)
+            provider = OpenAICompatibleProvider("test", None, "https://example.invalid")
+            return [s async for s in provider.stream([Message("user", "hello")], tools=TOOLS)]
+
+    with pytest.raises(ProviderError, match="reasoning-only reply, 6 characters") as error:
+        asyncio.run(stream())
+    assert "secret" not in str(error.value)

@@ -40,6 +40,7 @@ __all__ = [
     "Provider",
     "StreamTiming",
     "ProviderError",
+    "empty_plan_error",
     "Delta",
     "prompt_cache_key",
 ]
@@ -222,6 +223,16 @@ class StreamTiming:
 
     def mark_done(self) -> None:
         self.done_at = time.monotonic()
+
+
+def empty_plan_error(timing: StreamTiming | None) -> ProviderError:
+    """Describe an empty reply using counts alone. Never expose reasoning text."""
+    tokens = getattr(timing, "reasoning_tokens", None)
+    chars = getattr(timing, "reasoning_chars", 0)
+    if tokens or chars:
+        amount = f"{tokens} tokens" if tokens else f"{chars} characters"
+        return ProviderError(f"the planner returned no text (reasoning-only reply, {amount})")
+    return ProviderError("the planner returned no text")
 
 
 @runtime_checkable

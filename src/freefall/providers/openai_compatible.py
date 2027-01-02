@@ -12,7 +12,7 @@ from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, prompt_cache_key
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, empty_plan_error, prompt_cache_key
 from .gemini import gemini_frame_image
 
 OLLAMA_PORT = 11434
@@ -176,6 +176,7 @@ class OpenAICompatibleProvider:
         self.timing = StreamTiming()
         payload = self.payload(messages, images, max_tokens)
         name = arguments = ""
+        saw_output = False
         call_id = None
         finished = False
         planner = has_planner_tools(tools)
@@ -209,6 +210,7 @@ class OpenAICompatibleProvider:
                     calls = delta.get("tool_calls")
                     if calls is not None and not isinstance(calls, list):
                         raise ProviderError("Invalid planner tool calls")
+                    saw_output |= bool(text or calls)
                     for part in calls or ():
                         if not isinstance(part, dict):
                             raise ProviderError("Invalid planner tool call")
@@ -259,6 +261,8 @@ class OpenAICompatibleProvider:
                     self.timing.cost_usd = float(cost)
         self.timing.mark_done()
         if planner:
+            if not saw_output and (self.timing.reasoning_chars or self.timing.reasoning_tokens):
+                raise empty_plan_error(self.timing)
             yield commands([(name, arguments)], finished and not self.timing.truncated)
 
 

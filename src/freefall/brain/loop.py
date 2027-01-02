@@ -81,6 +81,7 @@ from ..providers.base import (
     Provider,
     ProviderError,
     blip_delay,
+    empty_plan_error,
     next_step,
     unreadable_reply,
 )
@@ -10052,13 +10053,7 @@ class Brain:
                 elif not guard.text.strip() and not self._stopping():
                     # A stream of role or usage events can end normally. Sending
                     # the screen again with command feedback would waste a turn.
-                    timing = getattr(self.provider, "timing", None)
-                    tokens = getattr(timing, "reasoning_tokens", None)
-                    chars = getattr(timing, "reasoning_chars", 0)
-                    if tokens or chars:
-                        amount = f"{tokens} tokens" if tokens else f"{chars} characters"
-                        raise ProviderError(f"the planner returned no text (reasoning-only reply, {amount})")
-                    raise ProviderError("the planner returned no text")
+                    raise empty_plan_error(getattr(self.provider, "timing", None))
                 elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
                     # The reply stopped at the token limit in the middle of a
                     # line: `click 640 300` cut to `click 640 3` is a valid
