@@ -23,7 +23,7 @@ from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import read_back_flags, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
-from ..capture.ring import FrameRing
+from ..capture.ring import META_GRACE_S, FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
@@ -1040,7 +1040,19 @@ class Session:
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         changed = not prev or prev.jpeg != payload
-        self.ring.push(
+        # A full refresh can encode unchanged pixels differently from a
+        # reconstructed delta. Wait for changed_rect before counting it.
+        # A missing base, gap or resize must always invalidate observations.
+        defer = (
+            negotiated
+            and kind == 1
+            and changed
+            and previous is not None
+            and prev is not None
+            and seq == prev.seq + 1
+            and (w, h) == (prev.width, prev.height)
+        )
+        frame = self.ring.push(
             Frame(
                 payload,
                 w,
@@ -1050,7 +1062,14 @@ class Session:
                 meta=meta,
             ),
             seq=seq,
+            defer_change=defer,
         )
+        if defer:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return  # Synchronous feeds resolve on metadata or the next frame.
+            loop.call_later(META_GRACE_S, self.ring.resolve_change, frame)
 
     def _screen_delta(self, payload: bytes, seq: int):
         """A region-delta frame (kind 4) as a whole frame: `[x, y, w, h]` as
@@ -1302,11 +1321,7 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
-                        # A delta client reports changed_rect on every frame,
-                        # [] for a heartbeat; its whole frames are re-encoded
-                        # by the brain, so bytes alone cannot tell them apart.
-                        if "screen.delta" in self.capabilities and isinstance(d.get("changed_rect"), list):
-                            f.changed = bool(d["changed_rect"])
+                        self.ring.resolve_change(f, heartbeat=d.get("changed_rect") == [])
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -3438,6 +3453,8 @@ class Session:
             self.mode,
             self.observation_generation,
             self.ring.changes,
+            # Do not authorize another unconfirmed frame on the same count.
+            frame.seq if "screen.delta" in self.capabilities and not frame.meta.get("meta_received") else None,
             self._frame_generation,
             mapping,
             table.t if table is not None else None,

@@ -129,19 +129,50 @@ def test_a_delta_without_a_whole_frame_or_outside_it_is_refused(session):
     assert session.ring.seq == 1
 
 
-def test_a_heartbeat_after_a_delta_takes_its_changed_area_from_the_meta(session):
+def frame_meta(seq, rect):
+    meta = {"seq": seq, "display": 1, "changed_rect": rect}
+    return json.dumps({"type": "media.frame.meta", "data": meta})
+
+
+def test_a_heartbeat_after_a_delta_preserves_the_observation(session):
     session.capabilities.add("screen.delta")
-    whole = encode_jpeg(Image.new("RGB", (64, 48), "white"))
-    region = encode_jpeg(Image.new("RGB", (16, 16), "blue"))
-    session.media(packet(1, whole))
-    session.media(delta(2, (0, 0, 16, 16), region))
-    # A whole frame of the same picture, re-encoded: the bytes differ from
-    # the brain's reconstruction, the meta says it is a heartbeat.
-    session.media(packet(3, encode_jpeg(Image.new("RGB", (64, 48), "white"))))
-    assert session.ring.newest().changed
-    meta = {"seq": 3, "display": 1, "changed_rect": []}
-    asyncio.run(session.receive(json.dumps({"type": "media.frame.meta", "data": meta})))
+    canvas = Image.new("RGB", (64, 48), "white")
+    region = Image.new("RGB", (13, 13), "blue")
+    for x in range(0, 13, 2):
+        region.putpixel((x, 5), (255, 0, 0))
+    session.media(packet(1, encode_jpeg(canvas)))
+    session.media(delta(2, (0, 0, 13, 13), encode_jpeg(region)))
+    asyncio.run(session.receive(frame_meta(2, [0, 0, 13, 13])))
+    previous = session.ring.newest()
+    token = session.observation(previous)
+    canvas.paste(region, (0, 0))
+    session.media(packet(3, encode_jpeg(canvas)))
+    assert previous.jpeg != session.ring.newest().jpeg
+    asyncio.run(session.receive(frame_meta(3, [])))
     assert not session.ring.newest().changed
+    assert (session.ring.changes, session.ring.last_changed_t) == (2, previous.t)
+    assert session.observation(session.ring.newest()) == token
+
+    session.media(packet(4, encode_jpeg(Image.new("RGB", (64, 48), "red"))))
+    asyncio.run(session.receive(frame_meta(4, [0, 0, 64, 48])))
+    assert session.ring.changes == 3
+    assert session.observation(session.ring.newest()) != token
+
+
+def test_missing_or_late_metadata_cannot_hide_a_change(session):
+    session.capabilities.add("screen.delta")
+    session.media(packet(1, encode_jpeg(Image.new("RGB", (32, 24), "white"))))
+
+    async def run():
+        await session.receive(packet(2, encode_jpeg(Image.new("RGB", (32, 24), "blue"))))
+        async with asyncio.timeout(1):
+            while session.ring.changes < 2:
+                await asyncio.sleep(0.01)
+        await session.receive(frame_meta(2, []))
+        assert session.ring.newest().changed
+        assert session.ring.changes == 2
+
+    asyncio.run(run())
 
 
 def test_unnegotiated_screen_deltas_are_refused(session):
