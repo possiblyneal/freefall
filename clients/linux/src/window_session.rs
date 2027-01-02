@@ -142,6 +142,19 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn a_dialog_answer_after_a_slow_stop_check_is_too_late() {
+        let (socket, _peer) = freefall_client_core::transport::mem_pair();
+        let (backends, _) = freefall_client_core::fakes::backends(None);
+        let mut client = Client::new(ClientConfig::new(CLIENT_NAME), socket, backends);
+        client.set_user_monitor(Box::new(|| {
+            std::thread::sleep(Duration::from_millis(150));
+            Vec::new()
+        }));
+        let mut yes = Command::new("/usr/bin/true");
+        assert!(run_dialog(&mut client, "", &mut yes, Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
     fn stalled_or_oversized_dialog_never_grants_access() {
         let (socket, _peer) = freefall_client_core::transport::mem_pair();
         let (backends, _) = freefall_client_core::fakes::backends(None);
