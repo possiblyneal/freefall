@@ -56,3 +56,14 @@ def test_stopping_before_the_first_token_is_not_a_model_failure(monkeypatch):
     result = plan(monkeypatch, END, stop=True)
     assert result.status == "stopped" and result.summary == "user stop"
     assert not result.failed_model
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+def test_reasoning_only_reports_counts_without_disclosing_text(monkeypatch, field):
+    event = 'data: {"choices":[{"delta":{"' + field + '":"private"}}]}\n\n'
+    usage = 'data: {"usage":{"completion_tokens_details":{"reasoning_tokens":3}}}\n\n'
+    assert plan(monkeypatch, event + END).error == "the planner returned no text (reasoning-only reply, 7 characters)"
+    assert (
+        plan(monkeypatch, event + usage + END).error == "the planner returned no text (reasoning-only reply, 3 tokens)"
+    )
+    assert plan(monkeypatch, event + COMMAND + END).status == "done"

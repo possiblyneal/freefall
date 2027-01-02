@@ -204,6 +204,13 @@ class StreamTiming:
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False
+    # Reasoning content character count (for openai-compatible providers
+    # that stream reasoning_content/reasoning deltas). Used to diagnose
+    # "planner returned no text" when the model spent its budget on reasoning.
+    reasoning_chars: int = 0
+    # Reasoning tokens from usage.completion_tokens_details.reasoning_tokens
+    # when available (OpenAI-compatible servers that report it).
+    reasoning_tokens: int | None = None
 
     def mark_headers(self) -> None:
         if self.headers_at is None:
