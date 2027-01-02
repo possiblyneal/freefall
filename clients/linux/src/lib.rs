@@ -35,6 +35,7 @@ mod test_bus;
 
 pub mod atspi;
 pub mod ax;
+pub mod delta;
 pub mod display;
 pub mod frames;
 pub mod input;

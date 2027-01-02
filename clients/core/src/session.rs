@@ -408,6 +408,9 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// The brain accepts region-delta frames (`session.created.screen_delta`)
+    /// and this backend can send them.
+    screen_delta: bool,
 }
 
 const PANEL_VISIBLE: &str = "Waiting for the command panel to close";
@@ -484,6 +487,7 @@ impl<T: Transport> Client<T> {
             reported_desktop: None,
             unread: VecDeque::new(),
             frames_held: None,
+            screen_delta: false,
         }
     }
 
@@ -559,6 +563,9 @@ impl<T: Transport> Client<T> {
         }
         if target_app.is_none() && self.b.capture.supports_context() {
             capabilities.push("ax.hit".into());
+        }
+        if self.b.capture.supports_delta() {
+            capabilities.push(SCREEN_DELTA.to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -822,11 +829,25 @@ impl<T: Transport> Client<T> {
         }
         // Buffered pixels may predate the last action, even across multiple grabs.
         let grab_started = Instant::now();
-        let grab = self.b.capture.grab(display, &plan);
+        let grab = if self.screen_delta {
+            // No delta may refer to a frame from before a hold or a change of scope.
+            if self.frames.back().is_none_or(|(_, m)| m.region != plan.region)
+                || self.last_keep != plan.keep
+                || self.pending.is_some()
+            {
+                self.b.capture.reset_delta();
+            }
+            self.b.capture.grab_changed(display, &plan)
+        } else {
+            self.b.capture.grab(display, &plan).map(Some)
+        };
         if self.hold_for_privacy()? {
             return Ok(false);
         }
-        let frame = grab.inspect_err(|_| self.capture_failed = true)?;
+        let Some(frame) = grab.inspect_err(|_| self.capture_failed = true)? else {
+            self.report_desktop()?;
+            return Ok(false);
+        };
         let captured = frame
             .captured
             .unwrap_or(grab_started)
@@ -871,8 +892,12 @@ impl<T: Transport> Client<T> {
         }
         self.report_desktop()?;
         let size = [frame.width, frame.height];
-        self.t
-            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+        let ts = self.now();
+        let bytes = match frame.delta {
+            Some(rect) => media::encode_delta(ts, seq, rect, &frame.jpeg),
+            None => media::encode(MediaKind::ScreenFrame, ts, seq, &frame.jpeg),
+        };
+        self.t.send_binary(bytes)?;
         let private = plan.keep.is_some();
         let meta = FrameMeta {
             seq,
@@ -880,7 +905,7 @@ impl<T: Transport> Client<T> {
             height: frame.height,
             display,
             scale: frame.width as f64 / plan.region[2],
-            changed_rect: None,
+            changed_rect: frame.changed_rect,
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
@@ -1168,7 +1193,10 @@ impl<T: Transport> Client<T> {
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
-            BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
+            BrainEvent::SessionCreated(c) => {
+                self.session = Some(c.session.clone());
+                self.screen_delta = c.screen_delta.unwrap_or(false) && self.b.capture.supports_delta();
+            }
             BrainEvent::Label(l) => {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and

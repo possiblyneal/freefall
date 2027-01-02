@@ -29,6 +29,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::delta;
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
@@ -382,6 +383,7 @@ pub struct X11Capture {
     /// Which redirected frames hold only their app's own pixels.
     paint: RefCell<PaintTracker>,
     private_ok: bool,
+    encoder: delta::Encoder,
 }
 
 impl X11Capture {
@@ -409,6 +411,7 @@ impl X11Capture {
             redirected: RefCell::new(HashMap::new()),
             paint: RefCell::new(PaintTracker::default()),
             private_ok,
+            encoder: Default::default(),
         })
     }
 
@@ -595,6 +598,16 @@ impl X11Capture {
             (true, None) => Err("Private mode without a bound target".into()),
         }
     }
+
+    /// What one grab sends: the plan's canvas, masked and scaled, with the
+    /// owner it reports. Shared by `grab` and `grab_changed`.
+    fn canvas(&mut self, display: u32, plan: &CapturePlan) -> Result<(Canvas, Option<TargetBinding>), String> {
+        let (mut canvas, owner) = self.grab_canvas(display, plan)?;
+        // Password manager windows, before scaling and JPEG.
+        let hide = plan.hidden_after_grab(|| self.password_manager_windows_for(plan.target_pid));
+        black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
+        Ok((canvas.fit_width(pixels::frame_width()), owner))
+    }
 }
 
 /// One [`X11Capture`] for the session (its `Capture`) and the run loop's
@@ -634,6 +647,15 @@ impl Capture for SharedCapture {
     }
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         self.0.borrow_mut().grab(display, plan)
+    }
+    fn supports_delta(&self) -> bool {
+        true
+    }
+    fn reset_delta(&mut self) {
+        self.0.borrow_mut().reset_delta();
+    }
+    fn grab_changed(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
+        self.0.borrow_mut().grab_changed(display, plan)
     }
 }
 
@@ -693,18 +715,19 @@ impl Capture for X11Capture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let (mut canvas, owner) = self.grab_canvas(display, plan)?;
-        // Password manager windows, before scaling and JPEG.
-        let hide = plan.hidden_after_grab(|| self.password_manager_windows_for(plan.target_pid));
-        black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
-        let canvas = canvas.fit_width(pixels::frame_width());
-        Ok(Frame {
-            captured: None,
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
-            width: canvas.width,
-            height: canvas.height,
-            owner,
-        })
+        let (canvas, owner) = self.canvas(display, plan)?;
+        delta::whole(canvas, owner, None)
+    }
+    fn reset_delta(&mut self) {
+        self.encoder.reset();
+    }
+    fn supports_delta(&self) -> bool {
+        true
+    }
+
+    fn grab_changed(&mut self, display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
+        let (canvas, owner) = self.canvas(display, plan)?;
+        self.encoder.changed(canvas, owner, None)
     }
 }
 

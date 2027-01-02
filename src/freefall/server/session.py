@@ -110,6 +110,9 @@ def __getattr__(name):
 
 
 HEADER = struct.Struct(">BdI")
+# A screen delta (media kind 4): the changed region [x, y, w, h] as four
+# big-endian u32s, then the JPEG of that region of the whole frame.
+DELTA_HEADER = struct.Struct(">4I")
 # Session.emit scrubs these events whole, and these fields of any other
 # event; everything else (computer.commands, say, transcripts, frames) goes
 # to the client as it is.
@@ -527,6 +530,9 @@ class Session:
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self._validated_jpeg: tuple[bytes, int, int] | None = None
+        # The last whole screen frame as RGB, for region-delta frames (kind 4):
+        # a delta JPEG covers only its region and is pasted into this image.
+        self._last_screen = None
         self._frame_meta_changed = asyncio.Event()
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
@@ -875,6 +881,7 @@ class Session:
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"drive_ask": True} if "drive.ask" in self.capabilities else {}),
             **({"target_switch": True} if "target.switch" in self.capabilities else {}),
+            **({"screen_delta": True} if "screen.delta" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -979,13 +986,19 @@ class Session:
             self.audio.extend(payload)
             self.feed_early(payload)
             return
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+        if kind not in (1, 4) or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
         payload = bytes(payload)
         previous = self._validated_jpeg
-        if previous is not None and payload == previous[0]:
+        negotiated = "screen.delta" in self.capabilities
+        rgb = self._last_screen
+        if kind == 4:
+            if not negotiated:
+                raise ValueError("screen delta not negotiated")
+            payload, w, h, rgb = self._screen_delta(payload, seq)
+        elif previous is not None and payload == previous[0]:
             payload, w, h = previous
         else:
             try:
@@ -997,10 +1010,13 @@ class Session:
                     raise ValueError("frame too large")
                 im.load()
                 w, h = im.size
+                rgb = im.convert("RGB") if negotiated else None
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
             # (the capture region changed) needs fresh window rects.
+            self._last_screen = None
+            self._validated_jpeg = None
             g = self.frame_guard
             work = None
             if g.tripped and not self.guard_stopped:
@@ -1014,23 +1030,61 @@ class Session:
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
             return
+        # Only accepted frames can serve as a base. A rejected update breaks
+        # the chain, so wait for a new whole frame before applying more crops.
+        self._last_screen = rgb
         if self.cfg.ring_size:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
+        changed = not prev or prev.jpeg != payload
         self.ring.push(
             Frame(
                 payload,
                 w,
                 h,
                 self.clock.now(),
-                changed=not prev or prev.jpeg != payload,
+                changed=changed,
                 meta=meta,
             ),
             seq=seq,
         )
+
+    def _screen_delta(self, payload: bytes, seq: int):
+        """A region-delta frame (kind 4) as a whole frame: `[x, y, w, h]` as
+        four big-endian u32s, then the JPEG of that region of the frame the
+        client last sent. Pasted into the last whole frame the brain received.
+
+        Returns the whole-frame JPEG, its width, its height and its RGB pixels.
+        """
+        if len(payload) <= DELTA_HEADER.size:
+            raise ValueError("short screen delta")
+        x, y, w, h = DELTA_HEADER.unpack_from(payload)
+        last = self._last_screen
+        if last is None:
+            raise ValueError("screen delta without a whole frame")
+        if seq != self.ring.seq + 1:
+            raise ValueError("screen delta missing its previous frame")
+        if w == 0 or h == 0 or x + w > last.width or y + h > last.height:
+            raise ValueError("screen delta outside the frame")
+        try:
+            image = Image.open(BytesIO(payload[DELTA_HEADER.size :]), formats=["JPEG"])
+        except Image.DecompressionBombError as exc:
+            raise ValueError("frame too large") from exc
+        with image as im:
+            if im.width * im.height > 16000000:
+                raise ValueError("frame too large")
+            if im.size != (w, h):
+                raise ValueError("screen delta size")
+            im.load()
+            region = im.convert("RGB")
+        canvas = last.copy()
+        canvas.paste(region, (x, y))
+        buf = BytesIO()
+        canvas.save(buf, "JPEG", quality=70)  # the clients' JPEG_QUALITY
+        return buf.getvalue(), canvas.width, canvas.height, canvas
 
     async def wait_for_frame_meta(self, *frames):
         """Native clients send the JPEG first, then its mapping in a separate message."""
@@ -1248,6 +1302,11 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        # A delta client reports changed_rect on every frame,
+                        # [] for a heartbeat; its whole frames are re-encoded
+                        # by the brain, so bytes alone cannot tell them apart.
+                        if "screen.delta" in self.capabilities and isinstance(d.get("changed_rect"), list):
+                            f.changed = bool(d["changed_rect"])
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -2095,6 +2154,10 @@ class Session:
         """client.state's frames_held: a short reason while the client holds
         frames, absent once they flow again. Frames that arrived before now
         (brain time) may be stale."""
+        if (reason is None) != (self.frames_held is None):
+            # Recovery requires a whole frame from the new generation.
+            self._last_screen = None
+            self._validated_jpeg = None
         if reason is None:
             self.frames_held = None
             self.ring.notify()

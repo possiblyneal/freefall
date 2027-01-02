@@ -339,3 +339,12 @@ The search and resizable detail pane adapt the filtering and sizing tests
 from [PR 716](https://github.com/walidboulanouar/freefall/pull/716)
 and [PR 2583](https://github.com/walidboulanouar/freefall/pull/2583).
 Draft preservation follows [PR 815](https://github.com/walidboulanouar/freefall/pull/815).
+
+## Screen updates
+
+When the brain accepts `screen.delta`, Linux compares verified, masked frames
+and sends the changed rectangle. The brain rebuilds the full image before
+passing it to the planner. This reduces traffic on the client-to-brain link.
+A provider on another computer still receives the planner's normal images.
+Older brains continue to receive full frames. Resizing or recovering from
+a privacy hold requires a fresh full frame.
