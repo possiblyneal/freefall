@@ -298,12 +298,28 @@ enum BackgroundField {
 // synchronous post even when the main session loop cannot pump yet.
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// Synchronous OS backends already recheck input_interrupted immediately
+// before a write. Include this command's deadline in those checks, even
+// after a slow accessibility or launcher lookup.
+thread_local! {
+    static ACTION_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+struct ActionScope(Option<Instant>);
+
+impl Drop for ActionScope {
+    fn drop(&mut self) {
+        ACTION_DEADLINE.set(self.0);
+    }
+}
+
 pub fn interrupt_input() {
     INTERRUPTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 pub fn input_interrupted() -> bool {
     INTERRUPTED.load(std::sync::atomic::Ordering::Acquire)
+        || ACTION_DEADLINE.get().is_some_and(|end| Instant::now() >= end)
 }
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1507,7 +1523,10 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
-        let outcome = self.run(c);
+        let outcome = {
+            let _scope = ActionScope(ACTION_DEADLINE.replace(self.window_deadline));
+            self.run(c)
+        };
         if c.cmd_id.starts_with("insert_") {
             self.pending_insert = None;
         }
@@ -1640,6 +1659,7 @@ impl<T: Transport> Client<T> {
                 {
                     return Err("stale_target".into());
                 }
+                self.check_window_deadline()?;
                 self.b.ax.edit_field(target, &row, FieldEdit::Answer(&answer))?;
                 self.record_action();
                 return Ok(json!({"via":"ax-insert","verified":true}));
@@ -1975,6 +1995,7 @@ impl<T: Transport> Client<T> {
         if editing && (el.value != current.value || el.dialog != current.dialog) {
             return Err("stale_target".into());
         }
+        self.check_window_deadline()?;
         Ok((target, current.clone()))
     }
 
@@ -2067,6 +2088,7 @@ impl<T: Transport> Client<T> {
             self.record_action();
             return Ok(json!({ "via": via, "element": read_back }));
         }
+        self.check_window_deadline()?;
         let via = self.b.ax.act(target, current, &action)?;
         if self.cfg.platform.as_deref() == Some("linux") && action == AxAction::Press && current.role == "button" {
             self.button_presses

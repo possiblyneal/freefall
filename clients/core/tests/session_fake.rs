@@ -3388,3 +3388,39 @@ fn private_requests_never_continue_after_refusal_stop_or_missing_target() {
     assert!(private_requests(&mut c, &tasks, Duration::ZERO, |_| {}).is_err());
     assert!(brain.idle());
 }
+
+#[test]
+fn expired_during_element_lookup_never_presses_the_button() {
+    struct SlowLookup(u8);
+    impl freefall_client_core::backend::Accessibility for SlowLookup {
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            self.0 += 1;
+            if self.0 == 2 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Ok(vec![button("Search", [600, 300, 80, 30], true)])
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+            panic!("pressed a button after the grant expired");
+        }
+    }
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, _) = fakes::backends(Some(APP));
+    backends.ax = Box::new(SlowLookup(0));
+    let mut cfg = ClientConfig::new("freefall-linux/0.1");
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session":"s","brain":"test"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.say("computer.commands",json!({"cmds":[{"cmd_id":"c1","line":"press #1","frame_seq":1,"mode":"background","element":{"table":"t1","n":1}}]}));
+    let result =
+        freefall_client_core::runner::private_requests(&mut c, &["test".into()], Duration::from_millis(100), |_| {});
+    assert_eq!(result.unwrap_err(), "Private window session expired");
+    assert!(!freefall_client_core::session::input_interrupted());
+}

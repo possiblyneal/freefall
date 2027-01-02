@@ -441,6 +441,7 @@ impl Source for DbusSource {
     }
 
     fn grab_focus(&mut self, o: &ObjRef) -> Result<(), String> {
+        check_stop()?;
         let ok: bool = self.call(&o.bus, &o.path, COMPONENT, "GrabFocus", &())?;
         if ok {
             Ok(())

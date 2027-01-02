@@ -44,8 +44,24 @@ fn parse(args: &[String]) -> Result<(Args, Vec<String>), String> {
 // The Debian package supplies the dialog. No shell, saved terminal grants,
 // request text in the prompt, or automatic approval when the UI is absent.
 fn approve(client: &mut Client<WsTransport>, prompt: &str) -> Result<(), String> {
-    let mut dialog = Command::new("/usr/lib/freefall/bin/python")
-        .args(["-IB", "-m", "freefall_desktop.window_consent"])
+    let mut command = Command::new("/usr/lib/freefall/bin/python");
+    command.args(["-IB", "-m", "freefall_desktop.window_consent"]);
+    run_dialog(client, prompt, &mut command, Duration::from_secs(60))
+}
+
+fn run_dialog<T: freefall_client_core::transport::Transport>(
+    client: &mut Client<T>,
+    prompt: &str,
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<(), String> {
+    // One write into a fresh Linux pipe fits even if the helper never
+    // reads stdin. Never truncate the recipient list to fit.
+    if prompt.len() > 4096 {
+        return Err("Private window disclosure is too long".into());
+    }
+    let start = Instant::now();
+    let mut dialog = command
         .env_remove(owner::TOKEN_ENV)
         .stdin(Stdio::piped())
         .spawn()
@@ -57,15 +73,14 @@ fn approve(client: &mut Client<WsTransport>, prompt: &str) -> Result<(), String>
             .unwrap()
             .write_all(prompt.as_bytes())
             .map_err(|e| e.to_string())?;
-        let now = Instant::now();
-        while now.elapsed() < Duration::from_secs(60) && client.poll_user()? == Decision::Ignore {
+        while start.elapsed() < timeout && client.poll_user()? == Decision::Ignore {
             if let Some(exit) = dialog.try_wait().map_err(|e| e.to_string())? {
-                if exit.success() {
+                if exit.success() && start.elapsed() < timeout {
                     return Ok(());
                 }
                 break;
             }
-            client.wait_for_consent(Duration::from_millis(50))?;
+            client.wait_for_consent(Duration::from_millis(50).min(timeout.saturating_sub(start.elapsed())))?;
         }
         Err("Private window session declined or stopped".into())
     })();
@@ -126,6 +141,24 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stalled_or_oversized_dialog_never_grants_access() {
+        let (socket, _peer) = freefall_client_core::transport::mem_pair();
+        let (backends, _) = freefall_client_core::fakes::backends(None);
+        let mut client = Client::new(ClientConfig::new(CLIENT_NAME), socket, backends);
+        let limit = Duration::from_millis(25);
+        let start = Instant::now();
+        let mut stalled = Command::new("/usr/bin/sleep");
+        stalled.arg("5");
+        assert!(run_dialog(&mut client, &"a".repeat(4096), &mut stalled, limit).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let mut absent = Command::new("/missing");
+        assert_eq!(
+            run_dialog(&mut client, &"x".repeat(4097), &mut absent, limit).unwrap_err(),
+            "Private window disclosure is too long"
+        );
+    }
+
     #[test]
     fn only_explicit_private_background_sequences() {
         let parse_line = |s: &str| parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
