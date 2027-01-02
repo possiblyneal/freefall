@@ -134,14 +134,17 @@ class LiveStartError(ValueError):
 
 
 class DriveRefused(ValueError):
-    """Drive without consent the brain honors: the client did not ask for it,
-    or it is not the app that started the brain and `drive_allowed` is off."""
+    """Drive refused, carrying the close reason that names which of the two
+    checks in `drive_consent` refused it: the client did not ask for Drive, or
+    the operator has Drive off on this brain."""
 
 
-# The 1008 close when session.create asks for Drive this brain refuses. The app
+# The 1008 close when session.create asks for Drive this brain refuses, one
+# message per check so the client names the real cause (public #3702). The app
 # names the setting instead of showing the brain as not reachable (public
 # #2862). A WebSocket close reason fits in 123 bytes.
-DRIVE_REFUSED = "drive refused: Drive needs the app that started this brain, or drive_allowed = true in its config"
+DRIVE_OPERATOR_DISABLED = "drive refused: Drive is disabled by the operator here; set drive_allowed = true, or use the app that started this brain"
+DRIVE_CONSENT_MISSING = "drive refused: Drive consent is missing; this client never asked for Drive (drive_consent = true in session.create)"
 
 
 # Live vendor -> (company, Keychain account) for "Live needs a ... key".
@@ -531,6 +534,7 @@ class Session:
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
+        self.drive_asked = False  # did this client ask at all: which check refused
         self._publish_lock = asyncio.Lock()
         self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
         self._last_note_id = 0
@@ -782,7 +786,7 @@ class Session:
         if mode not in MODES or mode not in self.modes:
             raise ValueError("mode unavailable on this client")
         if mode == "drive" and not self.consent:
-            raise DriveRefused("drive requires explicit app consent")
+            raise DriveRefused(DRIVE_CONSENT_MISSING if not self.drive_asked else DRIVE_OPERATOR_DISABLED)
 
     def scripted_ok(self, mode, provider=None):
         """May a scripted model (fake:) send input in `mode`? Dry-run and
@@ -2930,7 +2934,12 @@ class Session:
     def drive_consent(self, asked) -> bool:
         """A client's drive_consent is a request (public #958): the app that
         started the brain sets it, any other client gets Drive only when the
-        brain's own config allows it, and every client can withhold it."""
+        brain's own config allows it, and every client can withhold it.
+
+        The two checks below are the two refusals, in order: no ask at all is
+        the client's, an ask this brain does not honor is the operator's
+        (public #3702), so `drive_asked` records which one applied."""
+        self.drive_asked = asked is True
         if asked is not True:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True

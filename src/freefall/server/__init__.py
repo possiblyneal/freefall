@@ -186,8 +186,8 @@ class Hub:
                 s.owner = proof is not None
                 s.owner_proof = proof
                 await s.create(first["data"])
-            except session_mod.DriveRefused:
-                await ws.close(1008, session_mod.DRIVE_REFUSED)
+            except session_mod.DriveRefused as exc:
+                await ws.close(1008, str(exc))
                 return
             except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
                 await ws.close(1008, "invalid session.create or missing consent")
