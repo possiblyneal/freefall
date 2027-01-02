@@ -373,7 +373,7 @@ client says another Freefall is running and to close it first, and exits 3.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
-Linux: `x11rb` 0.13.2, `zbus` 5.19.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
+Linux: `x11rb` 0.13.2, `zbus` 5.19.3 (pure Rust), `jpeg-encoder` 0.6.1 (pure
 Rust, all OSes), `rustix` 1.1.6 for the monotonic clock, and optional
 `pipewire` 0.10.1 for typed buffer headers (needs libpipewire-0.3 and clang).
 Freefall uses two dependencies of `zbus` directly to time out D-Bus startup,
