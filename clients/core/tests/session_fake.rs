@@ -3340,3 +3340,51 @@ fn only_full_screen_drive_checks_the_frame_layout() {
         assert!(h.frames_checked.borrow().is_empty(), "{mode:?}");
     }
 }
+
+#[test]
+fn private_requests_share_the_session_but_refresh_before_each_task() {
+    let (mut c, mut brain, _) = session(Mode::Background, true);
+    for id in [1, 1, 2, 3] {
+        brain.say(
+            "task.updated",
+            json!({"task_id":id, "title":"t", "origin":"user", "state":"done"}),
+        );
+    }
+    let tasks = ["first".into(), "second".into(), "third".into()];
+    freefall_client_core::runner::private_requests(&mut c, &tasks, T, |_| {}).unwrap();
+    let mut sent = Vec::new();
+    while let Some((event, data)) = brain.within(Duration::from_millis(10)) {
+        match event.as_str() {
+            "media" => sent.push(format!("frame {}", data["seq"])),
+            "input.text.append" => sent.push(data["text"].as_str().unwrap().to_owned()),
+            "session.create" => panic!("reconnected"),
+            _ => (),
+        }
+    }
+    assert_eq!(sent, ["frame 1", "first", "frame 2", "second", "frame 3", "third"]);
+}
+
+#[test]
+fn private_requests_never_continue_after_refusal_stop_or_missing_target() {
+    use freefall_client_core::runner::private_requests;
+    let tasks = ["first".into(), "second".into()];
+    for state in ["stopped", "failed"] {
+        let (mut c, mut brain, _) = session(Mode::Background, true);
+        brain.say(
+            "task.updated",
+            json!({"task_id":1, "title":"t", "origin":"user", "state":state}),
+        );
+        assert!(private_requests(&mut c, &tasks, T, |_| {}).is_err());
+        let mut count = 0;
+        while let Some((event, _)) = brain.within(Duration::from_millis(10)) {
+            count += usize::from(event == "input.text.append");
+        }
+        assert_eq!(count, 1);
+    }
+    let (mut c, mut brain, _) = session(Mode::Background, false);
+    assert!(private_requests(&mut c, &tasks, T, |_| {}).is_err());
+    assert!(brain.idle());
+    let (mut c, mut brain, _) = session(Mode::Background, true);
+    assert!(private_requests(&mut c, &tasks, Duration::ZERO, |_| {}).is_err());
+    assert!(brain.idle());
+}

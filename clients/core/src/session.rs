@@ -327,6 +327,7 @@ pub struct Client<T: Transport> {
     interactive: bool,
     guide_layer: Option<bool>,
     guide_escape: bool,
+    window_deadline: Option<Instant>,
     takeover_pending: bool,
     requires_decision: std::collections::HashSet<String>,
     dispatched: std::collections::HashSet<String>,
@@ -435,6 +436,7 @@ impl<T: Transport> Client<T> {
             interactive: false,
             guide_layer: None,
             guide_escape: false,
+            window_deadline: None,
             takeover_pending: false,
             requires_decision: Default::default(),
             dispatched: Default::default(),
@@ -531,6 +533,7 @@ impl<T: Transport> Client<T> {
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
+        self.check_window_deadline()?;
         self.t.send_text(text)
     }
 
@@ -736,6 +739,38 @@ impl<T: Transport> Client<T> {
         self.cancel_confirmation()
     }
 
+    pub(crate) fn start_private_sequence(&mut self, budget: Duration) -> Result<(), String> {
+        if self.window_deadline.is_some() {
+            return Err("Private window approval already used".into());
+        }
+        self.window_deadline = Some(deadline_after(budget));
+        Ok(())
+    }
+
+    // A slow capture or command batch can overrun the outer polling loop.
+    fn check_window_deadline(&self) -> Result<(), String> {
+        if self.window_deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err("Private window session expired".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture_private_request(&mut self) -> Result<(), String> {
+        self.check_window_deadline()?;
+        if !self.queue.is_empty() || !self.finished.is_empty() || self.pending.is_some() {
+            return Err("Private window session still has pending commands".into());
+        }
+        if self.poll_user()? != Decision::Ignore || self.stopped || self.capture_revoked() {
+            return Err("Private window session stopped".into());
+        }
+        self.discard_frame_context();
+        self.b.capture.request_fresh_frame();
+        if !self.capture_once()? || self.poll_user()? != Decision::Ignore || self.stopped {
+            return Err("Private window session needs a fresh verified frame".into());
+        }
+        Ok(())
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -897,6 +932,7 @@ impl<T: Transport> Client<T> {
             Some(rect) => media::encode_delta(ts, seq, rect, &frame.jpeg),
             None => media::encode(MediaKind::ScreenFrame, ts, seq, &frame.jpeg),
         };
+        self.check_window_deadline()?;
         self.t.send_binary(bytes)?;
         let private = plan.keep.is_some();
         let meta = FrameMeta {
@@ -1417,6 +1453,7 @@ impl<T: Transport> Client<T> {
                     break;
                 }
             }
+            self.check_window_deadline()?;
             let result = self.execute(&c);
             if !result.ok && self.interactive && self.cfg.mode == Mode::Drive {
                 // secure_field posts nothing and asks the brain to retry
@@ -2335,6 +2372,22 @@ mod tests {
         let mut cfg = ClientConfig::new("freefall-test/0.1");
         cfg.owner_token = token.map(str::to_string);
         (Client::new(cfg, transport, backends), brain)
+    }
+
+    #[test]
+    fn expired_private_session_blocks_queued_actions_frames_and_text() {
+        let (mut c, mut brain) = client(None);
+        created(&mut brain);
+        c.start(Duration::from_secs(1)).unwrap();
+        c.queue
+            .push_back(serde_json::from_value(json!({"cmd_id":"c1","line":"wait 0"})).unwrap());
+        assert!(c.capture_private_request().is_err());
+        c.start_private_sequence(Duration::ZERO).unwrap();
+        assert!(c.start_private_sequence(Duration::from_secs(1)).is_err());
+        assert_eq!(c.run_queue().unwrap_err(), "Private window session expired");
+        assert_eq!(c.queue.len(), 1);
+        assert_eq!(c.capture_once().unwrap_err(), "Private window session expired");
+        assert!(c.send_text("next").is_err());
     }
 
     fn created(brain: &mut crate::transport::MemTransport) {

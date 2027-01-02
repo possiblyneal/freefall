@@ -1,0 +1,153 @@
+//! Explicit, finite Private Background requests on one KWin grant.
+use super::*;
+use freefall_client_core::{
+    Client, ClientConfig, disclosure, owner, privacy::CaptureScope, safety::Decision, transport::WsTransport,
+};
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub(super) const USAGE: &str = "--window-session (first) --mode background --private pid:N --text TASK [--then TASK ...] [--brain URL] [--seconds N] (KDE Wayland)";
+
+fn parse(args: &[String]) -> Result<(Args, Vec<String>), String> {
+    let mut common = Vec::new();
+    let mut requests = Vec::new();
+    for pair in args.chunks(2) {
+        let [flag, value] = pair else { return Err(USAGE.into()) };
+        match flag.as_str() {
+            "--then" if !requests.is_empty() && !value.trim().is_empty() => requests.push(value.clone()),
+            "--text" | "--mode" | "--private" | "--brain" | "--seconds" => {
+                if common.chunks(2).any(|old| old[0] == *flag) {
+                    return Err(USAGE.into());
+                }
+                if flag == "--text" {
+                    requests.push(value.clone());
+                }
+                common.extend_from_slice(pair);
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let a = runner::parse_args(&common)?;
+    let pid = a
+        .private
+        .as_deref()
+        .and_then(|s| s.strip_prefix("pid:"))
+        .and_then(|n| n.parse::<u32>().ok());
+    if a.mode != Mode::Background || !pid.is_some_and(|n| n > 0) || requests.is_empty() || a.seconds == 0 {
+        return Err(USAGE.into());
+    }
+    freefall_client_core::transport::validate_desktop_url(&a.brain)?;
+    Ok((a, requests))
+}
+
+// The Debian package supplies the dialog. No shell, saved terminal grants,
+// request text in the prompt, or automatic approval when the UI is absent.
+fn approve(client: &mut Client<WsTransport>, prompt: &str) -> Result<(), String> {
+    let mut dialog = Command::new("/usr/lib/freefall/bin/python")
+        .args(["-IB", "-m", "freefall_desktop.window_consent"])
+        .env_remove(owner::TOKEN_ENV)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| "Install the matching Freefall desktop package")?;
+    let result = (|| {
+        dialog
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(prompt.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        while now.elapsed() < Duration::from_secs(60) && client.poll_user()? == Decision::Ignore {
+            if let Some(exit) = dialog.try_wait().map_err(|e| e.to_string())? {
+                if exit.success() {
+                    return Ok(());
+                }
+                break;
+            }
+            client.wait_for_consent(Duration::from_millis(50))?;
+        }
+        Err("Private window session declined or stopped".into())
+    })();
+    let _ = dialog.kill();
+    let _ = dialog.wait();
+    result
+}
+
+pub(super) fn run(args: &[String]) -> Result<(), String> {
+    let (a, requests) = parse(args)?;
+    if display::detect(&|key| std::env::var(key).ok()) != display::DisplayServer::Wayland {
+        return Err("Window sessions require KDE Wayland".into());
+    }
+    let name = a.private.unwrap();
+    let mut cfg = ClientConfig::new(CLIENT_NAME);
+    cfg.mode = Mode::Background;
+    cfg.owner_token = owner::from_env(&a.brain);
+    if std::env::var_os(owner::TOKEN_ENV).is_some() && cfg.owner_token.is_none() {
+        return Err("Brain address or owner token mismatch".into());
+    }
+    let real = linux::build(cfg.mode, Some(&name), None, None, true)?;
+    let target = real.target.ok_or("No verified window")?;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: name.clone(),
+    };
+    let monitor = require_monitor(cfg.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
+    let socket = WsTransport::connect_desktop(&a.brain, Duration::from_secs(5), Duration::from_secs(2))?;
+    let mut c = Client::new(cfg, socket, real.backends);
+    c.set_user_monitor(user_monitor(monitor));
+    let created = c.start_desktop(true, || false)?;
+    let base: fn(&str) -> Option<String> = if a.brain.starts_with("wss://") {
+        |_| None
+    } else {
+        disclosure::env_base_url
+    };
+    let recipients = disclosure::recipients_for(&created, &base, &a.brain);
+    let stops = real.stops.sentence();
+    println!("{stops}");
+    let prompt = format!(
+        "Share the approved windows of {name}, accessible controls and task text with {}?\n\nAllow Background actions for {} request(s) for up to {} seconds. Actions needing separate confirmation will be refused.\n\nReported recipients: {}\n\n{stops}",
+        a.brain,
+        requests.len(),
+        a.seconds,
+        if recipients.is_empty() {
+            "local only".to_string()
+        } else {
+            recipients.join(", ")
+        }
+    );
+    approve(&mut c, &prompt)?;
+    runner::private_requests(&mut c, &requests, Duration::from_secs(a.seconds), |line| {
+        println!("{line}")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_explicit_private_background_sequences() {
+        let parse_line = |s: &str| parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        let valid = "--mode background --private pid:12 --text first --then next";
+        assert_eq!(parse_line(valid).unwrap().1, ["first", "next"]);
+        for bad in [
+            "--yes",
+            "--fake",
+            "--show-password-managers",
+            "--private pid:15",
+            "--then",
+            "--mode drive",
+            "--seconds 0",
+        ] {
+            assert!(parse_line(&format!("{valid} {bad}")).is_err(), "{bad}");
+        }
+        for bad in [
+            "--mode drive --private pid:1 --text x",
+            "--mode background --private editor --text x",
+            "--mode background --private pid:12 --then next",
+        ] {
+            assert!(parse_line(bad).is_err());
+        }
+    }
+}

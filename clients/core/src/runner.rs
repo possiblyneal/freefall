@@ -370,6 +370,7 @@ pub fn run_with_output(
         Duration::from_secs(a.seconds),
         || start.elapsed(),
         &mut *window_changed,
+        None,
     );
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
@@ -591,6 +592,50 @@ impl OwnTasks {
     }
 }
 
+/// One already approved Private grant. No reconnect, replay, or saved approval.
+/// Each request gets a fresh observation and shares the original deadline.
+pub fn private_requests<T: Transport>(
+    c: &mut Client<T>,
+    requests: &[String],
+    budget: Duration,
+    mut output: impl FnMut(String),
+) -> Result<(), String> {
+    if c.cfg.mode != Mode::Background || !matches!(c.cfg.scope, CaptureScope::Private { .. }) {
+        return Err("Private Background mode required".into());
+    }
+    let start = Instant::now();
+    c.start_private_sequence(budget)?;
+    let mut previous = Vec::new();
+    for text in requests {
+        if start.elapsed() >= budget {
+            return Err(TASK_TIMEOUT.into());
+        }
+        c.capture_private_request()?;
+        if start.elapsed() >= budget {
+            return Err(TASK_TIMEOUT.into());
+        }
+        c.send_text(text)?;
+        let mut own = OwnTasks::default();
+        let turn = Instant::now();
+        wait_for_task_watching(
+            c,
+            &mut own,
+            budget.saturating_sub(start.elapsed()),
+            || turn.elapsed(),
+            &mut || false,
+            Some(&previous),
+        )?;
+        if c.stopped() || c.capture_revoked() || c.capture_hold().is_some() {
+            return Err("Private window session stopped".into());
+        }
+        own.print_answers(&c.said, &mut output);
+        c.said.clear();
+        previous.extend(own.0.into_iter().map(|task| task.update.task_id));
+        c.release_input();
+    }
+    Ok(())
+}
+
 /// Answer the brain until the request's tasks end. `Ok` when it is done
 /// or the user pressed Esc twice (their own stop, reported as a line); an
 /// error when the brain stopped it or `budget` ran out. Another task's done
@@ -605,6 +650,7 @@ fn wait_for_task_watching<T: Transport>(
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     window_changed: &mut dyn FnMut() -> bool,
+    previous: Option<&[serde_json::Value]>,
 ) -> Result<(), String> {
     // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
     const REPAINT: Duration = Duration::from_millis(250);
@@ -635,8 +681,24 @@ fn wait_for_task_watching<T: Transport>(
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
+        if previous.is_some() && (c.capture_hold().is_some() || c.capture_revoked() || c.results.iter().any(|r| !r.ok))
+        {
+            return Err("Private window session interrupted".into());
+        }
         match event {
+            Some(BrainEvent::ConfirmRequest(_)) if previous.is_some() => {
+                return Err("This action needs separate approval in the desktop app".into());
+            }
+            Some(BrainEvent::Error(_)) if previous.is_some() => return Err("Private task failed".into()),
             Some(BrainEvent::TaskUpdated(t)) => {
+                if let Some(ids) = previous {
+                    if ids.contains(&t.task_id) {
+                        continue;
+                    }
+                    if t.state == "failed" {
+                        return Err("Private task failed".into());
+                    }
+                }
                 if let Some(result) = own.update(t, c.said.len()) {
                     return result;
                 }
@@ -692,7 +754,7 @@ fn wait_for_task<T: Transport>(
     budget: Duration,
     elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
-    wait_for_task_watching(c, &mut OwnTasks::default(), budget, elapsed, &mut || false)
+    wait_for_task_watching(c, &mut OwnTasks::default(), budget, elapsed, &mut || false, None)
 }
 
 #[cfg(test)]
@@ -1895,6 +1957,7 @@ mod tests {
                 budget,
                 || now.get(),
                 &mut window_changed,
+                None,
             )
         } else {
             wait_for_task(&mut c, budget, || now.get())
