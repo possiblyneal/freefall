@@ -148,7 +148,14 @@ class OpenAICompatibleProvider:
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        budget = output_budget(self.model, max_tokens)
+        # Hosted subclasses control their own reasoning policy and retry budget.
+        budget = max_tokens
+        if (
+            self.vendor not in {"openrouter", "deepseek", "vercel"}
+            and not self.think_off
+            and self.reasoning_effort != "none"
+        ):
+            budget = output_budget(self.model, max_tokens)
         p = build_payload(self.model, messages, images, budget)
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
