@@ -230,11 +230,40 @@ def test_a_hand_started_brain_names_drive_allowed_when_it_refuses_drive():
         hub = Hub(Config(provider="fake", decider="fake"))  # no owner token: started by hand
         answer = await _create(hub, mode="drive", modes=["dry-run", "background", "drive"], drive_consent=True)
         assert answer.code == 1008
-        assert answer.reason == session_mod.DRIVE_REFUSED
+        assert "Drive is disabled by the operator" in answer.reason
+        assert answer.reason == session_mod.DRIVE_OPERATOR_DISABLED
         assert "drive_allowed" in answer.reason and len(answer.reason.encode()) <= 123
+        # The client did ask, so nothing here may blame the client for it.
+        assert "consent is missing" not in answer.reason
         assert not hub.sessions
         opened = await _create(hub, mode="background", modes=["dry-run", "background", "drive"], drive_consent=True)
         assert opened["type"] == "session.created"
+
+    asyncio.run(run())
+
+
+def test_a_client_that_never_asks_is_told_consent_is_missing():
+    """The other half of the same refusal (public #3702): a client that sends
+    no drive_consent is refused because it never asked, and the close says so
+    instead of pointing at drive_allowed, a setting that is not the problem.
+    The two refusals stay distinguishable by their own words."""
+
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake"))
+        answer = await _create(hub, mode="drive", modes=["dry-run", "background", "drive"])
+        assert answer.code == 1008
+        assert "Drive consent is missing" in answer.reason
+        assert answer.reason == session_mod.DRIVE_CONSENT_MISSING
+        assert "consent is missing" in answer.reason and len(answer.reason.encode()) <= 123
+        assert "drive_allowed" not in answer.reason
+        assert not hub.sessions
+        # An explicit false is the same case: the client withheld consent, the
+        # operator was never consulted.
+        withheld = await _create(hub, mode="drive", modes=["dry-run", "background", "drive"], drive_consent=False)
+        assert withheld.code == 1008 and withheld.reason == session_mod.DRIVE_CONSENT_MISSING
+        # Same brain: once the client asks, the refusal moves to the operator.
+        asked = await _create(hub, mode="drive", modes=["dry-run", "background", "drive"], drive_consent=True)
+        assert asked.code == 1008 and asked.reason == session_mod.DRIVE_OPERATOR_DISABLED
 
     asyncio.run(run())
 
@@ -250,6 +279,6 @@ def test_other_bad_session_creates_keep_the_generic_close():
 
 def test_drive_refusal_is_still_a_value_error_for_mode_switches():
     s = Session(Config())
-    s.modes, s.consent = {"dry-run", "drive"}, False
-    with pytest.raises(ValueError, match="drive requires explicit app consent"):
+    s.modes, s.consent, s.drive_asked = {"dry-run", "drive"}, False, True
+    with pytest.raises(ValueError, match="Drive is disabled by the operator"):
         s.validate_mode("drive")

@@ -114,3 +114,72 @@ def test_multiline_terminal_event_completes_immediately_on_held_open_stream(monk
                 return [s async for s in provider.stream([Message("user", "hi")])]
 
     assert asyncio.run(run()) == ["click 10 20\n"]
+
+
+def test_openai_compatible_planner_tools_tolerates_null_tool_calls(monkeypatch):
+    from freefall.providers.planner_tools import TOOLS
+
+    body = (
+        'data: {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": null}}]}\n\n'
+        'data: {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", '
+        '"function": {"name": "finish", "arguments": "{\\"answer\\": \\"ok\\"}"}}]}}]}\n\n'
+        'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    async def stream():
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url="": client)
+            provider = OpenAICompatibleProvider("test", None, "https://example.invalid")
+            return [s async for s in provider.stream([Message("user", "hello")], tools=TOOLS)]
+
+    out = asyncio.run(stream())
+    assert len(out) == 1
+    assert "ok" in out[0]
+
+
+@pytest.mark.parametrize(
+    "delta_json",
+    [
+        '{"type": "input_json_delta", "partial_json": null}',
+        '{"type": "input_json_delta"}',
+        '{"type": "input_json_delta", "partial_json": 123}',
+    ],
+)
+def test_anthropic_planner_tools_rejects_invalid_partial_json(monkeypatch, delta_json):
+    from freefall.providers.planner_tools import TOOLS
+
+    body = (
+        'data: {"type": "content_block_start", "index": 0, '
+        '"content_block": {"type": "tool_use", "id": "t1", "name": "finish", "input": {}}}\n\n'
+        f'data: {{"type": "content_block_delta", "index": 0, "delta": {delta_json}}}\n\n'
+        'data: {"type": "message_stop"}\n\n'
+    )
+
+    async def stream():
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url="": client)
+            provider = AnthropicProvider("claude-haiku-5-5", "fake-key", "https://example.invalid")
+            return [s async for s in provider.stream([Message("user", "hello")], tools=TOOLS)]
+
+    with pytest.raises(ProviderError, match="invalid content block delta"):
+        asyncio.run(stream())
+
+
+def test_native_planner_reports_reasoning_only_without_leaking_text(monkeypatch):
+    from freefall.providers.planner_tools import TOOLS
+
+    body = 'data: {"choices":[{"delta":{"reasoning":"secret"},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n'
+
+    async def stream():
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url="": client)
+            provider = OpenAICompatibleProvider("test", None, "https://example.invalid")
+            return [s async for s in provider.stream([Message("user", "hello")], tools=TOOLS)]
+
+    with pytest.raises(ProviderError, match="reasoning-only reply, 6 characters") as error:
+        asyncio.run(stream())
+    assert "secret" not in str(error.value)

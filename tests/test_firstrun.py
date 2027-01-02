@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from io import BytesIO
 from unittest.mock import AsyncMock
@@ -453,6 +454,20 @@ def test_scripted_sink_refuses_each_line_outside_dry_run():
     res = asyncio.run(WireSink(s, scripted=True).execute(parse_line("click 640 360"), None))
     assert res.error == "dry_run_only"
     s.tasks.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX Unix socket path limit")
+def test_serve_explains_an_overlong_control_socket_path(monkeypatch, capsys):
+    import freefall.server as server
+
+    async def too_long(*args, **kwargs):
+        raise OSError("AF_UNIX path too long")
+
+    monkeypatch.setattr(server, "serve", too_long)
+    assert main(["serve", "--provider", "fake:demo", "--decider", "local"]) == 2
+    out, err = capsys.readouterr()
+    assert "listening" not in out
+    assert err.strip() == "error: the control socket path is too long for this system."
 
 
 def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):

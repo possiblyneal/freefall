@@ -585,6 +585,7 @@ pub struct PortalCapture {
     /// Frame snapshot captured by [`Capture::refresh`] so `display_bounds`,
     /// `windows`, and `grab` all observe the same frame dimensions in one cycle.
     pending: Option<Result<(RawFrame, i64), String>>,
+    encoder: crate::delta::Encoder,
 }
 
 impl PortalCapture {
@@ -615,6 +616,7 @@ impl PortalCapture {
             target,
             last_size: [first.width, first.height],
             pending: None,
+            encoder: Default::default(),
         })
     }
 
@@ -911,9 +913,25 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        self.grab_checked(plan, 0)
+        let (canvas, owner, captured) = self.grab_checked(plan, 0)?;
+        crate::delta::whole(canvas, owner, Some(captured))
+    }
+
+    fn supports_delta(&self) -> bool {
+        true
+    }
+
+    fn reset_delta(&mut self) {
+        self.encoder.reset();
+    }
+
+    fn grab_changed(&mut self, _display: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
+        let (canvas, owner, captured) = self.grab_checked(plan, 0)?;
+        self.encoder.changed(canvas, owner, Some(captured))
     }
 }
+
+type VerifiedFrame = (Canvas, Option<TargetBinding>, Instant);
 
 impl PortalCapture {
     fn replacement(
@@ -922,7 +940,7 @@ impl PortalCapture {
         size: [u32; 2],
         retries: u8,
         expected: Option<&Evidence>,
-    ) -> Option<Result<Frame, String>> {
+    ) -> Option<Result<VerifiedFrame, String>> {
         self.frames.discard_cached();
         self.refresh();
         if let Some(expected) = expected
@@ -939,7 +957,7 @@ impl PortalCapture {
         None
     }
 
-    fn grab_checked(&mut self, plan: &CapturePlan, retries: u8) -> Result<Frame, String> {
+    fn grab_checked(&mut self, plan: &CapturePlan, retries: u8) -> Result<VerifiedFrame, String> {
         let before = self.before.take().ok_or(UNKNOWN)?;
         self.hold = None;
         let (f, presented) = match self.pending.take() {
@@ -1036,13 +1054,7 @@ impl PortalCapture {
         self.guard.frame.replace(Some(after));
         self.hold = None;
         let canvas = canvas.fit_width(pixels::frame_width());
-        Ok(Frame {
-            captured: Some(captured),
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
-            width: canvas.width,
-            height: canvas.height,
-            owner,
-        })
+        Ok((canvas, owner, captured))
     }
 }
 

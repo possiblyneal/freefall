@@ -3,6 +3,7 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import re
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -11,7 +12,7 @@ from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, prompt_cache_key
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, empty_plan_error, prompt_cache_key
 from .gemini import gemini_frame_image
 
 OLLAMA_PORT = 11434
@@ -20,6 +21,26 @@ OLLAMA_PORT = 11434
 # reads `think`. Ollama ignores fields it does not know, so both are sent and
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
+
+# Reserve space for reasoning before the first visible planner command.
+THINKING_HEADROOM = 2048
+MAX_OUTPUT_CAP = 32768
+_THINKING_MODEL = re.compile(
+    r"(?:^|[/_:\-])(?:qwen-?[34]|glm-(?:[4-9]|[1-9][0-9]+)|deepseek-(?:r1|reasoner)|reasoning|thinking|opus)"
+    r"(?=$|[./_:\-])",
+    re.IGNORECASE,
+)
+
+
+def output_budget(model: str, max_tokens: int) -> int:
+    """Effective max_tokens for a turn of `max_tokens` visible tokens.
+
+    For thinking models, add headroom so reasoning tokens don't crowd out
+    the visible reply. Non-thinking models get exactly what was requested.
+    """
+    if _THINKING_MODEL.search(model):
+        return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
+    return max_tokens
 
 
 def _requires_unit_temperature(model: str) -> bool:
@@ -127,7 +148,15 @@ class OpenAICompatibleProvider:
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        p = build_payload(self.model, messages, images, max_tokens)
+        # Hosted subclasses control their own reasoning policy and retry budget.
+        budget = max_tokens
+        if (
+            self.vendor not in {"openrouter", "deepseek", "vercel"}
+            and not self.think_off
+            and self.reasoning_effort != "none"
+        ):
+            budget = output_budget(self.model, max_tokens)
+        p = build_payload(self.model, messages, images, budget)
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
@@ -147,6 +176,7 @@ class OpenAICompatibleProvider:
         self.timing = StreamTiming()
         payload = self.payload(messages, images, max_tokens)
         name = arguments = ""
+        saw_output = False
         call_id = None
         finished = False
         planner = has_planner_tools(tools)
@@ -165,16 +195,38 @@ class OpenAICompatibleProvider:
             if "error" in ev:
                 raise ProviderError(f"{self.vendor} error: {stream_error_text(ev['error'])}")
             for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
+                delta = choice.get("delta")
+                if delta is None:
+                    delta = {}
+                if not isinstance(delta, dict):
+                    raise ProviderError("Invalid chat completion delta")
+                text = delta.get("content")
+                # Track reasoning deltas (reasoning_content from DeepSeek/Ollama,
+                # reasoning from OpenRouter/Vercel) to diagnose empty content replies.
+                reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+                if isinstance(reasoning_delta, str):
+                    self.timing.reasoning_chars += len(reasoning_delta)
                 if planner:
-                    for part in (choice.get("delta") or {}).get("tool_calls", []):
+                    calls = delta.get("tool_calls")
+                    if calls is not None and not isinstance(calls, list):
+                        raise ProviderError("Invalid planner tool calls")
+                    saw_output |= bool(text or calls)
+                    for part in calls or ():
+                        if not isinstance(part, dict):
+                            raise ProviderError("Invalid planner tool call")
                         if finished or choice.get("index", 0) != 0 or part.get("index", 0) != 0:
                             raise ProviderError("Unexpected additional planner call")
                         if part.get("id"):
                             if call_id is not None and part["id"] != call_id:
                                 raise ProviderError("Unexpected additional planner call")
                             call_id = part["id"]
-                        fn = part.get("function") or {}
+                        fn = part.get("function")
+                        if fn is None:
+                            fn = {}
+                        if not isinstance(fn, dict) or any(
+                            fn.get(k) is not None and not isinstance(fn[k], str) for k in ("name", "arguments")
+                        ):
+                            raise ProviderError("Invalid planner function delta")
                         name += fn.get("name") or ""
                         arguments += fn.get("arguments") or ""
                         self.timing.mark_token()
@@ -198,11 +250,19 @@ class OpenAICompatibleProvider:
                 created = usage.get("cache_creation_input_tokens")
                 if isinstance(created, int) and not isinstance(created, bool) and created >= 0:
                     self.timing.cache_creation_tokens = created
+                # Capture reasoning tokens from completion_tokens_details (OpenAI-compatible)
+                comp_details = usage.get("completion_tokens_details")
+                if isinstance(comp_details, dict):
+                    rt = comp_details.get("reasoning_tokens")
+                    if isinstance(rt, int) and not isinstance(rt, bool) and rt >= 0:
+                        self.timing.reasoning_tokens = rt
                 cost = usage.get("cost")
                 if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
                     self.timing.cost_usd = float(cost)
         self.timing.mark_done()
         if planner:
+            if not saw_output and (self.timing.reasoning_chars or self.timing.reasoning_tokens):
+                raise empty_plan_error(self.timing)
             yield commands([(name, arguments)], finished and not self.timing.truncated)
 
 

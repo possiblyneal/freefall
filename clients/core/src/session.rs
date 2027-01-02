@@ -298,12 +298,28 @@ enum BackgroundField {
 // synchronous post even when the main session loop cannot pump yet.
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// Synchronous OS backends already recheck input_interrupted immediately
+// before a write. Include this command's deadline in those checks, even
+// after a slow accessibility or launcher lookup.
+thread_local! {
+    static ACTION_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+struct ActionScope(Option<Instant>);
+
+impl Drop for ActionScope {
+    fn drop(&mut self) {
+        ACTION_DEADLINE.set(self.0);
+    }
+}
+
 pub fn interrupt_input() {
     INTERRUPTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 pub fn input_interrupted() -> bool {
     INTERRUPTED.load(std::sync::atomic::Ordering::Acquire)
+        || ACTION_DEADLINE.get().is_some_and(|end| Instant::now() >= end)
 }
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
@@ -327,6 +343,7 @@ pub struct Client<T: Transport> {
     interactive: bool,
     guide_layer: Option<bool>,
     guide_escape: bool,
+    window_deadline: Option<Instant>,
     takeover_pending: bool,
     requires_decision: std::collections::HashSet<String>,
     dispatched: std::collections::HashSet<String>,
@@ -408,6 +425,9 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// The brain accepts region-delta frames (`session.created.screen_delta`)
+    /// and this backend can send them.
+    screen_delta: bool,
 }
 
 const PANEL_VISIBLE: &str = "Waiting for the command panel to close";
@@ -432,6 +452,7 @@ impl<T: Transport> Client<T> {
             interactive: false,
             guide_layer: None,
             guide_escape: false,
+            window_deadline: None,
             takeover_pending: false,
             requires_decision: Default::default(),
             dispatched: Default::default(),
@@ -484,6 +505,7 @@ impl<T: Transport> Client<T> {
             reported_desktop: None,
             unread: VecDeque::new(),
             frames_held: None,
+            screen_delta: false,
         }
     }
 
@@ -527,6 +549,7 @@ impl<T: Transport> Client<T> {
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
+        self.check_window_deadline()?;
         self.t.send_text(text)
     }
 
@@ -559,6 +582,9 @@ impl<T: Transport> Client<T> {
         }
         if target_app.is_none() && self.b.capture.supports_context() {
             capabilities.push("ax.hit".into());
+        }
+        if self.b.capture.supports_delta() {
+            capabilities.push(SCREEN_DELTA.to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -729,6 +755,38 @@ impl<T: Transport> Client<T> {
         self.cancel_confirmation()
     }
 
+    pub(crate) fn start_private_sequence(&mut self, budget: Duration) -> Result<(), String> {
+        if self.window_deadline.is_some() {
+            return Err("Private window approval already used".into());
+        }
+        self.window_deadline = Some(deadline_after(budget));
+        Ok(())
+    }
+
+    // A slow capture or command batch can overrun the outer polling loop.
+    fn check_window_deadline(&self) -> Result<(), String> {
+        if self.window_deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err("Private window session expired".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture_private_request(&mut self) -> Result<(), String> {
+        self.check_window_deadline()?;
+        if !self.queue.is_empty() || !self.finished.is_empty() || self.pending.is_some() {
+            return Err("Private window session still has pending commands".into());
+        }
+        if self.poll_user()? != Decision::Ignore || self.stopped || self.capture_revoked() {
+            return Err("Private window session stopped".into());
+        }
+        self.discard_frame_context();
+        self.b.capture.request_fresh_frame();
+        if !self.capture_once()? || self.poll_user()? != Decision::Ignore || self.stopped {
+            return Err("Private window session needs a fresh verified frame".into());
+        }
+        Ok(())
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -822,11 +880,25 @@ impl<T: Transport> Client<T> {
         }
         // Buffered pixels may predate the last action, even across multiple grabs.
         let grab_started = Instant::now();
-        let grab = self.b.capture.grab(display, &plan);
+        let grab = if self.screen_delta {
+            // No delta may refer to a frame from before a hold or a change of scope.
+            if self.frames.back().is_none_or(|(_, m)| m.region != plan.region)
+                || self.last_keep != plan.keep
+                || self.pending.is_some()
+            {
+                self.b.capture.reset_delta();
+            }
+            self.b.capture.grab_changed(display, &plan)
+        } else {
+            self.b.capture.grab(display, &plan).map(Some)
+        };
         if self.hold_for_privacy()? {
             return Ok(false);
         }
-        let frame = grab.inspect_err(|_| self.capture_failed = true)?;
+        let Some(frame) = grab.inspect_err(|_| self.capture_failed = true)? else {
+            self.report_desktop()?;
+            return Ok(false);
+        };
         let captured = frame
             .captured
             .unwrap_or(grab_started)
@@ -871,8 +943,13 @@ impl<T: Transport> Client<T> {
         }
         self.report_desktop()?;
         let size = [frame.width, frame.height];
-        self.t
-            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+        let ts = self.now();
+        let bytes = match frame.delta {
+            Some(rect) => media::encode_delta(ts, seq, rect, &frame.jpeg),
+            None => media::encode(MediaKind::ScreenFrame, ts, seq, &frame.jpeg),
+        };
+        self.check_window_deadline()?;
+        self.t.send_binary(bytes)?;
         let private = plan.keep.is_some();
         let meta = FrameMeta {
             seq,
@@ -880,7 +957,7 @@ impl<T: Transport> Client<T> {
             height: frame.height,
             display,
             scale: frame.width as f64 / plan.region[2],
-            changed_rect: None,
+            changed_rect: frame.changed_rect,
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
@@ -1168,7 +1245,10 @@ impl<T: Transport> Client<T> {
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
-            BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
+            BrainEvent::SessionCreated(c) => {
+                self.session = Some(c.session.clone());
+                self.screen_delta = c.screen_delta.unwrap_or(false) && self.b.capture.supports_delta();
+            }
             BrainEvent::Label(l) => {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
@@ -1389,6 +1469,7 @@ impl<T: Transport> Client<T> {
                     break;
                 }
             }
+            self.check_window_deadline()?;
             let result = self.execute(&c);
             if !result.ok && self.interactive && self.cfg.mode == Mode::Drive {
                 // secure_field posts nothing and asks the brain to retry
@@ -1442,7 +1523,10 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
-        let outcome = self.run(c);
+        let outcome = {
+            let _scope = ActionScope(ACTION_DEADLINE.replace(self.window_deadline));
+            self.run(c)
+        };
         if c.cmd_id.starts_with("insert_") {
             self.pending_insert = None;
         }
@@ -1575,6 +1659,7 @@ impl<T: Transport> Client<T> {
                 {
                     return Err("stale_target".into());
                 }
+                self.check_window_deadline()?;
                 self.b.ax.edit_field(target, &row, FieldEdit::Answer(&answer))?;
                 self.record_action();
                 return Ok(json!({"via":"ax-insert","verified":true}));
@@ -1910,6 +1995,7 @@ impl<T: Transport> Client<T> {
         if editing && (el.value != current.value || el.dialog != current.dialog) {
             return Err("stale_target".into());
         }
+        self.check_window_deadline()?;
         Ok((target, current.clone()))
     }
 
@@ -2002,6 +2088,7 @@ impl<T: Transport> Client<T> {
             self.record_action();
             return Ok(json!({ "via": via, "element": read_back }));
         }
+        self.check_window_deadline()?;
         let via = self.b.ax.act(target, current, &action)?;
         if self.cfg.platform.as_deref() == Some("linux") && action == AxAction::Press && current.role == "button" {
             self.button_presses
@@ -2307,6 +2394,22 @@ mod tests {
         let mut cfg = ClientConfig::new("freefall-test/0.1");
         cfg.owner_token = token.map(str::to_string);
         (Client::new(cfg, transport, backends), brain)
+    }
+
+    #[test]
+    fn expired_private_session_blocks_queued_actions_frames_and_text() {
+        let (mut c, mut brain) = client(None);
+        created(&mut brain);
+        c.start(Duration::from_secs(1)).unwrap();
+        c.queue
+            .push_back(serde_json::from_value(json!({"cmd_id":"c1","line":"wait 0"})).unwrap());
+        assert!(c.capture_private_request().is_err());
+        c.start_private_sequence(Duration::ZERO).unwrap();
+        assert!(c.start_private_sequence(Duration::from_secs(1)).is_err());
+        assert_eq!(c.run_queue().unwrap_err(), "Private window session expired");
+        assert_eq!(c.queue.len(), 1);
+        assert_eq!(c.capture_once().unwrap_err(), "Private window session expired");
+        assert!(c.send_text("next").is_err());
     }
 
     fn created(brain: &mut crate::transport::MemTransport) {

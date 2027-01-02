@@ -115,6 +115,8 @@ impl Capture for Controls {
             width,
             height,
             owner: Some(self.window.owner),
+            delta: None,
+            changed_rect: None,
         })
     }
 }

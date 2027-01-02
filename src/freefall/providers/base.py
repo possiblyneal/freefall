@@ -40,6 +40,7 @@ __all__ = [
     "Provider",
     "StreamTiming",
     "ProviderError",
+    "empty_plan_error",
     "Delta",
     "prompt_cache_key",
 ]
@@ -204,6 +205,13 @@ class StreamTiming:
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False
+    # Reasoning content character count (for openai-compatible providers
+    # that stream reasoning_content/reasoning deltas). Used to diagnose
+    # "planner returned no text" when the model spent its budget on reasoning.
+    reasoning_chars: int = 0
+    # Reasoning tokens from usage.completion_tokens_details.reasoning_tokens
+    # when available (OpenAI-compatible servers that report it).
+    reasoning_tokens: int | None = None
 
     def mark_headers(self) -> None:
         if self.headers_at is None:
@@ -215,6 +223,16 @@ class StreamTiming:
 
     def mark_done(self) -> None:
         self.done_at = time.monotonic()
+
+
+def empty_plan_error(timing: StreamTiming | None) -> ProviderError:
+    """Describe an empty reply using counts alone. Never expose reasoning text."""
+    tokens = getattr(timing, "reasoning_tokens", None)
+    chars = getattr(timing, "reasoning_chars", 0)
+    if tokens or chars:
+        amount = f"{tokens} tokens" if tokens else f"{chars} characters"
+        return ProviderError(f"the planner returned no text (reasoning-only reply, {amount})")
+    return ProviderError("the planner returned no text")
 
 
 @runtime_checkable

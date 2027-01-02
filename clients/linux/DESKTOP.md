@@ -339,3 +339,27 @@ The search and resizable detail pane adapt the filtering and sizing tests
 from [PR 716](https://github.com/walidboulanouar/freefall/pull/716)
 and [PR 2583](https://github.com/walidboulanouar/freefall/pull/2583).
 Draft preservation follows [PR 815](https://github.com/walidboulanouar/freefall/pull/815).
+
+## Screen updates
+
+When the brain accepts `screen.delta`, Linux compares verified, masked frames
+and sends the changed rectangle. The brain rebuilds the full image before
+passing it to the planner. This reduces traffic on the client-to-brain link.
+A provider on another computer still receives the planner's normal images.
+Older brains continue to receive full frames. Resizing or recovering from
+a privacy hold requires a fresh full frame.
+
+## One grant for a sequence of Private Background tasks
+
+The Debian client accepts `--window-session` as its first argument.
+For example, a launcher can start `freefall-linux --window-session --mode background --private pid:12345 --seconds 120 --text "Read the selection" --then "Summarize it"` with the intended app's PID. Repeat `--then` for more tasks.
+The session connects to the existing local brain by default. Use `--brain`
+for another supported endpoint.
+
+KWin approves the selected app's windows for this process. A Qt dialog
+shows the recipients, request count, time limit and stop method. Saved grants
+and `--yes` cannot authorize this session. The client verifies the windows
+and sends a fresh masked observation before each request. The time limit
+covers the whole sequence. A stop, failed action, lost window, disconnect
+or action needing separate confirmation ends the sequence. No pending
+task is replayed. Use the desktop app for interactive confirmations.

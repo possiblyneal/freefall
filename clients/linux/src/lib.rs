@@ -35,6 +35,7 @@ mod test_bus;
 
 pub mod atspi;
 pub mod ax;
+pub mod delta;
 pub mod display;
 pub mod frames;
 pub mod input;
@@ -63,6 +64,8 @@ mod guard;
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pw;
+#[cfg(target_os = "linux")]
+mod window_session;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
@@ -247,6 +250,10 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("--window-session") {
+        return runner::exit_code(window_session::run(&args[1..]));
+    }
+    #[cfg(target_os = "linux")]
     if args.first().map(String::as_str) == Some("desktop") {
         return desktop::main(&args[1..]);
     }
@@ -267,6 +274,8 @@ pub fn main() -> i32 {
         Ok(a) => a,
         Err(e) if e == runner::USAGE => {
             println!("{e}\n{MAX_WIDTH_USAGE}\n{STOP_USAGE}");
+            #[cfg(target_os = "linux")]
+            println!("{}", window_session::USAGE);
             return 0;
         }
         Err(e) => {

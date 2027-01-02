@@ -300,6 +300,7 @@ mod tests {
             // What a brain with a local planner and safety check reports;
             // hosted companies are named whatever it says.
             screen_local: Some(true),
+            screen_delta: None,
             owner_proof: None,
         }
     }

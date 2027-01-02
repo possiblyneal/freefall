@@ -25,20 +25,41 @@ class FrameRing:
         # Counts frames marked changed. Unlike last_changed_t it never ties
         # with a clock reading taken just before (coarse clocks on Windows).
         self.changes = 0
+        self._pending_change: Frame | None = None
         # True once any frame in this ring received `media.frame.meta`, meaning
         # the client sends split JPEG + meta messages rather than JPEG-only.
         self._saw_meta = False
 
-    def push(self, frame: Frame, *, seq: int | None = None) -> Frame:
+    def _count_change(self, frame: Frame) -> None:
+        self.last_changed_t = frame.t
+        self.changes += 1
+
+    def resolve_change(self, frame: Frame, heartbeat: bool = False) -> None:
+        """Finalize a split frame once. Late metadata cannot undo a change."""
         with self._lock:
+            if self._pending_change is not frame:
+                return
+            self._pending_change = None
+            frame.changed = not heartbeat
+            if frame.changed:
+                self._count_change(frame)
+            waiters = self._take_waiters()
+        self._wake(waiters)
+
+    def push(self, frame: Frame, *, seq: int | None = None, defer_change: bool = False) -> Frame:
+        with self._lock:
+            if self._pending_change is not None:
+                self._count_change(self._pending_change)
+                self._pending_change = None
             self._seq = self._seq + 1 if seq is None else seq
             frame.seq = self._seq
             self._frames.append(frame)
             if frame.meta.get("meta_received"):
                 self._saw_meta = True
-            if frame.changed:
-                self.last_changed_t = frame.t
-                self.changes += 1
+            if defer_change and frame.changed:
+                self._pending_change = frame
+            elif frame.changed:
+                self._count_change(frame)
             waiters = self._take_waiters()
         self._wake(waiters)
         return frame

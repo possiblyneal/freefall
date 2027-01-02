@@ -23,7 +23,7 @@ from ..brain.prompt import BACKGROUND_HINT, LINUX_BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import read_back_flags, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
-from ..capture.ring import FrameRing
+from ..capture.ring import META_GRACE_S, FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
@@ -110,6 +110,9 @@ def __getattr__(name):
 
 
 HEADER = struct.Struct(">BdI")
+# A screen delta (media kind 4): the changed region [x, y, w, h] as four
+# big-endian u32s, then the JPEG of that region of the whole frame.
+DELTA_HEADER = struct.Struct(">4I")
 # Session.emit scrubs these events whole, and these fields of any other
 # event; everything else (computer.commands, say, transcripts, frames) goes
 # to the client as it is.
@@ -134,14 +137,17 @@ class LiveStartError(ValueError):
 
 
 class DriveRefused(ValueError):
-    """Drive without consent the brain honors: the client did not ask for it,
-    or it is not the app that started the brain and `drive_allowed` is off."""
+    """Drive refused, carrying the close reason that names which of the two
+    checks in `drive_consent` refused it: the client did not ask for Drive, or
+    the operator has Drive off on this brain."""
 
 
-# The 1008 close when session.create asks for Drive this brain refuses. The app
+# The 1008 close when session.create asks for Drive this brain refuses, one
+# message per check so the client names the real cause (public #3702). The app
 # names the setting instead of showing the brain as not reachable (public
 # #2862). A WebSocket close reason fits in 123 bytes.
-DRIVE_REFUSED = "drive refused: Drive needs the app that started this brain, or drive_allowed = true in its config"
+DRIVE_OPERATOR_DISABLED = "drive refused: Drive is disabled by the operator here; set drive_allowed = true, or use the app that started this brain"
+DRIVE_CONSENT_MISSING = "drive refused: Drive consent is missing; this client never asked for Drive (drive_consent = true in session.create)"
 
 
 # Live vendor -> (company, Keychain account) for "Live needs a ... key".
@@ -524,6 +530,9 @@ class Session:
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self._validated_jpeg: tuple[bytes, int, int] | None = None
+        # The last whole screen frame as RGB, for region-delta frames (kind 4):
+        # a delta JPEG covers only its region and is pasted into this image.
+        self._last_screen = None
         self._frame_meta_changed = asyncio.Event()
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
@@ -531,6 +540,7 @@ class Session:
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
+        self.drive_asked = False  # did this client ask at all: which check refused
         self._publish_lock = asyncio.Lock()
         self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
         self._last_note_id = 0
@@ -782,7 +792,7 @@ class Session:
         if mode not in MODES or mode not in self.modes:
             raise ValueError("mode unavailable on this client")
         if mode == "drive" and not self.consent:
-            raise DriveRefused("drive requires explicit app consent")
+            raise DriveRefused(DRIVE_CONSENT_MISSING if not self.drive_asked else DRIVE_OPERATOR_DISABLED)
 
     def scripted_ok(self, mode, provider=None):
         """May a scripted model (fake:) send input in `mode`? Dry-run and
@@ -871,6 +881,7 @@ class Session:
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"drive_ask": True} if "drive.ask" in self.capabilities else {}),
             **({"target_switch": True} if "target.switch" in self.capabilities else {}),
+            **({"screen_delta": True} if "screen.delta" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -975,13 +986,19 @@ class Session:
             self.audio.extend(payload)
             self.feed_early(payload)
             return
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+        if kind not in (1, 4) or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
         payload = bytes(payload)
         previous = self._validated_jpeg
-        if previous is not None and payload == previous[0]:
+        negotiated = "screen.delta" in self.capabilities
+        rgb = self._last_screen
+        if kind == 4:
+            if not negotiated:
+                raise ValueError("screen delta not negotiated")
+            payload, w, h, rgb = self._screen_delta(payload, seq)
+        elif previous is not None and payload == previous[0]:
             payload, w, h = previous
         else:
             try:
@@ -993,10 +1010,13 @@ class Session:
                     raise ValueError("frame too large")
                 im.load()
                 w, h = im.size
+                rgb = im.convert("RGB") if negotiated else None
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
             # (the capture region changed) needs fresh window rects.
+            self._last_screen = None
+            self._validated_jpeg = None
             g = self.frame_guard
             work = None
             if g.tripped and not self.guard_stopped:
@@ -1010,23 +1030,82 @@ class Session:
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
             return
+        # Only accepted frames can serve as a base. A rejected update breaks
+        # the chain, so wait for a new whole frame before applying more crops.
+        self._last_screen = rgb
         if self.cfg.ring_size:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
-        self.ring.push(
+        # JPEG can also erase a small real change. A crop always means a
+        # change. For negotiated full frames only an explicit heartbeat
+        # can establish that the screen was unchanged.
+        changed = negotiated or not prev or prev.jpeg != payload
+        # A full refresh can encode unchanged pixels differently from a
+        # reconstructed delta. Wait for changed_rect before counting it.
+        # A missing base, gap or resize must always invalidate observations.
+        defer = (
+            negotiated
+            and kind == 1
+            and previous is not None
+            and prev is not None
+            and seq == prev.seq + 1
+            and (w, h) == (prev.width, prev.height)
+        )
+        frame = self.ring.push(
             Frame(
                 payload,
                 w,
                 h,
                 self.clock.now(),
-                changed=not prev or prev.jpeg != payload,
+                changed=changed,
                 meta=meta,
             ),
             seq=seq,
+            defer_change=defer,
         )
+        if defer:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return  # Synchronous feeds resolve on metadata or the next frame.
+            loop.call_later(META_GRACE_S, self.ring.resolve_change, frame)
+
+    def _screen_delta(self, payload: bytes, seq: int):
+        """A region-delta frame (kind 4) as a whole frame: `[x, y, w, h]` as
+        four big-endian u32s, then the JPEG of that region of the frame the
+        client last sent. Pasted into the last whole frame the brain received.
+
+        Returns the whole-frame JPEG, its width, its height and its RGB pixels.
+        """
+        if len(payload) <= DELTA_HEADER.size:
+            raise ValueError("short screen delta")
+        x, y, w, h = DELTA_HEADER.unpack_from(payload)
+        last = self._last_screen
+        if last is None:
+            raise ValueError("screen delta without a whole frame")
+        if seq != self.ring.seq + 1:
+            raise ValueError("screen delta missing its previous frame")
+        if w == 0 or h == 0 or x + w > last.width or y + h > last.height:
+            raise ValueError("screen delta outside the frame")
+        try:
+            image = Image.open(BytesIO(payload[DELTA_HEADER.size :]), formats=["JPEG"])
+        except Image.DecompressionBombError as exc:
+            raise ValueError("frame too large") from exc
+        with image as im:
+            if im.width * im.height > 16000000:
+                raise ValueError("frame too large")
+            if im.size != (w, h):
+                raise ValueError("screen delta size")
+            im.load()
+            region = im.convert("RGB")
+        canvas = last.copy()
+        canvas.paste(region, (x, y))
+        buf = BytesIO()
+        canvas.save(buf, "JPEG", quality=70)  # the clients' JPEG_QUALITY
+        return buf.getvalue(), canvas.width, canvas.height, canvas
 
     async def wait_for_frame_meta(self, *frames):
         """Native clients send the JPEG first, then its mapping in a separate message."""
@@ -1244,6 +1323,7 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        self.ring.resolve_change(f, heartbeat=d.get("changed_rect") == [])
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
@@ -2091,6 +2171,10 @@ class Session:
         """client.state's frames_held: a short reason while the client holds
         frames, absent once they flow again. Frames that arrived before now
         (brain time) may be stale."""
+        if (reason is None) != (self.frames_held is None):
+            # Recovery requires a whole frame from the new generation.
+            self._last_screen = None
+            self._validated_jpeg = None
         if reason is None:
             self.frames_held = None
             self.ring.notify()
@@ -2930,7 +3014,12 @@ class Session:
     def drive_consent(self, asked) -> bool:
         """A client's drive_consent is a request (public #958): the app that
         started the brain sets it, any other client gets Drive only when the
-        brain's own config allows it, and every client can withhold it."""
+        brain's own config allows it, and every client can withhold it.
+
+        The two checks below are the two refusals, in order: no ask at all is
+        the client's, an ask this brain does not honor is the operator's
+        (public #3702), so `drive_asked` records which one applied."""
+        self.drive_asked = asked is True
         if asked is not True:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
@@ -3366,6 +3455,8 @@ class Session:
             self.mode,
             self.observation_generation,
             self.ring.changes,
+            # Do not authorize another unconfirmed frame on the same count.
+            frame.seq if "screen.delta" in self.capabilities and not frame.meta.get("meta_received") else None,
             self._frame_generation,
             mapping,
             table.t if table is not None else None,

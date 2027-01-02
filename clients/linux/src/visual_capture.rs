@@ -17,6 +17,7 @@ pub(crate) struct VisualCapture {
     current: Option<VisualGrant>,
     pub(crate) layout: Layout,
     held: bool,
+    encoder: crate::delta::Encoder,
     masked: std::cell::RefCell<Vec<[f64; 4]>>,
 }
 
@@ -160,6 +161,7 @@ impl VisualCapture {
             current: None,
             layout: Layout::default(),
             held: true,
+            encoder: Default::default(),
             masked: Default::default(),
         })
     }
@@ -190,7 +192,7 @@ impl VisualCapture {
         VisualGrant::read(&self.guard, self.owner)
     }
 
-    fn capture(&self, plan: &CapturePlan) -> Result<Frame, String> {
+    fn capture(&self, plan: &CapturePlan) -> Result<Canvas, String> {
         let mut before = self.current.clone().ok_or(UNKNOWN)?;
         let evidence = self.guard.private.map(|_| self.guard.probe()).transpose()?;
         let verify_now = |grant: &mut VisualGrant| {
@@ -230,7 +232,6 @@ impl VisualCapture {
             &plan.hide,
         );
         let canvas = canvas.fit_width(crate::pixels::frame_width());
-        let jpeg = canvas.jpeg(75)?;
         if let Some(first) = evidence {
             let last = self.guard.probe()?;
             if !last.matches_frame(Some(&first)) {
@@ -243,13 +244,7 @@ impl VisualCapture {
         }
         self.masked.replace(before.masks);
         *self.layout.borrow_mut() = roots;
-        Ok(Frame {
-            captured: None,
-            jpeg,
-            width: canvas.width,
-            height: canvas.height,
-            owner: Some(self.owner),
-        })
+        Ok(canvas)
     }
 }
 
@@ -336,6 +331,25 @@ impl Capture for VisualCapture {
             .collect()
     }
     fn grab(&mut self, id: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        crate::delta::whole(self.checked_canvas(id, plan)?, Some(self.owner), None)
+    }
+
+    fn supports_delta(&self) -> bool {
+        true
+    }
+
+    fn reset_delta(&mut self) {
+        self.encoder.reset();
+    }
+
+    fn grab_changed(&mut self, id: u32, plan: &CapturePlan) -> Result<Option<Frame>, String> {
+        let canvas = self.checked_canvas(id, plan)?;
+        self.encoder.changed(canvas, Some(self.owner), None)
+    }
+}
+
+impl VisualCapture {
+    fn checked_canvas(&mut self, id: u32, plan: &CapturePlan) -> Result<Canvas, String> {
         self.held = true;
         if id != 1
             || plan.target_pid != Some(self.owner.pid)
