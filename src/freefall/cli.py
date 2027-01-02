@@ -2411,6 +2411,10 @@ def cmd_serve(args):
             lambda: serve(args.host, args.port, cfg, on_listening=listening, allow_remote=allow_remote)
         )
     except OSError as exc:
+        # CPython rejects long Unix addresses before the OS sets errno.
+        if os.name == "posix" and exc.errno is None and exc.args == ("AF_UNIX path too long",):
+            print("error: the control socket path is too long for this system.", file=sys.stderr)
+            return 2
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048)):
             check = f"netstat -ano | findstr :{args.port}" if sys.platform == "win32" else f"lsof -i :{args.port}"
