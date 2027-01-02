@@ -223,3 +223,22 @@ def test_delta_chain_restarts_after_a_hold_or_gap(session):
     session.media(packet(7, whole))
     session.media(delta(8, (0, 0, 8, 8), crop))
     assert session.ring.seq == 8
+
+
+@pytest.mark.parametrize("crop", [True, False])
+def test_lossy_encoding_cannot_hide_a_reported_change(session, crop):
+    session.capabilities.add("screen.delta")
+    canvas = Image.new("RGB", (64, 48), "white")
+    session.media(packet(1, encode_jpeg(canvas)))
+    asyncio.run(session.receive(frame_meta(1, [0, 0, 64, 48])))
+    token = session.observation(session.ring.newest())
+    # A small difference can vanish when the whole screen is JPEG encoded.
+    pixel = Image.new("RGB", (1, 1), (245, 255, 255))
+    canvas.paste(pixel, (3, 3))
+    area = [3, 3, 1, 1] if crop else [0, 0, 64, 48]
+    session.media(delta(2, area, encode_jpeg(pixel)) if crop else packet(2, encode_jpeg(canvas)))
+    asyncio.run(session.receive(frame_meta(2, area)))
+    before, after = session.ring.latest(2)
+    assert before.jpeg == after.jpeg
+    assert after.changed and session.ring.changes == 2
+    assert session.observation(after) != token

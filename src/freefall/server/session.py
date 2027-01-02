@@ -1039,14 +1039,16 @@ class Session:
         meta = {"client_ts": ts, "display": self.display}
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
-        changed = not prev or prev.jpeg != payload
+        # JPEG can also erase a small real change. A crop always means a
+        # change. For negotiated full frames only an explicit heartbeat
+        # can establish that the screen was unchanged.
+        changed = negotiated or not prev or prev.jpeg != payload
         # A full refresh can encode unchanged pixels differently from a
         # reconstructed delta. Wait for changed_rect before counting it.
         # A missing base, gap or resize must always invalidate observations.
         defer = (
             negotiated
             and kind == 1
-            and changed
             and previous is not None
             and prev is not None
             and seq == prev.seq + 1
